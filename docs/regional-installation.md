@@ -1,0 +1,69 @@
+# Regional installation and AWS preflight
+
+Start with `ocdr install` in a terminal. The installer verifies your named AWS
+profile, discovers its AWS Regions and asks which Regions you want to monitor.
+
+- **Forward to a home Core.** Choose a Core home Region. For Organization setup,
+  each selected account has its own home Core. A reviewed EventBridge stack in
+  each additional source Region forwards supported events to that account's home
+  Region. Source and destination permissions are checked before the routing
+  change. After installing, verify actual event delivery in each source Region.
+- **Deploy a Core in each selected Region.** Review the account, Region and stage
+  for each Core. The installer creates a separate deployment for each Region.
+  For AWS Organizations each regional plan has its own reviewed StackSet scope.
+  When the same account has multiple Core deployments, their stages are distinct
+  to avoid reusing account-wide resource names.
+
+Choose **Reuse an existing Fleet Manager** and use a saved Fleet connection or
+enter its endpoint, account, Region and stage. Select the AWS profile authorized
+to manage its registrations. The installer verifies the Fleet, its physical
+stack and the IAM roles it uses to read Core. Each new Core is verified and
+activated before its reviewed registration. One verified Fleet can be shared
+across the regional Core plans. If you choose to deploy a new Fleet, its
+reviewed deployment can proceed independently of the first Core Region.
+
+## Check AWS permissions before writing
+
+The preflight runs automatically in the guided installer. Run it separately to
+see more detail or check a profile before starting.
+
+```sh
+ocdr install preflight --profile member
+
+ocdr install preflight --profile member --account-id 111122223333 \
+  --kind core --stage prod --region us-east-1 --region eu-west-1
+
+ocdr install preflight --profile stackset-admin --account-id 444455556666 \
+  --kind stackset-admin --call-as delegated-admin --stack-set-name opencdr-prod \
+  --region us-east-1 --artifact-bucket us-east-1=approved-artifacts
+```
+
+`available` means AWS verified Region availability and the required reads for
+this profile. `blocked` includes Regions disabled for that account and known
+denials. `unverified` identifies an inconclusive AWS response or missing read
+evidence. The report includes the precise action when AWS denies one, and
+identifies an SCP when AWS reports that policy source. Optional IAM simulation
+is reported separately from AWS observations and cannot establish every
+deployment permission. Review the real AWS change set before applying.
+[AWS Region API](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeRegions.html)
+and [IAM simulator limits](https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_testing-policies.html).
+
+The installer lists excluded account and Region pairs before asking whether
+to continue with the passing subset. Its private plan and status keep the
+excluded pairs visible. A block that appears later stops the affected
+regional operation. Choose another reviewed Region from the same plan.
+
+## Continue a reviewed plan
+
+Keep the original regional plan, its SHA-256 and its companion files.
+
+```sh
+ocdr install resume --plan ./regional-install.json --plan-sha256 "$PLAN_SHA"
+ocdr install status --plan ./regional-install.json --plan-sha256 "$PLAN_SHA"
+```
+
+The menu keeps separate progress for each Core deployment and each forwarding
+route. For an uncertain AWS response, reconcile the original result from the
+same plan and receipts. Deployment, activation, Fleet registration and
+forwarding configuration each have separate status. Event delivery must be
+verified from observed traffic.

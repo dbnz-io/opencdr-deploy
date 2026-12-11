@@ -158,6 +158,116 @@ def test_expected_account_guard_fails_closed(monkeypatch):
         deploy.verify_expected_account(item)
 
 
+@pytest.fixture
+def mixed_account_config(tmp_path):
+    config = tmp_path / "fleet.toml"
+    config.write_text(
+        f"""
+version = 1
+
+[defaults]
+repository = "{ROOT}"
+region = "us-east-1"
+
+[[deployments]]
+name = "pinned"
+stage = "staging"
+aws_profile = "account-a"
+expected_account_id = "111111111111"
+
+[[deployments]]
+name = "unpinned"
+stage = "staging"
+aws_profile = "account-b"
+"""
+    )
+    return config
+
+
+def test_apply_deploy_rejects_unpinned_batch_before_resolving_sources(
+    tmp_path, monkeypatch, capsys, mixed_account_config
+):
+    registry = tmp_path / "registry.json"
+    monkeypatch.setattr(
+        deploy, "build_deployment", lambda **_: pytest.fail("attempted to resolve a source")
+    )
+    argv = ["--registry", str(registry), "apply", "--file", str(mixed_account_config), "--deploy"]
+
+    with pytest.raises(SystemExit) as error:
+        deploy.main(argv)
+    assert error.value.code == 2
+    assert not registry.exists()
+    stderr = capsys.readouterr().err
+    assert "expected_account_id is required for apply --deploy: unpinned" in stderr
+
+
+@pytest.mark.parametrize("matches", [False, True])
+def test_apply_deploy_checks_pinned_account_before_packaging(
+    tmp_path, monkeypatch, capsys, mixed_account_config, matches
+):
+    registry = tmp_path / "registry.json"
+    calls = []
+
+    def sts(item, command):
+        assert item["aws_profile"] == "account-a"
+        assert command == ["sts", "get-caller-identity"]
+        calls.append("sts")
+        return {"Account": "111111111111" if matches else "222222222222"}
+
+    monkeypatch.setattr(deploy, "aws_json", sts)
+    monkeypatch.setattr(
+        deploy, "package_deployment", lambda *_args, **_kwargs: calls.append("package")
+    )
+    monkeypatch.setattr(deploy, "deploy_artifact", lambda *_args, **_kwargs: calls.append("deploy"))
+    argv = [
+        "--registry",
+        str(registry),
+        "apply",
+        "--file",
+        str(mixed_account_config),
+        "--deploy",
+        "--select",
+        "pinned",
+    ]
+
+    assert deploy.main(argv) == (0 if matches else 1)
+    assert calls == (["sts", "package", "deploy"] if matches else ["sts"])
+    if not matches:
+        assert "AWS account mismatch" in capsys.readouterr().err
+
+
+def test_apply_continue_on_error_skips_unpinned_targets(
+    tmp_path, monkeypatch, capsys, mixed_account_config
+):
+    registry = tmp_path / "registry.json"
+    calls = []
+
+    def sts(item, command):
+        assert item["aws_profile"] == "account-a"
+        assert command == ["sts", "get-caller-identity"]
+        return {"Account": "111111111111"}
+
+    monkeypatch.setattr(deploy, "aws_json", sts)
+    monkeypatch.setattr(
+        deploy, "package_deployment", lambda name, *_args, **_kwargs: calls.append(name)
+    )
+    monkeypatch.setattr(deploy, "deploy_artifact", lambda *_args, **_kwargs: None)
+    argv = [
+        "--registry",
+        str(registry),
+        "apply",
+        "--file",
+        str(mixed_account_config),
+        "--deploy",
+        "--continue-on-error",
+    ]
+
+    assert deploy.main(argv) == 1
+    assert calls == ["pinned"]
+    assert "FAIL  unpinned: expected_account_id" in capsys.readouterr().err
+    assert set(deploy.load_registry(registry)["deployments"]) == {"pinned"}
+
+
 def test_apply_registers_multiple_local_installations(tmp_path):
     registry = tmp_path / "registry.json"
     config = tmp_path / "fleet.toml"
@@ -193,7 +303,8 @@ archive = false
     assert stored["account-b"]["parameters"]["archiveEnabled"] == "false"
 
 
-def test_apply_dry_run_does_not_write_registry(tmp_path):
+@pytest.mark.parametrize("preview_deploy", [False, True])
+def test_apply_dry_run_does_not_write_registry(tmp_path, monkeypatch, preview_deploy):
     registry = tmp_path / "registry.json"
     config = tmp_path / "fleet.toml"
     config.write_text(
@@ -207,10 +318,17 @@ region = "us-east-1"
 repository = "{ROOT}"
 """
     )
-    assert (
-        deploy.main(["--registry", str(registry), "apply", "--file", str(config), "--dry-run"]) == 0
+    monkeypatch.setattr(
+        deploy, "aws_json", lambda *_args, **_kwargs: pytest.fail("dry run contacted AWS")
     )
+    # The packaged source tests can run without a Git checkout or its enclosing HEAD.
+    monkeypatch.setattr(deploy, "git_revision", lambda _: "a" * 40)
+    argv = ["--registry", str(registry), "apply", "--file", str(config), "--dry-run"]
+    if preview_deploy:
+        argv.extend(["--deploy", "--artifact-root", str(tmp_path / "artifacts")])
+    assert deploy.main(argv) == 0
     assert not registry.exists()
+    assert not (tmp_path / "artifacts").exists()
 
 
 def test_deployment_validation_rejects_invalid_region():
@@ -651,3 +769,30 @@ def test_native_api_reads_json_file(monkeypatch, tmp_path):
     )
     assert deploy.api_request(args, deployment()) == 0
     assert captured["data"] == {"rule": {"rule_id": "example"}}
+
+
+def test_multi_account_apply_requires_stacksets_plan_unless_explicitly_independent(
+    tmp_path, capsys, monkeypatch, mixed_account_config
+):
+    mixed_account_config.write_text(
+        mixed_account_config.read_text() + 'expected_account_id = "222222222222"\n'
+    )
+    registry = tmp_path / "registry.json"
+    attempted = []
+    monkeypatch.setattr(
+        deploy,
+        "verify_expected_account",
+        lambda item: attempted.append(item["expected_account_id"]),
+    )
+    monkeypatch.setattr(deploy, "package_deployment", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(deploy, "deploy_artifact", lambda *_args, **_kwargs: None)
+    argv = ["--registry", str(registry), "apply", "--file", str(mixed_account_config), "--deploy"]
+
+    with pytest.raises(SystemExit) as error:
+        deploy.main(argv)
+    assert error.value.code == 2
+    assert "defaults to service-managed StackSets" in capsys.readouterr().err
+    assert not attempted and not registry.exists()
+
+    assert deploy.main([*argv, "--per-account"]) == 0
+    assert attempted == ["111111111111", "222222222222"]

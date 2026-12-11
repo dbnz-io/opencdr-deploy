@@ -106,8 +106,38 @@ def download_release(url, expected_digest, destination):
     return load_release(destination, expected_digest)
 
 
-def prepare_change(args, session=None):
+def prepare_change(
+    args, session=None, *, create_only=False, change_set_name=None, platform_connection=None
+):
+    from . import core_console_observer as observer
+
     manifest, template = load_release(args.directory, args.sha256)
+    upgrade_connection = observer.upgrade_input(args)
+    if upgrade_connection is not None and (
+        manifest["product"] != "opencdr"
+        or create_only
+        or platform_connection is not None
+        or args.legacy_api
+    ):
+        raise FleetManagerError("Observer-preserving upgrades require an existing IAM-only Core")
+    evidence_object = getattr(args, "stackset_evidence_object", None)
+    if evidence_object is not None and (
+        manifest["product"] != "opencdr-fleet-manager"
+        or "StackSetEvidenceObject" not in template["Parameters"]
+        or not isinstance(evidence_object, str)
+        or len(evidence_object) > 1024
+        or (
+            evidence_object
+            and not re.fullmatch(
+                r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]/"
+                r"(?:[A-Za-z0-9][A-Za-z0-9._-]*/)*[A-Za-z0-9][A-Za-z0-9._-]*\.json",
+                evidence_object,
+            )
+        )
+    ):
+        raise FleetManagerError(
+            "StackSet reporting requires a compatible Fleet release and exact bucket/key.json"
+        )
     replay_days = getattr(args, "detection_replay_days", None)
     if replay_days is not None and (
         manifest["product"] != "opencdr"
@@ -182,9 +212,38 @@ def prepare_change(args, session=None):
         "ArtifactBucket": bucket,
         "ArtifactKey": key + "/runtime.zip",
     }
+    retained_observer_values = {}
+    if platform_connection is not None:
+        if manifest["product"] == "opencdr":
+            from .stackset_deploy import partition
+
+            if not create_only or args.legacy_api:
+                raise FleetManagerError(
+                    "Use a new standalone Core install with legacy API disabled"
+                )
+            if partition(args.region) != "aws":
+                raise FleetManagerError("Hosted Core IAM setup requires a commercial AWS Region")
+            template, observer_parameters = observer.materialize_native_observer(
+                template, platform_connection
+            )
+            parameters.update(observer_parameters)
+        else:
+            properties = template["Parameters"]
+            if (
+                not create_only
+                or "PlatformBootstrapRoleArn" not in properties
+                or properties.get("PlatformExternalId", {}).get("NoEcho") is not True
+            ):
+                raise FleetManagerError("Fleet release lacks reviewed private platform parameters")
+            parameters.update(
+                PlatformBootstrapRoleArn=platform_connection["bootstrap_role_arn"],
+                PlatformExternalId=platform_connection["external_id"],
+            )
     existing, source_named_roles = {}, False
     try:
         live = cfn.describe_stacks(StackName=stack)["Stacks"][0]
+        if create_only:
+            raise FleetManagerError("This installation requires an unused stack name")
         from .storage_quarantine import require_unlocked
 
         require_unlocked(session, live)
@@ -193,6 +252,25 @@ def prepare_change(args, session=None):
         live_template = cfn.get_template(StackName=stack)["TemplateBody"]
         if isinstance(live_template, str):
             live_template = json.loads(live_template)
+        if manifest["product"] == "opencdr":
+            if observer.has_observer(live_template):
+                observer.verify_upgrade_target(
+                    session,
+                    cfn,
+                    live,
+                    live_template,
+                    {"account_id": args.account_id, "region": args.region, "stage": args.stage},
+                    upgrade_connection,
+                )
+                template, _ = observer.materialize_native_observer(template, upgrade_connection)
+                retained_observer_values = {
+                    observer.BOOTSTRAP: upgrade_connection["bootstrap_role_arn"],
+                    observer.EXTERNAL: upgrade_connection["external_id"],
+                }
+            elif upgrade_connection is not None:
+                raise FleetManagerError(
+                    "The existing Core has no reviewed workspace observer to retain"
+                )
         from .ownership_contract import require_compatible
 
         require_compatible(live_template, template)
@@ -256,6 +334,13 @@ def prepare_change(args, session=None):
             raise FleetManagerError("Use a hardened release to preserve existing protection")
         existing = {p["ParameterKey"]: p["ParameterValue"] for p in live.get("Parameters", [])}
         if manifest["product"] == "opencdr-fleet-manager":
+            if (
+                existing.get("StackSetEvidenceObject")
+                and "StackSetEvidenceObject" not in template["Parameters"]
+            ):
+                raise FleetManagerError(
+                    "Release cannot preserve the StackSet evidence object binding"
+                )
             from .fleet_recovery import IMPORT_DESCRIPTION, pinned_bucket_name
 
             if live_template.get("Description") == IMPORT_DESCRIPTION:
@@ -283,6 +368,13 @@ def prepare_change(args, session=None):
             error
         ):
             raise
+        if (
+            create_only
+            and error.response["Error"].get("Message") != f"Stack with id {stack} does not exist"
+        ):
+            raise
+        if upgrade_connection is not None:
+            raise FleetManagerError("The existing Core to upgrade was not found") from None
         change_type = "CREATE"
     parameters["LegacyApiEnabled"] = (
         existing.get("LegacyApiEnabled", "false")
@@ -301,6 +393,8 @@ def prepare_change(args, session=None):
     )
     parameters.update({key: str(value) for key, value in polling.items() if value is not None})
     parameters.update(detection_options)
+    if evidence_object is not None:
+        parameters["StackSetEvidenceObject"] = evidence_object
     if replay_days is not None:
         parameters["DetectionReplayDays"] = str(replay_days)
     if "DetectionReplayDays" in template["Parameters"]:
@@ -332,7 +426,7 @@ def prepare_change(args, session=None):
         )
     from .deployment_template import digest, materialize
 
-    deployed_template = materialize(template, parameters)
+    deployed_template = materialize(template, {**parameters, **retained_observer_values})
     deployed_digest = digest(deployed_template)
     deployed_key = key + "/deployments/" + deployed_digest + ".json"
     s3.put_object(
@@ -342,14 +436,21 @@ def prepare_change(args, session=None):
         ExpectedBucketOwner=args.account_id,
         ServerSideEncryption="AES256",
     )
-    name = "opencdr-" + uuid.uuid4().hex
+    name = change_set_name or ("opencdr-" + uuid.uuid4().hex)
     suffix = "amazonaws.com.cn" if args.region.startswith("cn-") else "amazonaws.com"
     result = cfn.create_change_set(
         StackName=stack,
         ChangeSetName=name,
         ChangeSetType=change_type,
         TemplateURL=f"https://{bucket}.s3.{args.region}.{suffix}/{deployed_key}",
-        Parameters=[{"ParameterKey": k, "ParameterValue": v} for k, v in parameters.items()],
+        Parameters=[
+            (
+                {"ParameterKey": k, "UsePreviousValue": True}
+                if k in retained_observer_values
+                else {"ParameterKey": k, "ParameterValue": v}
+            )
+            for k, v in parameters.items()
+        ],
         Capabilities=["CAPABILITY_NAMED_IAM"],
         Description=f"Reviewed {manifest['product']} {manifest['version']} {args.sha256}",
     )
@@ -359,9 +460,12 @@ def prepare_change(args, session=None):
     review = cfn.describe_change_set(ChangeSetName=result["Id"])
     # Changes can be paginated; preserve every resource change in the review.
     changes = list(review.get("Changes", []))
-    while review.get("NextToken"):
-        review = cfn.describe_change_set(ChangeSetName=result["Id"], NextToken=review["NextToken"])
-        changes.extend(review.get("Changes", []))
+    page = review
+    while page.get("NextToken"):
+        page = cfn.describe_change_set(ChangeSetName=result["Id"], NextToken=page["NextToken"])
+        changes.extend(page.get("Changes", []))
+    if upgrade_connection is not None:
+        observer.verify_upgrade_review(deployed_template, review, changes, upgrade_connection)
     return {
         "change_set_arn": result["Id"],
         "stack": stack,
@@ -431,11 +535,58 @@ def prepare_bootstrap(args, session=None):
         },
         "Outputs": {"ArtifactBucketName": {"Value": {"Ref": "ArtifactBucket"}}},
     }
+    from .stackset_deploy import PREFIX, partition, verify_bucket
+
     stack = "opencdr-artifacts-" + args.region
+    statements = template["Resources"]["ArtifactBucketPolicy"]["Properties"]["PolicyDocument"][
+        "Statement"
+    ]
+    artifact_objects = {"Fn::Sub": "${ArtifactBucket.Arn}/" + PREFIX + "*"}
+    protection = {"Effect": "Deny", "Principal": "*", "Resource": artifact_objects}
+    safeguards = [
+        protection
+        | {"Action": "s3:PutObject", "Condition": {"Null": {"s3:if-none-match": "true"}}},
+        protection | {"Action": ["s3:DeleteObject", "s3:DeleteObjectVersion"]},
+    ]
+    original = None
+    matches_previous_bootstrap = False
+    if getattr(args, "upgrade_existing", False):
+        original = cfn.get_template(StackName=stack, TemplateStage="Original")["TemplateBody"]
+        if isinstance(original, str):
+            original = json.loads(original)
+        matches_previous_bootstrap = original == template
+        if matches_previous_bootstrap:
+            s3 = aws_client(session, "s3")
+            policy = json.loads(
+                s3.get_bucket_policy(Bucket=bucket, ExpectedBucketOwner=args.account_id)["Policy"]
+            )
+            bucket_arn = f"arn:{partition(args.region)}:s3:::{bucket}"
+            expected = statements[0] | {"Resource": [bucket_arn, bucket_arn + "/*"]}
+            if policy != {"Version": "2012-10-17", "Statement": [expected]}:
+                raise FleetManagerError(
+                    "The live bucket policy differs from the original OpenCDR policy. "
+                    "Ask the bucket owner to review the StackSet artifact policy."
+                )
+    statements.extend(safeguards)
+    if getattr(args, "upgrade_existing", False) and not matches_previous_bootstrap:
+        if original == template:
+            verify_bucket(
+                aws_client(session, "s3"),
+                {
+                    "artifact_bucket": bucket,
+                    "artifact_bucket_owner": args.account_id,
+                    "region": args.region,
+                },
+            )
+            return {"stack": stack, "artifact_bucket": bucket, "state": "already-protected"}
+        raise FleetManagerError(
+            "The existing bucket stack is not the original OpenCDR bootstrap template. "
+            "Ask the bucket owner to review the StackSet artifact policy."
+        )
     result = cfn.create_change_set(
         StackName=stack,
         ChangeSetName="opencdr-bootstrap-" + uuid.uuid4().hex,
-        ChangeSetType="CREATE",
+        ChangeSetType="UPDATE" if matches_previous_bootstrap else "CREATE",
         TemplateBody=json.dumps(template),
         Description="Create a private, encrypted, retained OpenCDR artifact bucket",
     )
@@ -464,6 +615,15 @@ def configure_parser(commands):
     bootstrap.add_argument("--profile", required=True)
     bootstrap.add_argument("--account-id", required=True)
     bootstrap.add_argument("--region", default="us-east-1")
+    bootstrap.add_argument(
+        "--upgrade-existing",
+        action="store_true",
+        help="review adding StackSet artifact protections to the original OpenCDR bucket stack",
+    )
+    sync = actions.add_parser(
+        "sync", help="verify and cache a compatible signed Core and Fleet release set"
+    )
+    sync.add_argument("url", help="HTTPS URL for your approved-releases.json")
     export = actions.add_parser(
         "export", help="maintainer: export an audited compiled template and ZIP"
     )
@@ -520,6 +680,11 @@ def configure_parser(commands):
     plan.add_argument("--stage", required=True)
     plan.add_argument("--artifact-bucket", required=True)
     plan.add_argument("--principal-arn", action="append")
+    from .core_console_observer import add_upgrade_arguments
+    from .stacksets import add_rollout_scope
+
+    add_upgrade_arguments(plan)
+    add_rollout_scope(plan, common=True)
     plan.add_argument(
         "--poll-interval-minutes", type=int, help="Fleet health/configuration polling"
     )
@@ -527,6 +692,16 @@ def configure_parser(commands):
     plan.add_argument("--detection-poll-interval-minutes", type=int)
     plan.add_argument("--detection-retention-days", type=int)
     plan.add_argument("--detection-poll-concurrency", type=int)
+    evidence = plan.add_mutually_exclusive_group()
+    evidence.add_argument(
+        "--stackset-evidence-object", help="Exact bucket/key.json for Fleet StackSet reporting"
+    )
+    evidence.add_argument(
+        "--disable-stackset-evidence",
+        dest="stackset_evidence_object",
+        action="store_const",
+        const="",
+    )
     detection_polling = plan.add_mutually_exclusive_group()
     detection_polling.add_argument(
         "--enable-detection-polling", dest="detection_polling_enabled", action="store_true"
@@ -548,6 +723,7 @@ def configure_parser(commands):
     execute.add_argument("--profile", required=True)
     execute.add_argument("--account-id", required=True)
     execute.add_argument("--region", default="us-east-1")
+    add_upgrade_arguments(execute)
 
 
 def flag_catalog(directory, manifest_sha256):
@@ -605,6 +781,11 @@ def flag_catalog(directory, manifest_sha256):
 
 
 def run(args):
+    if args.release_command == "sync":
+        from .guided_release_index import sync
+
+        print(json.dumps(sync(args.url), indent=2))
+        return 0
     if args.release_command == "flags":
         print(json.dumps(flag_catalog(args.directory, args.sha256), indent=2))
         return 0
@@ -674,76 +855,117 @@ def run(args):
     elif args.release_command == "download":
         result = download_release(args.url, args.sha256, args.directory)[0]
     elif args.release_command == "plan":
+        from .stacksets import plan_release, release_uses_stacksets
+
+        if release_uses_stacksets(args):
+            if (
+                getattr(args, "core_console_bootstrap", None) is not None
+                or getattr(args, "core_console_bootstrap_sha256", None) is not None
+            ):
+                raise FleetManagerError("Workspace observer upgrades require a standalone Core")
+            return plan_release(args)
         result = prepare_change(args)
     elif args.release_command == "bootstrap":
         result = prepare_bootstrap(args)
     else:
-        session = boto3.Session(profile_name=args.profile, region_name=args.region)
-        verify_account(session, args.account_id)
-        if not args.change_set_arn.startswith(
-            f"arn:aws:cloudformation:{args.region}:{args.account_id}:changeSet/opencdr-"
-        ):
-            raise FleetManagerError(
-                "Use a reviewed change-set ARN in the selected account and region"
-            )
-        cfn = aws_client(session, "cloudformation")
-        review = cfn.describe_change_set(ChangeSetName=args.change_set_arn)
-        if review["Status"] != "CREATE_COMPLETE" or review["ExecutionStatus"] != "AVAILABLE":
-            raise FleetManagerError("Change set is not available for execution")
-        from .storage_quarantine import require_unlocked
-
-        require_unlocked(session, cfn.describe_stacks(StackName=review["StackId"])["Stacks"][0])
-        from .detection_activation import template_body
-        from .storage_bindings import current_binding, verify_physical
-
-        state = cfn.describe_stacks(StackName=review["StackId"])["Stacks"][0]
-        from .ownership_contract import require_compatible, verify_change_runtime
-
-        proposed_template = template_body(cfn, ChangeSetName=args.change_set_arn)
-        if state["StackStatus"] != "REVIEW_IN_PROGRESS":
-            require_compatible(template_body(cfn, StackName=review["StackId"]), proposed_template)
-        verify_change_runtime(session, review, proposed_template)
-        if state["StackStatus"] != "REVIEW_IN_PROGRESS":
-            original = current_binding(template_body(cfn, StackName=review["StackId"]))
-            proposed = current_binding(template_body(cfn, ChangeSetName=args.change_set_arn))
-            if proposed != original:
-                raise FleetManagerError("Storage binding changes require the recovery controller")
-            if original:
-                verify_physical(session, original)
-        if review.get("StackName", "").startswith("opencdr-") and not review[
-            "StackName"
-        ].startswith("opencdr-fleet-manager-"):
-            from .detection_activation import claim_deployment, guarded, template_body
-
-            # A reviewed change set can sit pending while reads are reactivated.
-            # Never rely on the planning-time check to authorize execution.
-            live = cfn.describe_stacks(StackName=review["StackId"])["Stacks"][0]
-            target = template_body(
-                cfn, StackName=review["StackId"], ChangeSetName=args.change_set_arn
-            )
-            if "DetectionFeedTable" in target.get("Resources", {}) and not guarded(target):
-                raise FleetManagerError(
-                    "Reviewed change set would remove the Core read activation guard"
-                )
-            if live["StackStatus"] != "REVIEW_IN_PROGRESS":
-                previous = template_body(cfn, StackName=review["StackId"])
-                if "DetectionFeedTable" in previous.get(
-                    "Resources", {}
-                ) and "DetectionFeedTable" not in target.get("Resources", {}):
-                    raise FleetManagerError(
-                        "Reviewed change set would remove Core detection storage"
-                    )
-                claim_deployment(
-                    session,
-                    review["StackId"],
-                    previous,
-                    args.change_set_arn,
-                )
-        cfn.execute_change_set(ChangeSetName=args.change_set_arn)
-        result = {
-            "change_set_arn": args.change_set_arn,
-            "stack_id": review["StackId"],
-            "status": "started",
-        }
+        result = execute_change(args)
     print(json.dumps(result, indent=2, default=str))
     return 0
+
+
+def execute_change(args, session=None, *, create_only=False):
+    from . import core_console_observer as observer
+
+    upgrade_connection = observer.upgrade_input(args)
+    session = session or boto3.Session(profile_name=args.profile, region_name=args.region)
+    verify_account(session, args.account_id)
+    if not args.change_set_arn.startswith(
+        f"arn:aws:cloudformation:{args.region}:{args.account_id}:changeSet/opencdr-"
+    ):
+        raise FleetManagerError("Use a reviewed change-set ARN in the selected account and region")
+    cfn = aws_client(session, "cloudformation")
+    review = cfn.describe_change_set(ChangeSetName=args.change_set_arn)
+    if review["Status"] != "CREATE_COMPLETE" or review["ExecutionStatus"] != "AVAILABLE":
+        raise FleetManagerError("Change set is not available for execution")
+    from .detection_activation import template_body
+    from .ownership_contract import require_compatible, verify_change_runtime
+    from .storage_bindings import current_binding, verify_physical
+    from .storage_quarantine import require_unlocked
+
+    state = cfn.describe_stacks(StackName=review["StackId"])["Stacks"][0]
+    require_unlocked(session, state)
+    if create_only and state["StackStatus"] != "REVIEW_IN_PROGRESS":
+        raise FleetManagerError("Guided installation cannot modify an existing stack")
+    proposed_template = template_body(cfn, ChangeSetName=args.change_set_arn)
+    previous_template = (
+        None
+        if state["StackStatus"] == "REVIEW_IN_PROGRESS"
+        else template_body(cfn, StackName=review["StackId"])
+    )
+    if previous_template is not None:
+        require_compatible(previous_template, proposed_template)
+    if previous_template is not None and observer.has_observer(previous_template):
+        stack_name = review.get("StackName", "")
+        stage = stack_name.removeprefix("opencdr-")
+        target = {"account_id": args.account_id, "region": args.region, "stage": stage}
+        observer.verify_upgrade_target(
+            session,
+            cfn,
+            state,
+            previous_template,
+            target,
+            upgrade_connection,
+        )
+        changes = list(review.get("Changes", []))
+        page = review
+        while page.get("NextToken"):
+            page = cfn.describe_change_set(
+                ChangeSetName=args.change_set_arn, NextToken=page["NextToken"]
+            )
+            changes.extend(page.get("Changes", []))
+        observer.verify_upgrade_review(proposed_template, review, changes, upgrade_connection)
+    elif upgrade_connection is not None or (
+        previous_template is not None and observer.has_observer(proposed_template)
+    ):
+        raise FleetManagerError(
+            "Observer-preserving upgrades require an existing workspace observer"
+        )
+    verify_change_runtime(session, review, proposed_template)
+    if previous_template is not None:
+        original = current_binding(previous_template)
+        proposed = current_binding(proposed_template)
+        if proposed != original:
+            raise FleetManagerError("Storage binding changes require the recovery controller")
+        if original:
+            verify_physical(session, original)
+    if review.get("StackName", "").startswith("opencdr-") and not review["StackName"].startswith(
+        "opencdr-fleet-manager-"
+    ):
+        from .detection_activation import claim_deployment, guarded
+
+        # A reviewed change set can sit pending while reads are reactivated.
+        # Never rely on the planning-time check to authorize execution.
+        live = cfn.describe_stacks(StackName=review["StackId"])["Stacks"][0]
+        target = template_body(cfn, StackName=review["StackId"], ChangeSetName=args.change_set_arn)
+        if "DetectionFeedTable" in target.get("Resources", {}) and not guarded(target):
+            raise FleetManagerError(
+                "Reviewed change set would remove the Core read activation guard"
+            )
+        if live["StackStatus"] != "REVIEW_IN_PROGRESS":
+            previous = template_body(cfn, StackName=review["StackId"])
+            if "DetectionFeedTable" in previous.get(
+                "Resources", {}
+            ) and "DetectionFeedTable" not in target.get("Resources", {}):
+                raise FleetManagerError("Reviewed change set would remove Core detection storage")
+            claim_deployment(
+                session,
+                review["StackId"],
+                previous,
+                args.change_set_arn,
+            )
+    cfn.execute_change_set(ChangeSetName=args.change_set_arn)
+    return {
+        "change_set_arn": args.change_set_arn,
+        "stack_id": review["StackId"],
+        "status": "started",
+    }

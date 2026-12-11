@@ -237,6 +237,78 @@ def test_bootstrap_reviews_private_retained_bucket_without_execution(plan):
     assert result["executed"] is False
     assert call["ChangeSetType"] == "CREATE"
     cfn.execute_change_set.assert_not_called()
+    from opencdr_deploy.stackset_deploy import verify_bucket
+
+    policy = template["Resources"]["ArtifactBucketPolicy"]["Properties"]["PolicyDocument"]
+    bucket_arn = "arn:aws:s3:::" + result["artifact_bucket"]
+    for statement in policy["Statement"][1:]:
+        statement["Resource"] = statement["Resource"]["Fn::Sub"].replace(
+            "${ArtifactBucket.Arn}", bucket_arn
+        )
+    s3 = Mock()
+    s3.get_bucket_location.return_value = {"LocationConstraint": None}
+    s3.get_bucket_versioning.return_value = bucket["Properties"]["VersioningConfiguration"]
+    s3.get_bucket_policy.return_value = {"Policy": json.dumps(policy)}
+    s3.get_bucket_lifecycle_configuration.return_value = {}
+    verify_bucket(
+        s3,
+        {
+            "artifact_bucket": result["artifact_bucket"],
+            "artifact_bucket_owner": args.account_id,
+            "region": args.region,
+        },
+    )
+
+
+def test_bootstrap_upgrades_only_its_own_original_template(plan):
+    args, session, cfn, s3, *_ = plan
+    artifacts.prepare_bootstrap(args, session)
+    protected = json.loads(cfn.create_change_set.call_args.kwargs["TemplateBody"])
+    original = json.loads(json.dumps(protected))
+    policy = original["Resources"]["ArtifactBucketPolicy"]["Properties"]["PolicyDocument"]
+    policy["Statement"] = policy["Statement"][:1]
+    args.upgrade_existing = True
+    cfn.get_template.return_value = {"TemplateBody": json.dumps(original)}
+    bucket_arn = f"arn:aws:s3:::opencdr-artifacts-{args.account_id}-{args.region}"
+    original_live_policy = {
+        "Version": "2012-10-17",
+        "Statement": [policy["Statement"][0] | {"Resource": [bucket_arn, bucket_arn + "/*"]}],
+    }
+    s3.get_bucket_policy.return_value = {"Policy": json.dumps(original_live_policy)}
+    artifacts.prepare_bootstrap(args, session)
+    kwargs = cfn.create_change_set.call_args.kwargs
+    assert kwargs["ChangeSetType"] == "UPDATE"
+    assert json.loads(kwargs["TemplateBody"]) == protected
+
+    cfn.create_change_set.reset_mock()
+    s3.get_bucket_policy.return_value = {"Policy": "{}"}
+    with pytest.raises(FleetManagerError, match="live bucket policy differs"):
+        artifacts.prepare_bootstrap(args, session)
+    cfn.create_change_set.assert_not_called()
+    cfn.get_template.return_value = {"TemplateBody": protected}
+    s3.get_bucket_location.return_value = {"LocationConstraint": None}
+    s3.get_bucket_versioning.return_value = {"Status": "Enabled"}
+    s3.get_bucket_lifecycle_configuration.return_value = {}
+    protected_policy = protected["Resources"]["ArtifactBucketPolicy"]["Properties"][
+        "PolicyDocument"
+    ]
+    s3.get_bucket_policy.return_value = {
+        "Policy": json.dumps(
+            {
+                **original_live_policy,
+                "Statement": original_live_policy["Statement"]
+                + [
+                    statement | {"Resource": f"{bucket_arn}/opencdr-stacksets/*"}
+                    for statement in protected_policy["Statement"][1:]
+                ],
+            }
+        )
+    }
+    assert artifacts.prepare_bootstrap(args, session)["state"] == "already-protected"
+    protected["Resources"]["OtherResource"] = {"Type": "AWS::S3::Bucket"}
+    with pytest.raises(FleetManagerError, match="original OpenCDR bootstrap"):
+        artifacts.prepare_bootstrap(args, session)
+    cfn.create_change_set.assert_not_called()
 
 
 def test_bootstrap_wrong_account_fails_before_creating_resources(plan):
@@ -321,5 +393,64 @@ def test_detection_polling_options_preserve_omitted_values(plan, monkeypatch):
     s3.reset_mock()
     args.detection_retention_days = 1
     with pytest.raises(FleetManagerError, match="compatible Fleet"):
+        artifacts.prepare_change(args, session)
+    s3.put_object.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "value", ["*", "s3://owned-bucket/fleet/report.json", "owned-bucket/fleet/../report.json"]
+)
+def test_stackset_evidence_rejects_wildcards_and_non_object_inputs(plan, monkeypatch, value):
+    args, session, _, _, template = plan
+    template["Parameters"]["StackSetEvidenceObject"] = {"Default": ""}
+    monkeypatch.setattr(
+        artifacts,
+        "load_release",
+        lambda *a: ({"product": "opencdr-fleet-manager", "version": "0.2.0"}, template),
+    )
+    args.stackset_evidence_object = value
+    with pytest.raises(FleetManagerError, match="compatible Fleet release"):
+        artifacts.prepare_change(args, session)
+    session.client.assert_not_called()
+
+
+@pytest.mark.parametrize("requested", [None, "", "other-bucket/fleet/inventory.json"])
+def test_fleet_stackset_report_binding_is_retained_or_explicitly_changed(
+    plan, monkeypatch, requested
+):
+    args, session, cfn, _, template = plan
+    template["Parameters"]["StackSetEvidenceObject"] = {"Default": ""}
+    monkeypatch.setattr(
+        artifacts,
+        "load_release",
+        lambda *a: ({"product": "opencdr-fleet-manager", "version": "0.2.0"}, template),
+    )
+    current = "owned-bucket/fleet/approved.json"
+    cfn.describe_stacks.return_value["Stacks"][0]["Parameters"].append(
+        {"ParameterKey": "StackSetEvidenceObject", "ParameterValue": current}
+    )
+    args.stackset_evidence_object = requested
+    artifacts.prepare_change(args, session)
+    parameters = {
+        item["ParameterKey"]: item["ParameterValue"]
+        for item in cfn.create_change_set.call_args.kwargs["Parameters"]
+    }
+    assert parameters["StackSetEvidenceObject"] == (current if requested is None else requested)
+
+
+def test_old_fleet_artifact_cannot_remove_an_existing_report_binding(plan, monkeypatch):
+    args, session, cfn, s3, template = plan
+    monkeypatch.setattr(
+        artifacts,
+        "load_release",
+        lambda *a: ({"product": "opencdr-fleet-manager", "version": "0.2.0"}, template),
+    )
+    cfn.describe_stacks.return_value["Stacks"][0]["Parameters"].append(
+        {
+            "ParameterKey": "StackSetEvidenceObject",
+            "ParameterValue": "owned-bucket/fleet/approved.json",
+        }
+    )
+    with pytest.raises(FleetManagerError, match="preserve the StackSet evidence"):
         artifacts.prepare_change(args, session)
     s3.put_object.assert_not_called()

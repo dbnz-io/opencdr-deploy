@@ -7,6 +7,15 @@ computer. It also installs and operates optional
 in security accounts. Each installation can use a different Core checkout/version, AWS
 profile or account, region, stage, and feature set.
 
+For a new multi-account Core deployment in one AWS Organization, use the
+[reviewed StackSet workflow](docs/stacksets-deployments.md). The single-account
+release path and an explicit `apply --deploy --per-account` remain available
+for independent installations.
+
+Use the [draft implementation guidelines](docs/stacksets-implementation-guidelines.md)
+for the initial AWS permissions, manual or GitHub rollout, member activation and
+Fleet drift verification.
+
 The tool is an orchestrator, not a second infrastructure engine. OpenCDR Core's
 `serverless.yml` remains the infrastructure source of truth.
 
@@ -31,14 +40,61 @@ Python 3.12. `opencdr-deploy doctor` checks the selected installation.
 In each new terminal, run `. "$HOME/.opencdr-tools/bin/activate"` to use the
 installed tool. These shell commands apply to macOS/Linux or Windows WSL.
 
+## Guided and manual installation
+
+The guided installer and workspace-bound Core IAM connection are part of this
+unpublished build. The published `v0.7.0` tag provides the earlier
+`opencdr-deploy` commands described below. For the new installer, use the exact
+reviewed wheel from this source.
+
+```bash
+python -m pip install --force-reinstall /path/to/reviewed/opencdr_deploy-0.8.0.dev2-py3-none-any.whl
+ocdr install --help
+ocdr install inspect
+ocdr install
+```
+
+The wizard discovers Region availability, checks deployment and forwarding access,
+and lets you choose separate Core stacks or a home Core with EventBridge forwarding.
+Select **Reuse an existing Fleet Manager** to attach new Cores to that Fleet.
+See [regional installation and preflight](docs/regional-installation.md).
+
+Use your organization’s [signed local release catalogue](docs/manual-installation.md#approved-release-catalogue)
+for compatible Core and Fleet artifacts. The installer also shows the reviewed
+artifact-bucket bootstrap commands for the selected account and Region.
+
+Choose one AWS account for standalone Core or select the AWS Organization and
+member targets for a Fleet installation. The installer asks before reading AWS
+and reviews each operation before applying it. To continue a saved plan, use
+`ocdr install resume --plan "$PLAN" --plan-sha256 "$PLAN_SHA"`.
+
+For standalone Console access, use the private workspace bootstrap file to
+install a scoped IAM observer and export its connection bundle. Legacy API keys
+stay disabled. For an Organization, the wizard offers the verified Fleet profile
+for StackSet administration and shows the management account, Fleet host and
+member targets separately. Initial StackSet automatic deployment stays disabled.
+
+The [manual installation guide](docs/manual-installation.md) covers the same
+operations as explicit commands, including permissions, private connection files
+and recovery. The wheel includes the guide and its supporting documents. To read
+the installed copy:
+
+```bash
+python -c 'from importlib.resources import files; print(files("opencdr_deploy").joinpath("docs/manual-installation.md").read_text(encoding="utf-8"))'
+```
+
 ## Deploy and operate Fleet Manager
 
 Scoped IAM management and prebuilt releases require OpenCDR Deploy 0.7.0 or later.
+
 The managed source defaults
 to Fleet Manager **v0.2.0**, which supports small-account Lambda quotas. Fleet
 Manager runs in the security account; it polls registered Core agents and forwards
 explicit API operations. It does not deploy Core stacks or replace Core as the
 authority for detections, configuration and response execution.
+
+For fleets managed with CloudFormation StackSets, [read rollout and recorded
+drift evidence](docs/stackset-inventory.md) against an approved set of targets.
 
 Health/configuration cadence is configurable with `--poll-interval-minutes`
 (1–60, default 1) and `--full-refresh-minutes` (at least the poll interval, at most
@@ -358,8 +414,8 @@ opencdr-deploy apply --file fleet.toml --dry-run
 # Download Core versions and update the local registry.
 opencdr-deploy apply --file fleet.toml
 
-# Also install locked dependencies, package, and deploy each installation.
-opencdr-deploy apply --file fleet.toml --prepare --deploy
+# Explicit exception: deploy independent stacks, for example across customer organizations.
+opencdr-deploy apply --file fleet.toml --prepare --deploy --per-account
 
 opencdr-deploy apply --file fleet.toml \
   --select customer-a-production \
@@ -371,12 +427,13 @@ opencdr-deploy apply --file fleet.toml \
 `[parameters]`. Do not put credentials or API keys in the file; secret-shaped
 parameter names are rejected.
 
-`expected_account_id` is strongly recommended. Before any live AWS operation,
-the manager resolves the selected profile with STS and stops if the account is
-not the configured 12-digit ID. Multi-account apply is fail-fast by default;
-`--continue-on-error` attempts the remaining entries. It is not a distributed
-transaction: successful deployments are not rolled back if a later account
-fails.
+`apply --deploy` requires a 12-digit `expected_account_id` for each selected
+deployment. The CLI checks the configured profile with STS before packaging and
+deploying. Local registration and dry runs can omit the ID. With
+`--continue-on-error`, the CLI reports unpinned targets as failures and attempts
+the remaining targets. For independent stacks, a later failure does not roll back
+targets that already succeeded. Use the reviewed StackSet path to deploy a
+new fleet within one AWS Organization.
 
 ## Install dependencies and deploy
 
