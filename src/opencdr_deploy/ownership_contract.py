@@ -103,6 +103,7 @@ def guard_legacy_deployment(session, stack):
     """Legacy source-driven deploys cannot remove a newer ownership/feed guard."""
     from botocore.exceptions import ClientError
 
+    from .core_console_observer import has_observer
     from .detection_activation import template_body
     from .fleet_api import aws_client
     from .storage_quarantine import require_unlocked
@@ -118,6 +119,10 @@ def guard_legacy_deployment(session, stack):
         raise
     require_unlocked(session, current)
     template = template_body(cf, StackName=stack)
+    require(
+        not has_observer(template),
+        "A workspace IAM observer requires a reviewed prebuilt Core upgrade",
+    )
     require(
         not template.get("Metadata", {}).get(KEY)
         and not (

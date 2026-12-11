@@ -1,0 +1,276 @@
+"""Register one verified and activated Core in the reviewed Fleet."""
+
+from argparse import Namespace
+from pathlib import Path
+
+from . import artifacts, deployment_template, stackset_deploy
+from .core_api import CoreAPI
+from .detection_activation import template_body
+from .fleet_api import FleetAPI, FleetManagerError, agent_id, aws_client, endpoint
+from .guided_install import (
+    PROFILE,
+    companion,
+    core_endpoint,
+    described_stack,
+    encode,
+    is_reused_fleet,
+    matches,
+    native_args,
+    own_session,
+    private_write,
+    read_json,
+    read_review,
+    require,
+    verified_member,
+    verify_stack,
+)
+
+SCHEMA = "opencdr.install-registration/v1"
+
+
+def fleet_api(args, config):
+    fleet = config["fleet"]
+    if is_reused_fleet(config):
+        from .guided_fleet_reuse import verify
+
+        _, _, client = verify(fleet)
+        return client
+    record = read_review(args, "fleet", config)
+    _, remote, verified = verify_stack(record, fleet)
+    require(verified, "The exact Fleet stack is unavailable or changed")
+    outputs = {row["OutputKey"]: row["OutputValue"] for row in remote.get("Outputs", [])}
+    url = endpoint(outputs.get("FleetManagerApiUrl", ""), fleet["region"], fleet["stage"])
+    client = FleetAPI(
+        {
+            "api_url": url,
+            "region": fleet["region"],
+            "stage": fleet["stage"],
+            "security_account_id": fleet["account_id"],
+            "access": "administrator",
+        },
+        own_session(fleet),
+    )
+    client.verify()
+    return client
+
+
+def membership(args, config):
+    core = config["core"]
+    account = getattr(args, "target_account_id", None)
+    profile = getattr(args, "profile", None)
+    receipt = getattr(args, "stackset_receipt", None)
+    receipt_sha = getattr(args, "stackset_receipt_sha256", None)
+    standalone = config["mode"] == "standalone"
+    record = read_review(args, "core", config)
+    if standalone:
+        require(
+            is_reused_fleet(config)
+            and account in (None, core["account_id"])
+            and receipt is None
+            and receipt_sha is None,
+            "Select the exact standalone Core and its verified existing Fleet",
+        )
+        account = core["account_id"]
+        profile = profile or core["profile"]
+        stack_id = record["stack_id"]
+        template_pin = record["template_sha256"]
+    else:
+        require(
+            account in config["organization"]["target_account_ids"]
+            and isinstance(receipt, Path)
+            and isinstance(receipt_sha, str),
+            "Provide the exact Organization member account and original StackSet receipt",
+        )
+        stack_id, _ = verified_member(args, config, record)
+        native = native_args(args, config, record)
+        template_pin = stackset_deploy.read_plan(native.plan, native.plan_sha256)["artifact"][
+            "template_sha256"
+        ]
+    require(matches(PROFILE, profile), "Use an explicit AWS profile for the Core account")
+    session = own_session({**core, "account_id": account, "profile": profile})
+    cfn = aws_client(session, "cloudformation")
+    remote = described_stack(cfn, stack_id)
+    require(
+        remote
+        and remote.get("StackId") == stack_id
+        and remote.get("StackStatus") in ("CREATE_COMPLETE", "UPDATE_COMPLETE"),
+        "The exact Core stack is unavailable",
+    )
+    require(
+        deployment_template.digest(template_body(cfn, StackName=stack_id)) == template_pin,
+        "Core no longer uses the reviewed deployment template",
+    )
+    url = core_endpoint(remote, core)
+    require(url, "The exact Core member did not expose a supported API endpoint")
+    deployment = {
+        "account_id": account,
+        "home_region": core["region"],
+        "stage": core["stage"],
+    }
+    client = CoreAPI({"url": url, "access": "observer", "deployment": deployment}, session)
+    client.verify()
+    code, report = client.request("GET", "/detections/feed?limit=1")
+    require(
+        code == 200
+        and isinstance(report, dict)
+        and report.get("deployment") == deployment
+        and report.get("schema_version") in ("1.0.0", "1.1.0", "1.2.0")
+        and isinstance(report.get("items"), list)
+        and len(report["items"]) <= 1,
+        "Core detection feed activation could not be verified. Complete and apply the "
+        "native activation review first",
+    )
+    name = agent_id(f"core-{account}-{core['region']}-{core['stage']}")
+    return stack_id, {
+        "agent_id": name,
+        "name": name,
+        "account_id": account,
+        "region": core["region"],
+        "stage": core["stage"],
+        "api_url": url,
+        "auth_mode": "iam",
+        "allow_writes": False,
+        "allow_triage": False,
+        "enabled": True,
+    }
+
+
+def check_agent(api, body):
+    code, view = api.request("GET", f"/v1/agents/{body['agent_id']}")
+    if code == 404 and isinstance(view, dict) and view.get("code") == "agent_not_found":
+        return {"state": "absent"}
+    require(
+        code == 200 and isinstance(view, dict) and isinstance(view.get("agent"), dict),
+        "Fleet did not confirm the queried registration",
+    )
+    observed = view["agent"]
+    require(
+        all(observed.get(key) == value for key, value in body.items()),
+        "An existing registration differs from the reviewed member",
+    )
+    observation = view.get("observation")
+    healthy = isinstance(observation, dict) and view.get("status_stale") is False
+    return {
+        "state": "registered",
+        "registration_revision": observed.get("rev"),
+        "fleet_health": observation.get("health", "unverified") if healthy else "unverified",
+        "detection_polling_verified": False,
+    }
+
+
+def require_unique_member(api, body):
+    for row in api.agents()["items"]:
+        observed = row.get("agent", {})
+        same = all(observed.get(key) == body[key] for key in ("account_id", "region", "stage"))
+        require(
+            not same or observed.get("agent_id") == body["agent_id"],
+            "A different Fleet registration already owns this Core installation",
+        )
+
+
+def plan(args, config):
+    require("fleet" in config, "This installation has no reviewed Fleet Manager")
+    stack_id, body = membership(args, config)
+    api = fleet_api(args, config)
+    require(check_agent(api, body)["state"] == "absent", "This Core is already registered")
+    require_unique_member(api, body)
+    receipt = getattr(args, "stackset_receipt", None)
+    review = {
+        "schema": SCHEMA,
+        "plan_sha256": args.plan_sha256,
+        "stack_id": stack_id,
+        "profile": getattr(args, "profile", None) or config["core"]["profile"],
+        "stackset_receipt": str(receipt.absolute()) if receipt else None,
+        "stackset_receipt_sha256": getattr(args, "stackset_receipt_sha256", None),
+        "registration": body,
+        "effects": (
+            "Adds one enabled IAM registration with writes and triage disabled. Fleet may "
+            "queue a read-only first inventory poll."
+        ),
+    }
+    private_write(args.output, review)
+    return {
+        "registration_review": str(args.output),
+        "registration_sha256": artifacts.sha256(encode(review)),
+        "registered": False,
+    }
+
+
+def load_review(args, config):
+    require("fleet" in config, "This installation has no reviewed Fleet Manager")
+    value = read_json(args.registration_review, args.registration_sha256)
+    body = value.get("registration")
+    core = config["core"]
+    accounts = config.get("organization", {}).get("target_account_ids", [core["account_id"]])
+    require(
+        value.get("schema") == SCHEMA
+        and value.get("plan_sha256") == args.plan_sha256
+        and isinstance(body, dict)
+        and body.get("account_id") in accounts
+        and body.get("region") == core["region"]
+        and body.get("stage") == core["stage"]
+        and body.get("agent_id") == f"core-{body['account_id']}-{core['region']}-{core['stage']}"
+        and body.get("auth_mode") == "iam"
+        and body.get("allow_writes") is False
+        and body.get("enabled") is True
+        and body.get("allow_triage") is False,
+        "Registration review differs from this installation scope",
+    )
+    agent_id(body.get("agent_id"))
+    return value, body
+
+
+def status(args, config):
+    _, body = load_review(args, config)
+    status = check_agent(fleet_api(args, config), body)
+    if status["state"] == "absent" and claim_file(args, body).exists():
+        status["state"] = "registration-unconfirmed"
+    return {"agent_id": body["agent_id"], **status}
+
+
+def claim_file(args, body):
+    return companion(args.plan, body["agent_id"], "register-started.json")
+
+
+def apply(args, config):
+    review, body = load_review(args, config)
+    receipt = review["stackset_receipt"]
+    member = Namespace(
+        plan=args.plan,
+        plan_sha256=args.plan_sha256,
+        target_account_id=body["account_id"],
+        profile=review["profile"],
+        stackset_receipt=Path(receipt) if receipt else None,
+        stackset_receipt_sha256=review["stackset_receipt_sha256"],
+    )
+    stack_id, registration = membership(member, config)
+    require(
+        stack_id == review["stack_id"] and registration == body,
+        "Core identity changed after registration review",
+    )
+    api = fleet_api(args, config)
+    require(
+        check_agent(api, body)["state"] == "absent",
+        "The original registration already exists. Read its status",
+    )
+    require_unique_member(api, body)
+    claim = claim_file(args, body)
+    require(
+        not claim.exists(),
+        "A registration was attempted. Check registration-status with its exact "
+        "review before any further action",
+    )
+    private_write(
+        claim, {"registration_sha256": args.registration_sha256, "agent_id": body["agent_id"]}
+    )
+    try:
+        code, _ = api.request("POST", "/v1/agents", body)
+        if code == 201:
+            observed = check_agent(api, body)
+            if observed["state"] == "registered":
+                return {"agent_id": body["agent_id"], **observed}
+    except FleetManagerError:
+        pass
+    raise FleetManagerError(
+        "Fleet did not confirm registration. Use registration-status with the original review"
+    ) from None

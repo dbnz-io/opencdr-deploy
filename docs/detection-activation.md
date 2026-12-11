@@ -64,6 +64,18 @@ file/digest. A superseded plan cannot reactivate reads.
    explicitly enable Fleet detection polling. Portable Fleet releases now default
    detection polling to disabled; existing installations retain their saved setting.
 
+## A fresh StackSet member
+
+Use the complete first-install sequence in the
+[StackSets implementation guidelines](stacksets-implementation-guidelines.md#5-verify-activate-and-register-each-new-core-member).
+The StackSet path binds the original creation plan and successful observation to
+the exact generated member stack ARN, stable template and runtime. The
+administrator-side profile reads the original AWS operation and the member's
+recovery lock in the reviewed bucket. A distinct member profile performs the
+Core checks and writes the existing guarded activation transaction. Apply uses
+the digest printed by the activation planner. Guarded runtime updates and
+recovery of StackSet members require a separate supported procedure.
+
 ## Later upgrades of an activated feed
 
 Prepare/apply a pause before planning the next release:

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "opencdr-deploy"
-version = "0.7.0"
+version = "0.8.0.dev2"
 description = "Install and manage multiple OpenCDR Core deployments"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -43,9 +43,23 @@ Issues = "https://github.com/dbnz-io/opencdr-deploy/issues"
 
 [project.scripts]
 opencdr-deploy = "opencdr_deploy.cli:main"
+ocdr = "opencdr_deploy.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/opencdr_deploy"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"docs/manual-installation.md" = "opencdr_deploy/docs/manual-installation.md"
+"docs/prebuilt-releases.md" = "opencdr_deploy/docs/prebuilt-releases.md"
+"docs/detection-activation.md" = "opencdr_deploy/docs/detection-activation.md"
+"docs/stacksets-deployments.md" = "opencdr_deploy/docs/stacksets-deployments.md"
+"docs/stacksets-implementation-guidelines.md" = "opencdr_deploy/docs/stacksets-implementation-guidelines.md"
+"docs/stackset-inventory.md" = "opencdr_deploy/docs/stackset-inventory.md"
+"docs/standalone-core-upgrade.md" = "opencdr_deploy/docs/standalone-core-upgrade.md"
+"docs/regional-installation.md" = "opencdr_deploy/docs/regional-installation.md"
+
+[tool.hatch.build.targets.sdist.force-include]
+"docs/manual-installation.md" = "docs/manual-installation.md"
 
 [tool.pytest.ini_options]
 addopts = "-q"

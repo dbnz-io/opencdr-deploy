@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import importlib.metadata
 import json
@@ -13,7 +14,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Sequence
+from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -26,7 +29,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from . import __version__, artifacts
 from .core_api import CoreAPI
 from .fleet import FleetConfigError, load_fleet_config
-from .fleet_api import FleetManagerError
+from .fleet_api import FleetManagerError, endpoint
 from .fleet_manager import configure_parser as configure_fleet_parser
 from .fleet_manager import execute as execute_fleet
 from .sources import (
@@ -89,25 +92,57 @@ def _path(value: str | Path) -> Path:
     return Path(value).expanduser().resolve()
 
 
-def load_registry(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        return {"version": 1, "deployments": {}}
+class Registry(dict):
+    """Keep the original snapshot so simultaneous CLI commands cannot overwrite it."""
+
+    def __init__(self, data: dict[str, Any]):
+        super().__init__(data)
+        self.original = deepcopy(data)
+
+
+def read_registry(path: Path) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return {"version": 1, "deployments": {}}
     except (OSError, json.JSONDecodeError) as exc:
         raise DeployError(f"Cannot read deployment registry {path}: {exc}") from exc
-    if data.get("version") != 1 or not isinstance(data.get("deployments"), dict):
+    if (
+        not isinstance(data, dict)
+        or data.get("version") != 1
+        or not isinstance(data.get("deployments"), dict)
+        or not isinstance(data.get("fleet_managers", {}), dict)
+    ):
         raise DeployError(f"Unsupported deployment registry format in {path}")
     return data
 
 
+def load_registry(path: Path) -> Registry:
+    return Registry(read_registry(path))
+
+
 def save_registry(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
-    os.chmod(temporary, 0o600)
-    temporary.replace(path)
-    os.chmod(path, 0o600)
+    lock_path = path.with_name(path.name + ".lock")
+    with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "wb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if isinstance(data, Registry) and read_registry(path) != data.original:
+            raise DeployError(
+                "The local deployment registry changed during this command. Recheck its current "
+                "entries and any original AWS operation before trying again."
+            )
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as file:
+            temporary = Path(file.name)
+            try:
+                file.write(json.dumps(data, indent=2, sort_keys=True) + "\n")
+                file.flush()
+                os.fsync(file.fileno())
+                file.close()
+                temporary.replace(path)
+            finally:
+                temporary.unlink(missing_ok=True)
+        if isinstance(data, Registry):
+            data.original = deepcopy(dict(data))
 
 
 def require_name(name: str) -> str:
@@ -141,6 +176,9 @@ def parse_assignment(raw: str) -> tuple[str, str]:
 
 
 def validate_deployment(deployment: dict[str, Any], *, require_repository: bool = True) -> None:
+    if "prebuilt" in deployment:
+        validate_prebuilt_core(deployment)
+        return
     for field in ("repository", "stage", "region"):
         if not isinstance(deployment.get(field), str) or not deployment[field].strip():
             raise DeployError(f"Deployment field {field!r} is required")
@@ -162,6 +200,42 @@ def validate_deployment(deployment: dict[str, Any], *, require_repository: bool 
         validate_parameter(key, str(value))
 
 
+def validate_prebuilt_core(deployment: dict[str, Any]) -> None:
+    reference = deployment.get("prebuilt")
+    account = deployment.get("expected_account_id")
+    stage = deployment.get("stage")
+    region = deployment.get("region")
+    profile = deployment.get("aws_profile")
+    api_url = deployment.get("api_url")
+    if (
+        not isinstance(reference, dict)
+        or set(reference) != {"plan_sha256", "release_sha256", "template_sha256", "stack_id"}
+        or not all(
+            isinstance(reference[key], str) and re.fullmatch(r"[a-f0-9]{64}", reference[key])
+            for key in ("plan_sha256", "release_sha256", "template_sha256")
+        )
+        or not isinstance(account, str)
+        or not re.fullmatch(r"\d{12}", account)
+        or not isinstance(stage, str)
+        or not re.fullmatch(r"[a-z][a-z0-9-]{0,17}", stage)
+        or not isinstance(region, str)
+        or not re.fullmatch(r"[a-z]{2}(?:-[a-z]+)+-\d+", region)
+        or not isinstance(profile, str)
+        or not profile.strip()
+        or deployment.get("auth_mode") != "iam"
+        or not isinstance(deployment.get("access"), str)
+        or not isinstance(api_url, str)
+        or not re.fullmatch(
+            rf"arn:aws:cloudformation:{region}:{account}:stack/"
+            rf"(?:opencdr-{stage}|StackSet-[A-Za-z0-9-]{{1,119}})/"
+            r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}",
+            str(reference["stack_id"]),
+        )
+    ):
+        raise DeployError("Invalid adopted Core record. Adopt it again from the original plan.")
+    endpoint(api_url, region, stage)
+
+
 def require_deployment(registry: dict[str, Any], name: str) -> dict[str, Any]:
     try:
         deployment = registry["deployments"][name]
@@ -172,6 +246,11 @@ def require_deployment(registry: dict[str, Any], name: str) -> dict[str, Any]:
 
 
 def repository(deployment: dict[str, Any]) -> Path:
+    if "prebuilt" in deployment:
+        raise DeployError(
+            "This command needs a Core source checkout. For an adopted Core, use 'status', "
+            "'doctor', 'api request' or the reviewed prebuilt 'release' commands."
+        )
     return _path(deployment["repository"])
 
 
@@ -514,6 +593,17 @@ def build_deployment(
 
 
 def deployment_status(name: str, deployment: dict[str, Any]) -> dict[str, Any]:
+    if "prebuilt" in deployment:
+        return {
+            "deployment": name,
+            "kind": "prebuilt",
+            "account": deployment["expected_account_id"],
+            "stage": deployment["stage"],
+            "region": deployment["region"],
+            "service_endpoint": deployment["api_url"],
+            "adopted_installation": deployment["prebuilt"],
+            "core_status": CoreAPI(prebuilt_core_connection(deployment)).verify(),
+        }
     response = aws_json(
         deployment,
         ["cloudformation", "describe-stacks", "--stack-name", stack_name(deployment)],
@@ -766,6 +856,27 @@ def verify_api_identity(connection: dict[str, Any], timeout: float) -> None:
         )
 
 
+def prebuilt_core_connection(deployment: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "url": deployment["api_url"],
+        "aws_profile": deployment["aws_profile"],
+        "access": deployment["access"],
+        "deployment": {
+            "account_id": deployment["expected_account_id"],
+            "home_region": deployment["region"],
+            "stage": deployment["stage"],
+        },
+    }
+
+
+def iam_api_request(connection, method, path, body) -> int:
+    client = CoreAPI(connection)
+    client.verify()
+    code, result = client.request(method, path, body)
+    print(json.dumps(result, indent=2, default=str))
+    return 0 if 200 <= code < 300 else 1
+
+
 def api_request(args: argparse.Namespace, deployment: dict[str, Any] | None = None) -> int:
     parsed = urlsplit(args.path)
     if (
@@ -787,14 +898,12 @@ def api_request(args: argparse.Namespace, deployment: dict[str, Any] | None = No
 
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         raise DeployError("API timeout must be a positive finite number")
+    if deployment is not None and "prebuilt" in deployment:
+        return iam_api_request(prebuilt_core_connection(deployment), args.method, path, body)
     if getattr(args, "connection", None):
         connection = api_connection(args.connection)
         if connection.get("auth_mode") == "iam":
-            client = CoreAPI(connection)
-            client.verify()
-            code, result = client.request(args.method, path, body)
-            print(json.dumps(result, indent=2, default=str))
-            return 0 if 200 <= code < 300 else 1
+            return iam_api_request(connection, args.method, path, body)
         verify_api_identity(connection, args.timeout)
         env = {"OPENCDR_API_URL": connection["url"], "OPENCDR_API_KEY": connection["key"]}
     else:
@@ -802,7 +911,7 @@ def api_request(args: argparse.Namespace, deployment: dict[str, Any] | None = No
             raise DeployError("API request requires --connection FILE or --deployment NAME")
         env = api_environment(deployment)
         if env.get("OPENCDR_AUTH_MODE") == "iam":
-            client = CoreAPI(
+            return iam_api_request(
                 {
                     "url": env["OPENCDR_API_URL"],
                     "aws_profile": deployment.get("aws_profile"),
@@ -812,12 +921,11 @@ def api_request(args: argparse.Namespace, deployment: dict[str, Any] | None = No
                         "home_region": deployment["region"],
                         "stage": deployment["stage"],
                     },
-                }
+                },
+                args.method,
+                path,
+                body,
             )
-            client.verify()
-            code, result = client.request(args.method, path, body)
-            print(json.dumps(result, indent=2, default=str))
-            return 0 if 200 <= code < 300 else 1
     payload = json.dumps(body).encode() if body is not None else None
     request = Request(
         env["OPENCDR_API_URL"].rstrip("/") + path,
@@ -854,8 +962,9 @@ def cmd_installations(args: argparse.Namespace, registry: dict[str, Any], path: 
                 "region": item["region"],
                 "aws_profile": item.get("aws_profile"),
                 "expected_account_id": item.get("expected_account_id"),
-                "repository": item["repository"],
+                "repository": item.get("repository"),
                 "core_version": (item.get("source") or {}).get("version"),
+                **({"kind": "prebuilt"} if "prebuilt" in item else {}),
             }
             for name, item in sorted(registry["deployments"].items())
         ]
@@ -866,8 +975,12 @@ def cmd_installations(args: argparse.Namespace, registry: dict[str, Any], path: 
         return 0
     if args.installations_command == "add":
         name = require_name(args.name)
-        if name in registry["deployments"] and not args.replace:
-            raise DeployError(f"Deployment {name!r} already exists; use --replace to update it")
+        existing = registry["deployments"].get(name)
+        if existing is not None:
+            if "prebuilt" in existing:
+                raise DeployError(f"{name!r} is an adopted prebuilt Core. Use a new name.")
+            if not args.replace:
+                raise DeployError(f"Deployment {name!r} already exists; use --replace to update it")
         parameters = dict(parse_assignment(item) for item in args.param)
         for key, value in (
             ("archiveEnabled", args.archive),
@@ -903,6 +1016,7 @@ def cmd_installations(args: argparse.Namespace, registry: dict[str, Any], path: 
         return 0
     if args.installations_command == "versions":
         item = require_deployment(registry, args.name)
+        repository(item)
         source = item.get("source") or {}
         root = _path(args.source_root or source.get("root") or DEFAULT_SOURCE_ROOT)
         versions = installed_versions(root, args.name)
@@ -913,6 +1027,7 @@ def cmd_installations(args: argparse.Namespace, registry: dict[str, Any], path: 
         return 0
     if args.installations_command == "upgrade":
         item = require_deployment(registry, args.name)
+        repository(item)
         current_source = item.get("source")
         if not current_source:
             raise DeployError("A local-repository installation cannot be upgraded automatically")
@@ -957,6 +1072,8 @@ def check_fleet_registry_bindings(specs: list[dict[str, Any]], registry: dict[st
         name = require_name(spec["name"])
         existing = registry["deployments"].get(name)
         if existing:
+            if "prebuilt" in existing:
+                raise DeployError(f"{name!r} is an adopted prebuilt Core. Use a new name.")
             fields = ("stage", "region", "expected_account_id")
             if any(
                 existing.get(key) is not None and existing[key] != spec.get(key) for key in fields
@@ -995,10 +1112,30 @@ def cmd_apply(args: argparse.Namespace, registry: dict[str, Any], registry_path:
     if selected:
         specs = [spec for spec in specs if spec["name"] in selected]
 
+    failures: list[tuple[str, str]] = []
+    if args.deploy and not args.dry_run:
+        unpinned = [spec["name"] for spec in specs if not spec["expected_account_id"]]
+        if unpinned:
+            message = "expected_account_id is required for apply --deploy"
+            if not args.continue_on_error:
+                raise DeployError(f"{message}: {', '.join(unpinned)}")
+            for name in unpinned:
+                failures.append((name, message))
+                print(f"FAIL  {name}: {message}", file=sys.stderr)
+            specs = [spec for spec in specs if spec["expected_account_id"]]
+
+    if args.deploy and not getattr(args, "per_account", False) and len(specs) > 1:
+        target_accounts = {spec["expected_account_id"] for spec in specs}
+        if len(target_accounts) > 1 or None in target_accounts:
+            raise DeployError(
+                "Multi-account deployment defaults to service-managed StackSets. "
+                "Prepare and apply an exact reviewed plan with 'opencdr-deploy stacksets'. "
+                "Use --per-account for explicitly independent installations."
+            )
+
     check_fleet_registry_bindings(specs, registry)
 
     resolved: list[tuple[str, dict[str, Any]]] = []
-    failures: list[tuple[str, str]] = []
     for spec in specs:
         name = require_name(spec["name"])
         try:
@@ -1028,7 +1165,7 @@ def cmd_apply(args: argparse.Namespace, registry: dict[str, Any], registry_path:
             if not args.continue_on_error:
                 return 1
 
-    if not args.dry_run:
+    if resolved and not args.dry_run:
         for name, item in resolved:
             registry["deployments"][name] = item
         save_registry(registry_path, registry)
@@ -1228,6 +1365,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--deployment", help="named deployment to operate on")
     commands = parser.add_subparsers(dest="command", required=True)
 
+    from . import guided_install
+
+    guided_install.configure(commands)
     configure_fleet_parser(commands)
     from . import workflows
 
@@ -1241,6 +1381,9 @@ def build_parser() -> argparse.ArgumentParser:
     from . import organizations
 
     organizations.configure(commands)
+    from . import stacksets
+
+    stacksets.configure(commands)
     from . import usage_telemetry
 
     usage_telemetry.configure(commands)
@@ -1308,6 +1451,9 @@ def build_parser() -> argparse.ArgumentParser:
     apply.add_argument("--select", action="append", default=[], metavar="NAME")
     apply.add_argument("--prepare", action="store_true")
     apply.add_argument("--deploy", action="store_true")
+    apply.add_argument(
+        "--per-account", action="store_true", help="explicitly deploy independent account stacks"
+    )
     apply.add_argument("--runtime-only", action="store_true")
     apply.add_argument("--skip-submodules", action="store_true")
     apply.add_argument("--continue-on-error", action="store_true")
@@ -1435,6 +1581,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(normalize_operator_argv(argv))
     registry_path = _path(args.registry)
     try:
+        if args.command == "install":
+            from . import guided_install
+
+            return guided_install.run(args, registry_path)
         if args.command == "ownership":
             from . import ownership_migration
 
@@ -1451,6 +1601,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             from . import organizations
 
             return organizations.run(args)
+        if args.command == "stacksets":
+            from . import stacksets
+
+            return stacksets.run(args)
         if args.command == "subscription":
             from . import subscription
 
@@ -1469,10 +1623,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.file and args.data:
                 raise DeployError("--file and --data are mutually exclusive")
             return api_request(args)
+        if args.command == "release" and args.release_command == "plan":
+            from .stacksets import release_uses_stacksets
+
+            if release_uses_stacksets(args):
+                return artifacts.run(args)
         registry = load_registry(registry_path)
         if args.command == "fleet":
             if args.deployment:
                 raise DeployError("Fleet commands use --fleet NAME; do not mix --deployment")
+            if args.fleet_command in {"connect", "deploy", "package", "recover"}:
+                existing = registry.get("fleet_managers", {}).get(args.name, {})
+                if "prebuilt" in existing:
+                    raise DeployError(
+                        "This Fleet name is bound to an adopted prebuilt installation. "
+                        "Use a reviewed prebuilt release or choose a new local name."
+                    )
             return execute_fleet(
                 args, registry, registry_path, runner=run, save_registry=save_registry
             )
@@ -1488,6 +1654,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise DeployError(f"{args.command!r} requires --deployment NAME")
         name = require_name(args.deployment)
         deployment = require_deployment(registry, name)
+        if "prebuilt" in deployment:
+            if args.command in {"doctor", "status"}:
+                print(json.dumps(deployment_status(name, deployment), indent=2, sort_keys=True))
+                return 0
+            if args.command == "api" and args.api_command == "request":
+                if args.file and args.data:
+                    raise DeployError("--file and --data are mutually exclusive")
+                return api_request(args, deployment)
         repo = repository(deployment)
 
         if args.command == "doctor":

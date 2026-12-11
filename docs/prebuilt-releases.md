@@ -97,6 +97,13 @@ The candidate build workflow requires the `release-build` GitHub environment,
 review artifacts without publishing a public release. The IAM-capable Core must
 first pass the existing internal-to-public promotion process; older public Core
 tags do not become compatible merely by upgrading this CLI.
+## Deploy across multiple AWS accounts
+
+Use the [StackSet workflow](stacksets-deployments.md) for a new installation
+across AWS Organizations member accounts. Providing the Organization/OU
+scope to `release plan` chooses the StackSet planner. Run a reviewed
+StackSet plan with `stacksets apply`.
+
 ## Detection read activation
 
 Core releases containing the durable feed require the
@@ -106,4 +113,3 @@ progress remain gated. Before upgrading an activated feed, pause its reads with
 Deploy. Release execution rechecks this boundary and claims a deployment barrier.
 Portable Fleet releases default detection polling to disabled; enable it explicitly
 after Core activation and reviewed consumer recovery.
-
