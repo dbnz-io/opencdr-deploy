@@ -97,6 +97,25 @@ The candidate build workflow requires the `release-build` GitHub environment,
 review artifacts without publishing a public release. The IAM-capable Core must
 first pass the existing internal-to-public promotion process; older public Core
 tags do not become compatible merely by upgrading this CLI.
+
+### Prepare component assets for the pip release
+
+After clean-install and retained-stack verification, attach each component's
+`release.json`, `template.json` and `runtime.zip` to the exact reviewed tag in
+its GitHub repository (`dbnz-io/opencdr` and `dbnz-io/opencdr-fleet-manager`).
+Record the SHA-256 of each reviewed `release.json` from the build evidence.
+Review and commit the pins in
+`src/opencdr_deploy/data/official-release-set.json`. Use the same
+`opencdr.release-set/v1` / `guided-install/1` schema as the administrator's
+[signed release catalogue](manual-installation.md#approved-release-catalogue).
+Use both `core` and `fleet` entries, the corresponding versioned GitHub
+`release.json` asset URLs, and their reviewed manifest digests.
+
+Test the installed wheel in a clean environment with
+`ocdr release sync --official`. The pip publication workflow runs this
+download and verification against both reviewed releases before either PyPI
+upload. Uploading the Python CLI and publishing the component deployment assets
+are separate release steps.
 ## Deploy across multiple AWS accounts
 
 Use the [StackSet workflow](stacksets-deployments.md) for a new installation

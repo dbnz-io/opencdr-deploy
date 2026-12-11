@@ -3,8 +3,8 @@
 Choose a standalone Core for one AWS account, or Fleet Manager and one or more
 member Cores for an AWS Organization. Each command below runs directly on your
 workstation. The interactive wizard and an AI assistant are optional. Install
-the exact reviewed wheel for this build and verify `ocdr install --help` first.
-The published `v0.7.0` tag provides the earlier `opencdr-deploy` commands. This guide ships with the local `0.8.0.dev2` candidate.
+the matching guided release from PyPI or use an exact reviewed local wheel
+while it is a candidate. Verify `ocdr install --help` first.
 See [regional installation and preflight](regional-installation.md) for the guided Region and Fleet choices.
 
 When a matching Core or Fleet Manager already exists, use **Connect an existing
@@ -47,6 +47,21 @@ or approved secret storage. Use the Control Plane's protected connection form
 when providing the bundle.
 
 ## Approved release catalogue
+
+For a CLI release that includes official component pins, download and verify
+the required artifacts without AWS access:
+
+```sh
+ocdr release sync --official --component core
+# For a new Fleet Manager and its member Cores:
+ocdr release sync --official
+```
+
+The CLI uses exact component tags and manifest digests shipped in its wheel.
+Each manifest pins its CloudFormation template and Lambda runtime. Reusing an
+existing Fleet Manager requires no Fleet download. `ocdr install` offers the
+official artifact during setup. Candidate wheels without official pins can use
+the signed or offline options below.
 
 Provision the independent trust file below, then run `ocdr release sync` with
 the HTTPS URL of `approved-releases.json` from your release administrator. The

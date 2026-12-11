@@ -58,6 +58,8 @@ def selected_profile(profiles):
 
 
 def release(part):
+    from . import official_releases
+
     product = guide.PRODUCTS[part]
     approved = guided_releases.reviewed_release(part, product)
     if approved:
@@ -66,8 +68,22 @@ def release(part):
         if ask("Use this release? Type yes or no for a custom pinned artifact", "yes") == "yes":
             return directory, pin
     else:
-        print(f"No approved {product} release was found in {guided_releases.home_directory()}.")
-        print("Get a compatible artifact and separate approval from your release administrator.")
+        entry = official_releases.catalogue().get(part)
+        if entry:
+            print(f"Pinned official {product} release: {entry['url']}")
+            if (
+                ask("Use the pinned official release? Type yes or no for a custom artifact", "yes")
+                == "yes"
+            ):
+                try:
+                    directory, pin, version = official_releases.fetch_component(part, entry)
+                except FleetManagerError as error:
+                    print(error)
+                else:
+                    print(f"Verified official {product} {version} against this CLI's release pins.")
+                    return directory, pin
+        else:
+            print(official_releases.UNAVAILABLE)
     directory = ask("Directory for a pinned release")
     pin = ask("SHA-256 from your reviewed release source")
     guide.require(

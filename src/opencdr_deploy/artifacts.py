@@ -72,7 +72,7 @@ def load_release(path, expected_digest):
     return manifest, template
 
 
-def download_release(url, expected_digest, destination):
+def download_release(url, expected_digest, destination, *, opener=None):
     parsed = urlsplit(url)
     if (
         parsed.scheme != "https"
@@ -88,13 +88,14 @@ def download_release(url, expected_digest, destination):
     if destination.exists():
         raise FleetManagerError("Download destination must be new")
     destination.mkdir(parents=True)
+    opener = opener or open_request
     for name, limit in (
         ("release.json", 64_000),
         ("template.json", 1_000_000),
         ("runtime.zip", 250_000_000),
     ):
         request = Request(url.rsplit("/", 1)[0] + "/" + name)
-        with open_request(request, timeout=60) as response:
+        with opener(request, timeout=60) as response:
             if response.code != 200:
                 raise FleetManagerError("Release download failed")
             data = response.read(limit + 1)
@@ -620,10 +621,18 @@ def configure_parser(commands):
         action="store_true",
         help="review adding StackSet artifact protections to the original OpenCDR bucket stack",
     )
-    sync = actions.add_parser(
-        "sync", help="verify and cache a compatible signed Core and Fleet release set"
+    sync = actions.add_parser("sync", help="verify and cache approved deployment artifacts")
+    source = sync.add_mutually_exclusive_group(required=True)
+    source.add_argument("url", nargs="?", help="HTTPS URL for your signed approved-releases.json")
+    source.add_argument(
+        "--official", action="store_true", help="download releases pinned in this CLI build"
     )
-    sync.add_argument("url", help="HTTPS URL for your approved-releases.json")
+    sync.add_argument(
+        "--component",
+        choices=("core", "fleet"),
+        action="append",
+        help="with --official, fetch only selected components (default: both)",
+    )
     export = actions.add_parser(
         "export", help="maintainer: export an audited compiled template and ZIP"
     )
@@ -782,6 +791,13 @@ def flag_catalog(directory, manifest_sha256):
 
 def run(args):
     if args.release_command == "sync":
+        if args.official:
+            from .official_releases import sync_official
+
+            print(json.dumps(sync_official(args.component), indent=2))
+            return 0
+        if args.component:
+            raise FleetManagerError("--component requires --official")
         from .guided_release_index import sync
 
         print(json.dumps(sync(args.url), indent=2))
