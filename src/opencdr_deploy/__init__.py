@@ -1,3 +1,3 @@
 """OpenCDR deployment and installation management."""
 
-__version__ = "0.8.0.dev2"
+__version__ = "2.0.0.dev1"

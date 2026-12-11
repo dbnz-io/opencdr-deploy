@@ -56,6 +56,10 @@ def _index(directory, root):
     content = verify_signed_document(
         directory / CATALOG, directory / (CATALOG + ".sig"), root / TRUST
     )
+    return hashlib.sha256(content).hexdigest(), _entries(content)
+
+
+def _entries(content):
     try:
         value = json.loads(content)
         if (
@@ -82,7 +86,7 @@ def _index(directory, root):
         raise FleetManagerError(
             "The signed index is not a compatible Core and Fleet release set"
         ) from exc
-    return hashlib.sha256(content).hexdigest(), releases
+    return releases
 
 
 def _verified_part(directory, part, pin, product):

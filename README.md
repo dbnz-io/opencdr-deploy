@@ -42,26 +42,30 @@ installed tool. These shell commands apply to macOS/Linux or Windows WSL.
 
 ## Guided and manual installation
 
-The guided installer and workspace-bound Core IAM connection are part of this
-unpublished build. The published `v0.7.0` tag provides the earlier
-`opencdr-deploy` commands described below. For the new installer, use the exact
-reviewed wheel from this source.
+The guided installer runs as `ocdr`. Once a guided release is on PyPI, install
+it in a dedicated Python environment:
 
 ```bash
-python -m pip install --force-reinstall /path/to/reviewed/opencdr_deploy-0.8.0.dev2-py3-none-any.whl
-ocdr install --help
-ocdr install inspect
+python -m pip install --upgrade ocdr
 ocdr install
 ```
+
+`ocdr` installs the matching `opencdr-deploy` package, which owns both CLI
+commands. The guided release is currently a source candidate. Use a reviewed
+local wheel to try it before publication. If you installed a historical
+`ocdr` Core wheel from GitHub, use a separate Python environment for this CLI.
 
 The wizard discovers Region availability, checks deployment and forwarding access,
 and lets you choose separate Core stacks or a home Core with EventBridge forwarding.
 Select **Reuse an existing Fleet Manager** to attach new Cores to that Fleet.
 See [regional installation and preflight](docs/regional-installation.md).
 
-Use your organization’s [signed local release catalogue](docs/manual-installation.md#approved-release-catalogue)
-for compatible Core and Fleet artifacts. The installer also shows the reviewed
-artifact-bucket bootstrap commands for the selected account and Region.
+The installer fetches and verifies the official Core artifact pinned in the CLI
+release when you need a new Core. It fetches a Fleet Manager artifact when you
+choose to deploy a new Fleet Manager. You can also use your organization's
+[signed release catalogue](docs/manual-installation.md#approved-release-catalogue)
+or approved offline artifacts. The installer shows the reviewed artifact-bucket
+bootstrap commands for the selected account and Region.
 
 Choose one AWS account for standalone Core or select the AWS Organization and
 member targets for a Fleet installation. The installer asks before reading AWS
@@ -637,24 +641,24 @@ handling guidance.
 
 ## Releasing to PyPI
 
-Releases use PyPI Trusted Publishing; no PyPI API token is stored in GitHub.
+Releases use PyPI Trusted Publishing through GitHub OIDC.
 
-Maintainers must configure these once:
+1. Use the existing `pypi` environment and PyPI publisher for
+   `opencdr-deploy`. Create a `pypi-ocdr` GitHub environment and configure a
+   pending PyPI publisher for project `ocdr`, owner `dbnz-io`, repository
+   `opencdr-deploy`, workflow `publish.yml`, and environment `pypi-ocdr`.
+   [Create a PyPI project with a Trusted Publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
+2. Publish the reviewed [Core and Fleet deployment assets](docs/prebuilt-releases.md#prepare-component-assets-for-the-pip-release)
+   and commit both verified manifest pins.
+3. Set `project.version` and `opencdr_deploy.__version__` to the same version.
+   The `ocdr` alias inherits that version and requires the exact matching
+   `opencdr-deploy` distribution.
+4. Merge after CI passes and publish the GitHub Release with tag `v<version>`.
 
-1. Create a GitHub environment named `pypi` and require reviewer approval if
-   appropriate.
-2. On PyPI, configure a trusted publisher for owner `dbnz-io`, repository
-   `opencdr-deploy`, workflow `publish.yml`, environment `pypi`. A pending
-   publisher can create the project on first release.
-3. Update `project.version` and `opencdr_deploy.__version__` to the same value.
-4. Merge the version change after CI passes, then publish a GitHub Release whose
-   tag is exactly `v<version>` (for example `v0.1.0`).
-
-The publish workflow rebuilds from the release commit, verifies the tag/version,
-checks both distributions, uploads them as a workflow artifact, and publishes
-through GitHub OIDC. PyPI project names are global; `opencdr-deploy` was
-unregistered when this repository was initialized, but the pending publisher
-should be configured before announcing the first release.
+The workflow builds both distributions, installs the CLI through the alias,
+and downloads and verifies the pinned deployment files. It uploads
+`opencdr-deploy` to PyPI first and then publishes `ocdr`. If only the alias
+job fails, rerun the failed job after resolving its publishing error.
 
 ## License
 

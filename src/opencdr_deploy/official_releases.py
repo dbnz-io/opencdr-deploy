@@ -1,0 +1,141 @@
+"""Download the component releases pinned in the installed Deploy distribution."""
+
+from __future__ import annotations
+
+import re
+import stat
+from errno import EEXIST, ENOTEMPTY
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.error import URLError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+from . import artifacts
+from .core_console_observer import verify_native_observer
+from .fleet_api import FleetManagerError
+from .guided_release_index import PRODUCTS, _entries, _local_directory
+from .guided_releases import home_directory
+
+CATALOG = Path(__file__).with_name("data") / "official-release-set.json"
+RELEASES = "https://github.com/dbnz-io"
+ASSET_HOST = "release-assets.githubusercontent.com"
+TAG = r"v(\d+\.\d+\.\d+(?:-[A-Za-z0-9][A-Za-z0-9.-]*)?)"
+UNAVAILABLE = (
+    "This CLI build has no pinned official Core and Fleet release set. "
+    "Supply an approved signed catalogue or an independently reviewed artifact."
+)
+
+
+def _version(part, url):
+    prefix = re.escape(f"{RELEASES}/{PRODUCTS[part]}/releases/download/")
+    match = re.fullmatch(prefix + TAG + r"/release\.json", url)
+    if match is None:
+        raise FleetManagerError("Official component URLs must name exact OpenCDR GitHub tags")
+    return match.group(1)
+
+
+def catalogue():
+    try:
+        with CATALOG.open("rb") as stream:
+            raw = stream.read(32_769)
+        if len(raw) > 32_768:
+            raise ValueError("catalogue size")
+        entries = _entries(raw)
+        for part, entry in entries.items():
+            _version(part, entry["url"])
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, FleetManagerError) as error:
+        raise FleetManagerError("The CLI's pinned official release catalogue is invalid") from error
+    return entries
+
+
+class _GitHubReleaseRedirect(HTTPRedirectHandler):
+    max_redirections = 1
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        original = urlsplit(req.full_url)
+        target = urlsplit(newurl)
+        if (
+            (original.scheme, original.netloc) != ("https", "github.com")
+            or target.scheme != "https"
+            or target.netloc != ASSET_HOST
+            or target.fragment
+            or not target.path.startswith("/")
+        ):
+            raise FleetManagerError("The official GitHub release redirected outside its asset host")
+        return Request(newurl)
+
+
+_open_asset = build_opener(_GitHubReleaseRedirect()).open
+
+
+def _verify_component(directory, part, pin, version):
+    _local_directory(directory)
+    for name in ("release.json", "template.json", "runtime.zip"):
+        info = (directory / name).lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != directory.stat().st_uid
+            or info.st_mode & 0o022
+        ):
+            raise FleetManagerError("The cached official release contains an unsafe file")
+    manifest, template = artifacts.load_release(directory, pin)
+    if manifest["product"] != PRODUCTS[part] or manifest["version"] != version:
+        raise FleetManagerError("Official component manifest does not match its product and tag")
+    if part == "core":
+        if template.get("Resources", {}).get("DetectionFeedTable", {}).get("Type") != (
+            "AWS::DynamoDB::Table"
+        ):
+            raise FleetManagerError("The official Core release lacks guided detection activation")
+        verify_native_observer(template)
+    elif (
+        "PlatformBootstrapRoleArn" not in template["Parameters"]
+        or template["Parameters"].get("PlatformExternalId", {}).get("NoEcho") is not True
+        or "FleetManagerApiUrl" not in template.get("Outputs", {})
+    ):
+        raise FleetManagerError(
+            "The official Fleet release lacks guided Console connection support"
+        )
+    return str(directory), pin, version
+
+
+def fetch_component(part, entry, root=None):
+    url, pin = entry["url"], entry["manifest_sha256"]
+    version = _version(part, url)
+    root = root or home_directory()
+    cache = root / "official-releases"
+    destination = cache / f"{part}-{pin}"
+    try:
+        root.mkdir(parents=True, mode=0o700, exist_ok=True)
+        _local_directory(root)
+        cache.mkdir(mode=0o700, exist_ok=True)
+        _local_directory(cache)
+        if not (destination.exists() or destination.is_symlink()):
+            with TemporaryDirectory(prefix=".download-", dir=cache) as temporary:
+                staged = Path(temporary) / part
+                artifacts.download_release(url, pin, staged, opener=_open_asset)
+                _verify_component(staged, part, pin, version)
+                try:
+                    staged.rename(destination)
+                except OSError as error:
+                    if error.errno not in {EEXIST, ENOTEMPTY}:
+                        raise
+        return _verify_component(destination, part, pin, version)
+    except (URLError, TimeoutError):
+        raise FleetManagerError(f"Could not download the pinned official {part} release") from None
+    except (OSError, ValueError):
+        raise FleetManagerError(
+            f"Could not read or verify the pinned official {part} release"
+        ) from None
+
+
+def sync_official(parts=None, root=None):
+    entries = catalogue()
+    if not entries:
+        raise FleetManagerError(UNAVAILABLE)
+    versions = {}
+    for part in dict.fromkeys(parts or PRODUCTS):
+        _, _, versions[part] = fetch_component(part, entries[part], root)
+    return {"source": "pinned-official", "versions": versions}
