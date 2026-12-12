@@ -1,4 +1,6 @@
 import json
+import re
+import sys
 from argparse import Namespace
 from types import SimpleNamespace
 
@@ -131,6 +133,94 @@ def test_displayed_scope_labels_keep_the_saved_value(monkeypatch, capsys, answer
     monkeypatch.setattr(wizard, "ask", lambda _: answer)
     assert wizard.choose("Installation scope", options) == "standalone"
     assert capsys.readouterr().out == "  1. One AWS account\n  2. Multiple AWS accounts\n"
+
+
+@pytest.mark.parametrize(
+    ("interactive", "no_color", "term", "colored"),
+    [
+        (True, False, "xterm-256color", True),
+        (True, True, "xterm-256color", False),
+        (True, False, "dumb", False),
+        (False, False, "xterm-256color", False),
+    ],
+)
+def test_heading_respects_terminal_color_preferences(
+    monkeypatch, capsys, interactive, no_color, term, colored
+):
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: interactive)
+    monkeypatch.setenv("TERM", term)
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    if no_color:
+        monkeypatch.setenv("NO_COLOR", "1")
+
+    wizard.heading("Next steps")
+    output = capsys.readouterr().out
+    assert ("\033[" in output) is colored
+    assert re.sub(r"\033\[[0-9;]+m", "", output) == "\n==> Next steps\n"
+
+
+def test_bucket_setup_rechecks_on_enter_without_repeating_the_commands(monkeypatch, capsys):
+    bucket = f"opencdr-artifacts-{ACCOUNT}-{HOME}"
+    answers = iter([None, None, bucket])
+    session = object()
+
+    def verify(selected_session, account, region, *, stackset):
+        assert (selected_session, account, region, stackset) == (session, ACCOUNT, HOME, False)
+        return next(answers)
+
+    monkeypatch.setattr(wizard.guided_releases, "verified_default_artifact_bucket", verify)
+    monkeypatch.setattr("builtins.input", lambda _: "")
+    assert wizard._artifact_bucket_input(PROFILE, session, ACCOUNT, HOME, stackset=False) == bucket
+    assert list(answers) == []
+    output = " ".join(capsys.readouterr().out.split())
+    assert "deployments through this wizard need S3" in output
+    assert output.count("opencdr-deploy release bootstrap") == 1
+    assert output.count("opencdr-deploy release execute") == 1
+    assert "bucket stack to reach CREATE_COMPLETE" in output
+    assert "still unverified" in output
+    assert f"Verified artifact bucket {bucket}" in output
+
+
+def test_stackset_keeps_strict_recheck_and_accepts_an_existing_bucket(monkeypatch, capsys):
+    bucket = f"opencdr-artifacts-{ACCOUNT}-{HOME}"
+    checks = iter([(True, None), (False, bucket), (True, None)])
+    entries = iter(["", "approved-core-bucket"])
+
+    def verify(_session, _account, _region, *, stackset=False):
+        expected, found = next(checks)
+        assert stackset is expected
+        return found
+
+    monkeypatch.setattr(wizard.guided_releases, "verified_default_artifact_bucket", verify)
+    monkeypatch.setattr("builtins.input", lambda _: next(entries))
+    assert (
+        wizard._artifact_bucket_input(PROFILE, object(), ACCOUNT, HOME, stackset=True)
+        == "approved-core-bucket"
+    )
+    assert list(checks) == []
+    output = " ".join(capsys.readouterr().out.split())
+    assert "--upgrade-existing" in output
+    assert "bucket stack to reach UPDATE_COMPLETE" in output
+    assert "still unverified" in output
+
+
+def test_saving_and_exiting_without_a_bucket_retains_the_draft(tmp_path, monkeypatch):
+    registry = tmp_path / "registry.json"
+    label = "Existing, approved artifact bucket for this account"
+    monkeypatch.setattr(
+        wizard.guided_releases, "verified_default_artifact_bucket", lambda *_, **__: None
+    )
+    monkeypatch.setattr("builtins.input", lambda _: "/exit")
+
+    with Draft.open(registry) as draft, wizard.recording(draft):
+        wizard.save_answer("Installation scope", "standalone")
+        with pytest.raises(EOFError):
+            wizard._artifact_bucket_input(PROFILE, object(), ACCOUNT, HOME, stackset=False)
+        assert wizard.saved_answer(label) is None
+
+    with Draft.open(registry) as draft, wizard.recording(draft):
+        assert wizard.saved_answer("Installation scope") == "standalone"
+        assert wizard.saved_answer(label) is None
 
 
 def test_long_menu_option_wraps_under_its_label(monkeypatch, capsys):

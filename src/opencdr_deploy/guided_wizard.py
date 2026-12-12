@@ -100,22 +100,27 @@ def ask(label, default=None):
     return answer or (default or "")
 
 
+def _style(text, code):
+    if sys.stdout.isatty() and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb":
+        return f"\033[{code}m{text}\033[0m"
+    return text
+
+
 def heading(title):
-    print(f"\n{title}")
+    print(f"\n{_style('==>', '1;34')} {_style(title, '1')}")
 
 
-def print_wrapped(text, *, indent="  ", continuation=None):
+def print_wrapped(text, *, indent="  ", continuation=None, color=None):
     columns = shutil.get_terminal_size(fallback=(80, 24)).columns
-    print(
-        textwrap.fill(
-            text,
-            width=max(20, columns),
-            initial_indent=indent,
-            subsequent_indent=indent if continuation is None else continuation,
-            break_long_words=False,
-            break_on_hyphens=False,
-        )
+    wrapped = textwrap.fill(
+        text,
+        width=max(20, columns),
+        initial_indent=indent,
+        subsequent_indent=indent if continuation is None else continuation,
+        break_long_words=False,
+        break_on_hyphens=False,
     )
+    print(_style(wrapped, color) if color else wrapped)
 
 
 def print_choices(labels):
@@ -349,6 +354,96 @@ def identity_input(profile, *, required=False, expected=None):
         )
 
 
+def _bucket_next_steps(profile, account, region, *, upgrade):
+    bootstrap, execute = guided_releases.artifact_bucket_instructions(profile, account, region)
+    heading("S3 bucket for deployment packages")
+    print_wrapped(
+        "Fleet and Core deployments through this wizard need S3 for the Lambda ZIP. "
+        "To avoid creating a new bucket, enter an approved bucket in this AWS account and Region."
+    )
+    if upgrade:
+        print_wrapped(
+            "The default bucket exists. For StackSets it needs verified versioning and "
+            "write-once protection. Review the upgrade below or use another approved bucket.",
+            color="33",
+        )
+        bootstrap += " --upgrade-existing"
+    ready = "UPDATE_COMPLETE" if upgrade else "CREATE_COMPLETE"
+
+    heading("Next steps")
+    print_wrapped(
+        "In another terminal, prepare the bucket's CloudFormation change set.",
+        indent="  1. ",
+        continuation="     ",
+    )
+    print(f"     {bootstrap}")
+    print()
+    print_wrapped(
+        "Review the change set, including the bucket protections, and check the costs. "
+        "Use the change set ARN in place of REVIEWED_BOOTSTRAP_CHANGE_SET_ARN below.",
+        indent="  2. ",
+        continuation="     ",
+    )
+    print(f"     {execute}")
+    print()
+    print_wrapped(
+        f"After executing, wait for the bucket stack to reach {ready}. "
+        "Then return here and press Enter.",
+        indent="  3. ",
+        continuation="     ",
+    )
+    print_wrapped("To finish bucket setup later, enter /exit to save your progress.")
+    print()
+
+
+def _artifact_bucket_input(profile, session, account, region, *, stackset):
+    label = (
+        f"Existing, approved Core artifact bucket owned by AWS account {account}"
+        if stackset
+        else "Existing, approved artifact bucket for this account"
+    )
+
+    def valid(name):
+        return guide.matches(guide.BUCKET, name)
+
+    def verified_default():
+        bucket = guided_releases.verified_default_artifact_bucket(
+            session, account, region, stackset=stackset
+        )
+        if bucket:
+            print_wrapped(
+                f"Verified artifact bucket {bucket} in account {account}, Region {region}.",
+                color="32",
+            )
+        return bucket
+
+    def read():
+        bucket = verified_default()
+        prompt = label
+        if not bucket:
+            upgrade = stackset and guided_releases.verified_default_artifact_bucket(
+                session, account, region
+            )
+            _bucket_next_steps(profile, account, region, upgrade=bool(upgrade))
+            prompt = f"AWS account {account} artifact bucket (Enter to recheck)"
+        while True:
+            answer = ask(prompt, bucket)
+            if valid(answer):
+                return answer
+            if answer:
+                print_wrapped("Enter the approved S3 bucket name.", color="33")
+                continue
+            if bucket := verified_default():
+                return bucket
+            print_wrapped(
+                "The default bucket is still unverified. Check the bucket stack and AWS access, "
+                "then press Enter to retry, enter another bucket name, or use /exit.",
+                color="33",
+            )
+
+    return saved(label, read, valid)
+
+
 def deployment_input(
     part,
     profile,
@@ -402,32 +497,6 @@ def deployment_input(
     directory, pin = reviewed_release or release(
         part, {"profile": profile, "account_id": account, "region": region, "stage": stage}
     )
-    bucket = guided_releases.verified_default_artifact_bucket(
-        session, account, region, stackset=stackset
-    )
-    if bucket:
-        print(f"Verified artifact bucket {bucket} in account {account}, Region {region}.")
-    else:
-        bootstrap, execute = guided_releases.artifact_bucket_instructions(profile, account, region)
-        existing = (
-            guided_releases.verified_default_artifact_bucket(session, account, region)
-            if stackset
-            else None
-        )
-        if existing:
-            print(
-                f"Verified ownership and Region for {existing}. StackSet protection is unverified."
-            )
-            print("For an OpenCDR bootstrap bucket, review an update in a second terminal.")
-            bootstrap += " --upgrade-existing"
-            readiness = "UPDATE_COMPLETE"
-        else:
-            print("If you need an artifact bucket, review its AWS change set in a second terminal.")
-            readiness = "CREATE_COMPLETE"
-        print(bootstrap)
-        print("Review the account, Region, protections and costs before executing.")
-        print(execute)
-        print(f"Wait for {readiness} before continuing, or use an existing approved bucket.")
     config = {
         "profile": profile,
         "account_id": account,
@@ -435,13 +504,8 @@ def deployment_input(
         "stage": stage,
         "release_directory": directory,
         "release_sha256": pin,
-        "artifact_bucket": setting(
-            f"Existing, approved Core artifact bucket owned by AWS account {account}"
-            if stackset
-            else "Existing, approved artifact bucket for this account",
-            bucket,
-            valid=lambda value: guide.matches(guide.BUCKET, value),
-            error="Enter the approved S3 artifact bucket name.",
+        "artifact_bucket": _artifact_bucket_input(
+            profile, session, account, region, stackset=stackset
         ),
         "principal_arns": selected_principals
         if selected_principals is not None

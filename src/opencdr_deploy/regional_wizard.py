@@ -748,6 +748,9 @@ def _continue_setup(registry_path, draft, requested_enrollment_mode):
                 break
     wizard.heading("Plan saved")
     print(f"  {result['plan']}")
+    wizard.print_wrapped(
+        "Press Enter to leave the plan saved, or type yes to start deployment review."
+    )
     if wizard.ask("Review the first regional deployment now? Type yes", "no") == "yes":
         _resume_saved_plan(registry_path, result, resumed=False)
     return result
