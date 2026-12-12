@@ -31,15 +31,18 @@ def load_release(path, expected_digest):
         raise FleetManagerError("Release manifest digest mismatch")
     manifest = json.loads(raw)
     if (
-        manifest.get("schema") != "opencdr.deployment/1"
+        not isinstance(manifest, dict)
+        or manifest.get("schema") != "opencdr.deployment/1"
+        or not isinstance(manifest.get("product"), str)
         or manifest.get("product") not in PRODUCTS
+        or not isinstance(manifest.get("version"), str)
         or not re.fullmatch(r"\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?", manifest.get("version", ""))
         or manifest.get("management_contract_major")
         != {"opencdr": 2, "opencdr-fleet-manager": 1}.get(manifest.get("product"))
     ):
         raise FleetManagerError("Unsupported deployment release")
     files = manifest.get("files", {})
-    if set(files) != {"template.json", "runtime.zip"}:
+    if not isinstance(files, dict) or set(files) != {"template.json", "runtime.zip"}:
         raise FleetManagerError("Release must contain exactly template.json and runtime.zip")
     for name, expected in files.items():
         file = root / name
@@ -48,6 +51,8 @@ def load_release(path, expected_digest):
     if not zipfile.is_zipfile(root / "runtime.zip"):
         raise FleetManagerError("Release runtime must be a Lambda ZIP archive")
     template = json.loads((root / "template.json").read_text())
+    if not isinstance(template, dict):
+        raise FleetManagerError("Deployment template must be a JSON object")
     if "DetectionFeedTable" in template.get("Resources", {}):
         from .detection_activation import guarded, runtime_functions
 

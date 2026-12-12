@@ -441,7 +441,7 @@ def test_wizard_derives_selected_aws_identity_only_after_opt_in(
         assert profile_name == "reviewed"
         return Selected()
 
-    answers = iter(["1", "yes", REGION, "core", "core", PIN, "artifacts", ""])
+    answers = iter(["1", "yes", REGION, "core", "artifacts", ""])
     calls = []
 
     def discover_once(args):
@@ -449,6 +449,7 @@ def test_wizard_derives_selected_aws_identity_only_after_opt_in(
         return {"parts": {"core": {"stack": "opencdr-core", "state": "absent"}}}
 
     monkeypatch.setattr(wizard, "ask", lambda *_: next(answers))
+    monkeypatch.setattr(wizard, "release", lambda part, _: (part, PIN))
     monkeypatch.setattr(wizard.boto3, "Session", connect)
     monkeypatch.setattr(guide, "discover", discover_once)
     fields, session = wizard.target_input("core", ["reviewed"])
@@ -461,8 +462,9 @@ def test_wizard_derives_selected_aws_identity_only_after_opt_in(
 def test_wizard_uses_exact_manual_account_when_aws_read_is_declined(monkeypatch, pinned_release):
     from opencdr_deploy import guided_wizard as wizard
 
-    answers = iter(["1", "no", REGION, "core", ACCOUNT, "core", PIN, "artifacts", ""])
+    answers = iter(["1", "no", REGION, "core", ACCOUNT, "artifacts", ""])
     monkeypatch.setattr(wizard, "ask", lambda *_: next(answers))
+    monkeypatch.setattr(wizard, "release", lambda part, _: (part, PIN))
     monkeypatch.setattr(wizard.boto3, "Session", disallow_session)
     monkeypatch.setattr(guide, "discover", disallow_session)
     fields, session = wizard.target_input("core", ["offline"])

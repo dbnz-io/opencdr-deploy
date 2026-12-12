@@ -86,7 +86,7 @@ def official(tmp_path, monkeypatch, request):
 
 def test_wizard_fetches_only_core_and_sync_can_add_fleet(official, monkeypatch, capsys):
     entries, _, requests = official
-    monkeypatch.setattr(guided_wizard, "ask", lambda *_: "yes")
+    monkeypatch.setattr(guided_wizard, "choose", lambda _, options: options[0])
     directory, digest = guided_wizard.release("core")
     assert digest == entries["core"]["manifest_sha256"]
     assert artifacts.load_release(directory, digest)[0]["version"] == "3.1.0"

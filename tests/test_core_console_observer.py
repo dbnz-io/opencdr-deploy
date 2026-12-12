@@ -725,7 +725,7 @@ def test_wizard_does_not_offer_legacy_keys_with_a_workspace_bootstrap(
     monkeypatch.setattr(
         guided_wizard,
         "release",
-        lambda _: (
+        lambda *_: (
             core["release_directory"],
             core["release_sha256"],
         ),

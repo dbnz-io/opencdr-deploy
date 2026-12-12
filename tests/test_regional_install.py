@@ -7,9 +7,18 @@ from botocore.exceptions import ClientError
 from test_guided_fleet_reuse import fleet  # noqa: F401
 from test_guided_install import organization, pinned_release  # noqa: F401
 
-from opencdr_deploy import cli, regional_install, regional_preflight, regional_wizard
+from opencdr_deploy import (
+    cli,
+    local_release,
+    official_releases,
+    regional_install,
+    regional_preflight,
+    regional_wizard,
+)
 from opencdr_deploy import guided_install as guide
 from opencdr_deploy import guided_wizard as wizard
+from opencdr_deploy.fleet_api import FleetManagerError
+from opencdr_deploy.wizard_draft import Draft
 
 ACCOUNT = "222222222222"
 PROFILE = "regional-pilot"
@@ -46,7 +55,7 @@ def choices(tmp_path, monkeypatch):
             "regions": [{"region": region, "state": "enabled"} for region in REGIONS],
         },
     )
-    monkeypatch.setattr(wizard, "release", lambda _: (str(tmp_path / "core"), "a" * 64))
+    monkeypatch.setattr(wizard, "release", lambda *_: (str(tmp_path / "core"), "a" * 64))
     monkeypatch.setattr(wizard, "bootstrap_input", lambda *_: {})
     monkeypatch.setattr(
         wizard.guided_releases,
@@ -61,10 +70,10 @@ def _install(tmp_path, monkeypatch, topology, fleet_choice=regional_wizard.INDEP
         "Installation scope": "standalone",
         "Fleet Manager": fleet_choice,
         "How should these Regions be monitored?": topology,
-        "Core home Region": HOME,
     }
     prompts = {
         "Core stage": "operator-pilot",
+        "Core home Region": HOME,
         "Regions to monitor, separated by commas or spaces (or all-enabled)": "all-enabled",
         "New path for the private regional installation plan": str(output),
         "Continue with only the verified coverage shown above? Type yes": "yes",
@@ -73,8 +82,6 @@ def _install(tmp_path, monkeypatch, topology, fleet_choice=regional_wizard.INDEP
     asks = []
 
     def choose(label, values):
-        if label == "Core home Region":
-            assert DENIED not in values
         assert menu[label] in values
         return menu[label]
 
@@ -153,6 +160,191 @@ def test_region_core_plans_reuse_exact_fleet_and_distinct_stages(
     assert len({child["config"]["core"]["stage"] for child in plan["cohorts"]}) == 2
     assert all(child["config"]["fleet"] == reused for child in plan["cohorts"])
     assert all("release_directory" not in child["config"]["fleet"] for child in plan["cohorts"])
+
+
+def test_new_fleet_locally_builds_and_retries_without_reentering_its_scope(
+    tmp_path, monkeypatch, capsys
+):
+    repository = str(tmp_path / "fleet-manager")
+    artifact = str(tmp_path / "verified-release")
+    expected_pin = "a" * 64
+    monkeypatch.setattr(
+        wizard, "identity_input", lambda *_, **__: (SimpleNamespace(region_name=HOME), ACCOUNT)
+    )
+    monkeypatch.setattr(
+        regional_preflight,
+        "discover",
+        lambda *_: {
+            "regions": [
+                {"region": HOME, "state": "enabled"},
+                {"region": DENIED, "state": "disabled"},
+            ]
+        },
+    )
+    monkeypatch.setattr(
+        regional_preflight,
+        "check",
+        lambda *_args, **_kwargs: {"regions": [{"region": HOME, "state": "available"}]},
+    )
+    monkeypatch.setattr(wizard.guided_releases, "reviewed_release", lambda *_: None)
+    monkeypatch.setattr(official_releases, "catalogue", dict)
+    monkeypatch.setattr(
+        wizard.guided_releases, "verified_default_artifact_bucket", lambda *_, **__: "test-bucket"
+    )
+    monkeypatch.setattr(wizard, "bootstrap_input", lambda *_: {})
+    monkeypatch.setattr(
+        local_release,
+        "inspect_repository",
+        lambda part, path: {
+            "repository": path,
+            "commit": "c" * 40,
+            "dirty": False,
+            "snapshot_sha256": "b" * 64,
+        },
+    )
+    builds = []
+
+    def build(part, path, **kwargs):
+        builds.append((part, path, kwargs))
+        if len(builds) == 1:
+            raise FleetManagerError("Packaging timed out")
+        return artifact, expected_pin, "1.2.3"
+
+    monkeypatch.setattr(local_release, "build_local_release", build)
+    entries = iter(
+        [
+            "1",
+            DENIED,
+            "list",
+            HOME,
+            "two words",
+            "test",
+            "1",
+            repository,
+            "yes",
+            "1",
+            "",
+            "yes",
+            "",
+            "",
+        ]
+    )
+    prompts = []
+
+    def read(prompt):
+        prompts.append(prompt)
+        return next(entries)
+
+    monkeypatch.setattr("builtins.input", read)
+    with Draft.open(tmp_path / "registry.json") as draft, wizard.recording(draft):
+        result = regional_wizard._new_fleet([PROFILE])
+
+    assert result["release_directory"] == artifact
+    assert result["release_sha256"] == expected_pin
+    assert result["stage"] == "test"
+    assert (
+        builds
+        == [
+            (
+                "fleet",
+                repository,
+                {
+                    "profile": PROFILE,
+                    "account_id": ACCOUNT,
+                    "region": HOME,
+                    "stage": "test",
+                    "expected_snapshot_sha256": "b" * 64,
+                },
+            )
+        ]
+        * 2
+    )
+    assert sum(prompt.startswith(wizard.FLEET_STAGE_PROMPT) for prompt in prompts) == 2
+    assert not any("Approved SHA-256" in prompt for prompt in prompts)
+    output = capsys.readouterr().out
+    assert f"{DENIED} (disabled)" in output
+    assert "Available Regions" in output
+    assert "opencdr-fleet-manager-{stage}" in output
+    assert "Packaging timed out" in output
+
+
+def test_bad_release_manifest_keeps_the_source_menu_available(tmp_path, monkeypatch, capsys):
+    manifest = tmp_path / "release.json"
+    manifest.write_bytes(b"[]")
+    monkeypatch.setattr(wizard.guided_releases, "reviewed_release", lambda *_: None)
+    monkeypatch.setattr(official_releases, "catalogue", dict)
+    answers = iter([str(tmp_path), guide.artifacts.sha256(manifest.read_bytes())])
+    monkeypatch.setattr(wizard, "ask", lambda *_: next(answers))
+    menus = iter(["Use a reviewed release directory", "Change release source", "Save and exit"])
+    monkeypatch.setattr(wizard, "choose", lambda *_: next(menus))
+    with pytest.raises(EOFError):
+        wizard.release("fleet")
+    assert "Unsupported deployment release" in capsys.readouterr().out
+
+
+@pytest.mark.usefixtures("choices", "pinned_release")
+def test_saved_setup_restores_answers_and_checks_written_plan_before_proceeding(
+    tmp_path, monkeypatch, capsys
+):
+    output = tmp_path / "plan.json"
+    registry = tmp_path / "registry.json"
+    calls = []
+    choices = {
+        "Installation scope": "standalone",
+        "Fleet Manager": regional_wizard.INDEPENDENT,
+        "How should these Regions be monitored?": regional_wizard.REGIONAL,
+        "Continue from where you left off?": "Continue setup",
+    }
+
+    def choose(label, options):
+        calls.append(label)
+        assert choices[label] in options
+        return choices[label]
+
+    monkeypatch.setattr(wizard, "choose", choose)
+    monkeypatch.setattr(
+        regional_preflight,
+        "check",
+        lambda _p, _a, regions, **_: {"regions": [{"region": regions[0], "state": "available"}]},
+    )
+    paused = True
+
+    def ask(label, default=None):
+        calls.append(label)
+        if label.startswith("Regions to monitor"):
+            return HOME
+        if label == "Core stage":
+            return "test"
+        if label == "New path for the private regional installation plan":
+            if paused:
+                raise KeyboardInterrupt
+            return str(output)
+        return default or ""
+
+    monkeypatch.setattr(wizard, "ask", ask)
+    assert wizard.start(registry) == {"setup": "paused", "plan": None}
+    paused = False
+    calls.clear()
+    result = wizard.start(registry)
+    assert "Installation scope" not in calls
+    assert not any(prompt.startswith("Regions to monitor") for prompt in calls)
+    assert "Core stage" not in calls
+    assert result["cloud_writes"] is False
+    assert "Saved setup step: Review installation plan." in capsys.readouterr().out
+
+    observed = []
+
+    def run_parent(args, registry_path):
+        assert registry_path == registry
+        assert args.plan == output and args.plan_sha256 == result["plan_sha256"]
+        observed.append(args.install_command)
+        return 0
+
+    monkeypatch.setattr(regional_install, "run_parent", run_parent)
+    calls.clear()
+    assert wizard.start(registry)["plan_sha256"] == result["plan_sha256"]
+    assert calls == ["Continue from where you left off?"]
+    assert observed == ["status", "resume"]
 
 
 @pytest.mark.usefixtures("choices", "pinned_release")

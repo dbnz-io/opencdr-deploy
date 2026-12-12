@@ -2,6 +2,9 @@
 
 Start with `ocdr install` in a terminal. The installer verifies your named AWS
 profile, discovers its AWS Regions and asks which Regions you want to monitor.
+Type Region codes such as `us-east-1`. At a Region prompt, enter `list` to see
+the available Regions. When you choose a new Fleet Manager, its stage name
+becomes part of the `opencdr-fleet-manager-{stage}` AWS stack name.
 
 - **Forward to a home Core.** Choose a Core home Region. For Organization setup,
   each selected account has its own home Core. A reviewed EventBridge stack in
@@ -21,6 +24,21 @@ stack and the IAM roles it uses to read Core. Each new Core is verified and
 activated before its reviewed registration. One verified Fleet can be shared
 across the regional Core plans. If you choose to deploy a new Fleet, its
 reviewed deployment can proceed independently of the first Core Region.
+
+## Build from a local repository
+
+Under the release source for each new component, choose **Build from a local
+source repository** and enter the path to the Core or Fleet Manager checkout.
+Review the selected Git commit and any working-tree files included in the
+build. The CLI packages the reviewed source in an isolated directory, verifies
+the resulting portable release and records the manifest digest in the plan.
+This path requires the repository's build tools and Serverless credentials.
+The Core build also uses Docker for its Linux Lambda dependencies. Packaging
+uses the named AWS profile for account and configuration reads.
+
+The signed catalogue and reviewed release directory options remain available.
+For a custom prebuilt directory, use the independently approved SHA-256 for
+`release.json` in that directory. A local source build records its own digest.
 
 ## Check AWS permissions before writing
 
@@ -54,6 +72,13 @@ excluded pairs visible. A block that appears later stops the affected
 regional operation. Choose another reviewed Region from the same plan.
 
 ## Continue a reviewed plan
+
+If a setup step fails, retry it or save and exit. You can enter `/exit` at a
+setup prompt or press Ctrl+C. Run `ocdr install` again to continue the saved
+setup or start over. Progress is stored beside your local registry. The wizard
+rechecks AWS identity and access on resume. If a plan already exists, continuing
+checks the original plan's deployment status before showing the reviewed steps.
+Starting over keeps existing plans and receipts on disk.
 
 Keep the original regional plan, its SHA-256 and its companion files.
 

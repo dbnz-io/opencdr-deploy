@@ -59,7 +59,7 @@ def test_organization_defaults_to_the_verified_fleet_profile(monkeypatch, capsys
     prompts = responses(monkeypatch, ["", "", "pilot", "scoped-core-artifacts", ""])
     monkeypatch.setattr(wizard.boto3, "Session", no_aws)
     monkeypatch.setattr(wizard.guide, "discover", no_aws)
-    monkeypatch.setattr(wizard, "release", lambda part: (part, "a" * 64))
+    monkeypatch.setattr(wizard, "release", lambda part, _: (part, "a" * 64))
     session = VerifiedSession(FLEET)
     config, selected = wizard.stackset_input(FLEET_CONFIG, session, ["fleet-security", "admin"])
     assert selected is session
@@ -80,7 +80,7 @@ def test_organization_defaults_to_the_verified_fleet_profile(monkeypatch, capsys
 
 def test_alternate_stackset_administrator_retries_only_the_chosen_profile(monkeypatch, capsys):
     prompts = responses(monkeypatch, ["2", "1", "yes", "yes", "", "pilot", "admin-artifacts", ""])
-    monkeypatch.setattr(wizard, "release", lambda part: (part, "a" * 64))
+    monkeypatch.setattr(wizard, "release", lambda part, _: (part, "a" * 64))
     calls = []
 
     def aws_session(*, profile_name):
@@ -133,7 +133,7 @@ def test_unverified_fleet_profile_must_match_the_reviewed_fleet_host(monkeypatch
 
 def test_unverified_fleet_profile_can_be_explicitly_verified_for_reuse(monkeypatch):
     responses(monkeypatch, ["1", "yes", "", "pilot", "core-artifacts", ""])
-    monkeypatch.setattr(wizard, "release", lambda part: (part, "a" * 64))
+    monkeypatch.setattr(wizard, "release", lambda part, _: (part, "a" * 64))
     calls = []
 
     def verify(*, profile_name):
@@ -155,7 +155,7 @@ def test_start_keeps_fleet_host_administrator_and_member_targets_separate(
         [
             "2",
             "1",
-            "1",
+            REGION,
             "2",
             "2",
             REGION,
@@ -204,7 +204,7 @@ def test_start_keeps_fleet_host_administrator_and_member_targets_separate(
     }
     monkeypatch.setattr(wizard, "identity_input", lambda profile, **_: identities[profile])
     monkeypatch.setattr(wizard, "bootstrap_input", dict)
-    monkeypatch.setattr(wizard, "release", lambda part: (part, "a" * 64))
+    monkeypatch.setattr(wizard, "release", lambda part, _: (part, "a" * 64))
     monkeypatch.setattr(
         regional_wizard.regional_preflight,
         "discover",
@@ -312,7 +312,7 @@ def test_single_account_start_only_collects_core_inputs(tmp_path, monkeypatch):
     monkeypatch.setattr(wizard.guide, "inspect_local", lambda _: {"profiles": ["core-profile"]})
     session = VerifiedSession(MEMBER)
     monkeypatch.setattr(wizard, "identity_input", lambda profile, **_: (session, MEMBER))
-    monkeypatch.setattr(wizard, "release", lambda part: ("core", "a" * 64))
+    monkeypatch.setattr(wizard, "release", lambda part, _: ("core", "a" * 64))
     monkeypatch.setattr(
         regional_wizard.regional_preflight,
         "discover",
