@@ -25,7 +25,7 @@ map. A Library map is `{}`. A case map lists every source scope exactly once and
 maps it to a unique valid destination scope; it never creates a grant.
 
 ```sh
-opencdr-deploy ownership plan \
+ocdr ownership plan \
   --source-profile "$SOURCE_PROFILE" --source-account-id "$SOURCE_ACCOUNT" \
   --source-region "$REGION" --source-stack "$SOURCE_STACK" \
   --source-release "$SOURCE_RELEASE" --source-release-sha256 "$SOURCE_RELEASE_SHA" \
@@ -43,10 +43,10 @@ No AWS write occurs during planning. Preserve the printed digest as `PLAN_SHA`.
 The following commands require both profiles and the exact reviewed plan:
 
 ```sh
-opencdr-deploy ownership freeze \
+ocdr ownership freeze \
   --source-profile "$SOURCE_PROFILE" --target-profile "$TARGET_PROFILE" \
   --plan transfer-plan.json --sha256 "$PLAN_SHA" --output freeze.json
-opencdr-deploy ownership capture \
+ocdr ownership capture \
   --source-profile "$SOURCE_PROFILE" --target-profile "$TARGET_PROFILE" \
   --plan transfer-plan.json --sha256 "$PLAN_SHA" \
   --directory final-delta --output capture.json
@@ -68,15 +68,15 @@ retained in the source artifact bucket before import. During family-only capture
 nonmoving account job/policy history is observational, not a frozen execution state.
 
 ```sh
-opencdr-deploy ownership stage \
+ocdr ownership stage \
   --source-profile "$SOURCE_PROFILE" --target-profile "$TARGET_PROFILE" \
   --plan transfer-plan.json --sha256 "$PLAN_SHA" \
   --directory final-delta --manifest-sha256 "$MANIFEST_SHA" --output stage.json
-opencdr-deploy ownership activate \
+ocdr ownership activate \
   --source-profile "$SOURCE_PROFILE" --target-profile "$TARGET_PROFILE" \
   --plan transfer-plan.json --sha256 "$PLAN_SHA" \
   --directory final-delta --manifest-sha256 "$MANIFEST_SHA" --output activate.json
-opencdr-deploy ownership complete \
+ocdr ownership complete \
   --source-profile "$SOURCE_PROFILE" --target-profile "$TARGET_PROFILE" \
   --plan transfer-plan.json --sha256 "$PLAN_SHA" --output complete.json
 ```
@@ -119,7 +119,7 @@ old snapshot. Switch and verify the portable consumers again.
 After a local machine interruption, recover pinned files without AWS mutations:
 
 ```sh
-opencdr-deploy ownership retrieve --profile "$SOURCE_PROFILE" \
+ocdr ownership retrieve --profile "$SOURCE_PROFILE" \
   --account-id "$SOURCE_ACCOUNT" --region "$REGION" \
   --artifact-bucket "$SOURCE_ARTIFACT_BUCKET" --sha256 "$PLAN_SHA" \
   --manifest-sha256 "$MANIFEST_SHA" --directory recovered-transfer --output retrieve.json

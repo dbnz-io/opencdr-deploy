@@ -115,9 +115,9 @@ def test_bucket_instructions_use_existing_reviewed_commands():
             "--region",
             "us-east-1",
         ]
-    assert shlex.split(first)[:3] == ["opencdr-deploy", "release", "bootstrap"]
+    assert shlex.split(first)[:3] == ["ocdr", "release", "bootstrap"]
     assert shlex.split(second)[:4] == [
-        "opencdr-deploy",
+        "ocdr",
         "release",
         "execute",
         "REVIEWED_BOOTSTRAP_CHANGE_SET_ARN",

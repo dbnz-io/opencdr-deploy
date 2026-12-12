@@ -174,8 +174,8 @@ def test_bucket_setup_rechecks_on_enter_without_repeating_the_commands(monkeypat
     assert list(answers) == []
     output = " ".join(capsys.readouterr().out.split())
     assert "deployments through this wizard need S3" in output
-    assert output.count("opencdr-deploy release bootstrap") == 1
-    assert output.count("opencdr-deploy release execute") == 1
+    assert output.count("ocdr release bootstrap") == 1
+    assert output.count("ocdr release execute") == 1
     assert "bucket stack to reach CREATE_COMPLETE" in output
     assert "still unverified" in output
     assert f"Verified artifact bucket {bucket}" in output
@@ -294,7 +294,12 @@ def test_install_matches_topology_and_keeps_scp_exclusion_explicit(tmp_path, mon
     assert f"{SECOND} · AWS account {ACCOUNT}" in output
     assert f"Excluded coverage\n  {DENIED} · AWS account {ACCOUNT}" in output
     assert "Event forwarding: blocked · cloudformation:DescribeStacks" in output
+    assert "Setup 1 of 4 · Installation scope" in output
+    assert "Setup 2 of 4 · Fleet Manager" in output
+    assert "Setup 3 of 4 · OpenCDR Core" in output
+    assert "Setup 4 of 4 · Review your installation plan" in output
     assert "Plan saved" in output
+    assert "Deployment status: Not started." in output
 
 
 @pytest.mark.usefixtures("choices", "fleet")
@@ -321,6 +326,46 @@ def test_region_core_plans_reuse_exact_fleet_and_distinct_stages(
     assert len({child["config"]["core"]["stage"] for child in plan["cohorts"]}) == 2
     assert all(child["config"]["fleet"] == reused for child in plan["cohorts"])
     assert all("release_directory" not in child["config"]["fleet"] for child in plan["cohorts"])
+
+
+@pytest.mark.usefixtures("choices")
+def test_unverified_fleet_bucket_stops_before_packaging_and_explains_next_step(
+    tmp_path, monkeypatch, capsys
+):
+    row = {
+        "kind": "fleet",
+        "account_id": ACCOUNT,
+        "region": HOME,
+        "state": "unverified",
+        "checks": [
+            {
+                "action": "s3:ListBucket",
+                "state": "unverified",
+                "code": "bucket-access-or-owner-unverified",
+            }
+        ],
+    }
+    answers = iter([HOME, "test", "reviewed-artifact-bucket"])
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+    monkeypatch.setattr(regional_wizard, "_check", lambda *_args, **_kwargs: row)
+    monkeypatch.setattr(
+        wizard, "release", lambda *_: pytest.fail("Fleet packaging must wait for preflight")
+    )
+
+    def choose(label, options):
+        assert label == "Fleet setup"
+        assert list(options) == ["Retry", "Change artifact bucket", "Save and exit"]
+        return "Save and exit"
+
+    monkeypatch.setattr(wizard, "choose", choose)
+    with Draft.open(tmp_path / "registry.json") as draft, wizard.recording(draft):
+        with pytest.raises(EOFError):
+            regional_wizard._new_fleet([PROFILE])
+        assert draft.plan is None
+    output = " ".join(capsys.readouterr().out.split())
+    assert "Fleet Manager deployment status: Not started" in output
+    assert "reviewed-artifact-bucket could not be verified" in output
+    assert f"AWS profile {PROFILE} for account {ACCOUNT} in {HOME}" in output
 
 
 def test_new_fleet_locally_builds_and_retries_without_reentering_its_scope(
@@ -380,13 +425,13 @@ def test_new_fleet_locally_builds_and_retries_without_reentering_its_scope(
             HOME,
             "two words",
             "test",
+            "",
             "1",
             repository,
             "yes",
             "1",
             "",
             "yes",
-            "",
             "",
         ]
     )

@@ -432,11 +432,16 @@ def _resume_fleet(args, plan):
     child, config = receipt_for(args, plan, first, create=True)
     fleet_status = guide.status(child, config)["parts"]["fleet"]
     if fleet_status.get("deployment_verified"):
+        guided_wizard.heading("Fleet Manager deployment verified")
         guided_wizard.display(fleet_status)
+        guided_wizard.print_wrapped("Next, choose a Core Region to review and deploy.")
         return
     step = guided_wizard.infrastructure_next("fleet", fleet_status)
     if step:
         guided_wizard.display(guided_wizard.infrastructure_step(child, config, step))
+        guided_wizard.print_wrapped(
+            "Select the Fleet Manager step again to check progress and see the next action."
+        )
 
 
 def _resume_forward(args, plan, row):
@@ -502,6 +507,13 @@ def run_parent(args, registry_path):
     first = plan["cohorts"][0]["config"]
     fleet_action = "Review or deploy the shared Fleet Manager"
     fleet_actions = [fleet_action] if "fleet" in first and not guide.is_reused_fleet(first) else []
+    guided_wizard.heading("Deploy and verify")
+    if fleet_actions:
+        guided_wizard.print_wrapped("Complete the shared Fleet Manager step before deploying Core.")
+    guided_wizard.print_wrapped(
+        "Prepare an AWS change set, review it, and explicitly apply it. "
+        "Choose Check status to see which deployments ocdr can verify."
+    )
     while True:
         try:
             selected = guided_wizard.choose(

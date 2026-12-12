@@ -17,7 +17,7 @@ revokes activation. An empty feed must be initialized by a backfill before activ
 
 ## First install or upgrade from a Core without a feed
 
-1. Export/install a pinned release with `opencdr-deploy release export`, `plan` and
+1. Export/install a pinned release with `ocdr release export`, `plan` and
    `execute`. The exporter binds the runtime digest into Lambda configuration.
    Source-mode `deploy` refuses a Core package containing detection storage;
    an unexported Serverless package deliberately cannot activate reads.
@@ -37,7 +37,7 @@ revokes activation. An empty feed must be initialized by a backfill before activ
 5. Prepare and inspect a read activation plan. This command is read-only in AWS:
 
 ```bash
-opencdr-deploy release detection-activation plan opencdr-dev \
+ocdr release detection-activation plan opencdr-dev \
   --action activate --directory ./core-release \
   --release-sha256 RELEASE_MANIFEST_SHA256 --backfill-id upgrade-history-01 \
   --reason 'Retained scan reviewed; documented unavailable history accepted' \
@@ -49,7 +49,7 @@ opencdr-deploy release detection-activation plan opencdr-dev \
    backfill counts and digest. Apply using the exact plan digest printed above:
 
 ```bash
-opencdr-deploy release detection-activation apply activation.json \
+ocdr release detection-activation apply activation.json \
   --sha256 ACTIVATION_PLAN_SHA256 --profile opencdr-dev \
   --account-id 850695279560 --region us-east-1
 ```
@@ -81,10 +81,10 @@ recovery of StackSet members require a separate supported procedure.
 Prepare/apply a pause before planning the next release:
 
 ```bash
-opencdr-deploy release detection-activation plan opencdr-dev \
+ocdr release detection-activation plan opencdr-dev \
   --action pause --reason 'Begin reviewed Core runtime upgrade' \
   --output pause.json --profile opencdr-dev --account-id 850695279560
-opencdr-deploy release detection-activation apply pause.json \
+ocdr release detection-activation apply pause.json \
   --sha256 PAUSE_PLAN_SHA256 --profile opencdr-dev --account-id 850695279560
 ```
 

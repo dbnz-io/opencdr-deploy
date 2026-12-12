@@ -1,6 +1,6 @@
 # Read StackSet rollout and drift inventory
 
-Use `opencdr-deploy stacksets inventory` from the account and Region that
+Use `ocdr stacksets inventory` from the account and Region that
 administer a CloudFormation StackSet. It compares the instances AWS returns for
 one exact StackSet with a reviewed set of OpenCDR targets. It reads existing
 drift results. The command does not run drift detection or add, update, delete,
@@ -51,7 +51,7 @@ default `self` mode requires the caller account to equal the account in the
 ARN. [CloudFormation IAM action and resource scopes](https://docs.aws.amazon.com/service-authorization/latest/reference/list_cloudformation.html)
 
 ```sh
-opencdr-deploy stacksets inventory \
+ocdr stacksets inventory \
   --profile fleet-inventory-reader \
   --account-id 111111111111 \
   --region us-east-1 \

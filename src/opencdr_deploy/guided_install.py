@@ -1230,7 +1230,7 @@ def enrollment_proposal(args, config):
         "expires_at": proposal["expires_at"],
         "cloud_writes": False,
         "next": (
-            "opencdr-deploy fleet request POST /v1/reviews --fleet NAME --file FILE. "
+            "ocdr fleet request POST /v1/reviews --fleet NAME --file FILE. "
             "Review and submit this file within five minutes. Keep the original request."
         ),
     }

@@ -7,7 +7,7 @@
 After a reviewed routing activation, schedule the installed Deploy client on a customer-controlled runner:
 
 ```sh
-opencdr-deploy routing-runner --connection core.json --mode core \
+ocdr routing-runner --connection core.json --mode core \
   --approval-id REVIEW_ID --revision 2 --agent ACCOUNT:REGION:STAGE \
   --state routing.sqlite --max-batches 4 --reason 'Reviewed routing service'
 ```
@@ -21,12 +21,12 @@ The hosted worker's subscription name is exactly `organization-id:deployment-id`
 Capture an explicit source checkpoint and notification cutover time, and preserve the review explaining what historical range is excluded. A retention gap is not proof of absence. Existing consumer receipts must be reconciled separately; this command never resets them.
 
 ```sh
-opencdr-deploy subscription plan --connection service.json --mode core \
+ocdr subscription plan --connection service.json --mode core \
   --subscription ORGANIZATION_ID:DEPLOYMENT_ID --initial-cursor REVIEWED_CURSOR \
   --not-before TIMESTAMP_WITH_TIMEZONE --reason 'Reviewed initial notification cutover' \
   --plan subscription-plan.json
 # Independently review the exact plan, principal, source, cursor and excluded history.
-opencdr-deploy subscription apply --connection service.json --mode core \
+ocdr subscription apply --connection service.json --mode core \
   --plan subscription-plan.json --sha256 EXACT_REVIEWED_FILE_SHA256
 ```
 

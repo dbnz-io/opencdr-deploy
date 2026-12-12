@@ -1,6 +1,6 @@
 # OpenCDR Deploy
 
-`opencdr-deploy` installs and manages multiple named
+`ocdr` installs and manages multiple named
 [OpenCDR Core](https://github.com/dbnz-io/opencdr) deployments from one
 computer. It also installs and operates optional
 [OpenCDR Fleet Managers](https://github.com/dbnz-io/opencdr-fleet-manager)
@@ -23,20 +23,22 @@ The tool is an orchestrator, not a second infrastructure engine. OpenCDR Core's
 [SOC operator walkthrough](https://github.com/dbnz-io/opencdr-deploy/blob/main/docs/operator-walkthrough.md). It gives one sequence
 of commands, expected results and troubleshooting, without requiring a Core clone.
 
-## Install
+## Install from source
+
+Run these commands from a checkout of this repository.
 
 ```bash
 python3 -m venv "$HOME/.opencdr-tools"
 . "$HOME/.opencdr-tools/bin/activate"
-python -m pip install --upgrade 'opencdr-deploy>=0.7.0'
-opencdr-deploy --help
-opencdr-deploy --version
+python -m pip install .
+ocdr --help
+ocdr --version
 ```
 
 Python 3.11 or newer is required. The [prebuilt release workflow](docs/prebuilt-releases.md)
 uses Python and AWS credentials for Core and Fleet installation. Source builds require the tools used by
 that Core release: AWS CLI, Node/npm, Serverless Framework, Docker, `jq`, and
-Python 3.12. `opencdr-deploy doctor` checks the selected installation.
+Python 3.12. `ocdr doctor` checks the selected installation.
 In each new terminal, run `. "$HOME/.opencdr-tools/bin/activate"` to use the
 installed tool. These shell commands apply to macOS/Linux or Windows WSL.
 
@@ -50,9 +52,9 @@ python -m pip install --upgrade ocdr
 ocdr install
 ```
 
-`ocdr` installs the matching `opencdr-deploy` package, which owns both CLI
-commands. The guided release is currently a source candidate. Use a reviewed
-local wheel to try it before publication. If you installed a historical
+The `ocdr` distribution installs the matching `opencdr-deploy` package. Existing
+scripts can still use the original executable. Until the guided release is on
+PyPI, use the source instructions above or a reviewed wheel that provides `ocdr`. If you installed a historical
 `ocdr` Core wheel from GitHub, use a separate Python environment for this CLI.
 
 The wizard discovers Region availability, checks deployment and forwarding access,
@@ -122,7 +124,7 @@ before packaging but does not create the fleet stack:
 
 ```bash
 aws sso login --profile security-admin
-opencdr-deploy fleet deploy security-prod \
+ocdr fleet deploy security-prod \
   --profile security-admin \
   --security-account-id 222222222222 \
   --region us-east-1 \
@@ -139,8 +141,8 @@ place until deployment; it must not be moved or edited after review.
 ### 2. Deploy that exact artifact
 
 ```bash
-opencdr-deploy fleet deploy security-prod --artifact /tmp/opencdr-fleet-reviewed
-opencdr-deploy fleet status --fleet security-prod
+ocdr fleet deploy security-prod --artifact /tmp/opencdr-fleet-reviewed
+ocdr fleet status --fleet security-prod
 ```
 
 Deployment saves the `FleetManagerApiUrl` automatically. `--artifact` verifies the
@@ -159,13 +161,13 @@ names and fleet-manager names are independent.
 Skip packaging/deployment when a manager already exists:
 
 ```bash
-opencdr-deploy fleet connect security-prod \
+ocdr fleet connect security-prod \
   --url https://FLEET_API_ID.execute-api.us-east-1.amazonaws.com/prod \
   --profile security-admin \
   --security-account-id 222222222222 \
   --region us-east-1 --stage prod --access administrator
-opencdr-deploy fleet list
-opencdr-deploy fleet status --fleet security-prod
+ocdr fleet list
+ocdr fleet status --fleet security-prod
 ```
 
 The CLI verifies the manager's product, fleet contract, account, region and stage
@@ -187,12 +189,12 @@ The reviewed file contains no credentials.
 
 ```bash
 aws sso login --profile member-admin
-opencdr-deploy fleet agents bootstrap --fleet security-prod \
+ocdr fleet agents bootstrap --fleet security-prod \
   --file agent.json --core-profile member-admin
 # Apply the emitted exact role ARNs to the Core trust policy first.
-opencdr-deploy fleet agents register --fleet security-prod --file agent.json
-opencdr-deploy fleet agents list --fleet security-prod
-opencdr-deploy fleet agents show member-prod --fleet security-prod
+ocdr fleet agents register --fleet security-prod --file agent.json
+ocdr fleet agents list --fleet security-prod
+ocdr fleet agents show member-prod --fleet security-prod
 ```
 
 New registrations default to `auth_mode: iam`. `bootstrap` verifies both AWS
@@ -209,18 +211,18 @@ prepares scoped keys in security-account SSM. Its monthly quota must cover polli
 To import or rotate an existing scoped key through hidden terminal input:
 
 ```bash
-opencdr-deploy fleet agents credentials member-prod --kind read --fleet security-prod
-opencdr-deploy fleet agents refresh member-prod --fleet security-prod
+ocdr fleet agents credentials member-prod --kind read --fleet security-prod
+ocdr fleet agents refresh member-prod --fleet security-prod
 ```
 
 ### 5. Manage agents and their complete Core API
 
 ```bash
-opencdr-deploy fleet agents configuration member-prod --kind list --fleet security-prod
-opencdr-deploy fleet agents request member-prod GET '/rules?rule_kind=signal' --fleet security-prod
-opencdr-deploy fleet agents request member-prod PUT /rules/example \
+ocdr fleet agents configuration member-prod --kind list --fleet security-prod
+ocdr fleet agents request member-prod GET '/rules?rule_kind=signal' --fleet security-prod
+ocdr fleet agents request member-prod PUT /rules/example \
   --file rule-update.json --fleet security-prod
-opencdr-deploy fleet agents request member-prod DELETE '/rules/example?rule_kind=signal&expected_rev=3' \
+ocdr fleet agents request member-prod DELETE '/rules/example?rule_kind=signal&expected_rev=3' \
   --fleet security-prod
 ```
 
@@ -229,9 +231,9 @@ Forwarded paths and JSON bodies use the Core API contract, including each target
 on the agent registration. Update registration with a full reviewed file:
 
 ```bash
-opencdr-deploy fleet agents update member-prod --file agent.json --expected-rev 1 --fleet security-prod
-opencdr-deploy fleet agents disable member-prod --expected-rev 2 --fleet security-prod
-opencdr-deploy fleet agents enable member-prod --expected-rev 3 --fleet security-prod
+ocdr fleet agents update member-prod --file agent.json --expected-rev 1 --fleet security-prod
+ocdr fleet agents disable member-prod --expected-rev 2 --fleet security-prod
+ocdr fleet agents enable member-prod --expected-rev 3 --fleet security-prod
 ```
 
 The CLI preserves revision conflicts, partial results, manager envelopes and
@@ -245,8 +247,8 @@ through `fleet request`. Agent listing follows every cursor; configuration and r
 API requests return pagination metadata for explicit continuation.
 
 ```bash
-opencdr-deploy fleet request GET '/v1/agents?limit=20' --fleet security-prod
-opencdr-deploy fleet request POST /v1/fleet/read --file fleet-read.json --fleet security-prod
+ocdr fleet request GET '/v1/agents?limit=20' --fleet security-prod
+ocdr fleet request POST /v1/fleet/read --file fleet-read.json --fleet security-prod
 ```
 
 ### Change deployment flags or recover a failed first deployment
@@ -254,9 +256,9 @@ opencdr-deploy fleet request POST /v1/fleet/read --file fleet-read.json --fleet 
 Repeat deployment with new flags to update the existing stack:
 
 ```bash
-opencdr-deploy fleet deploy security-prod --security-profile hardened --poll-concurrency 2
-opencdr-deploy fleet deploy security-prod --pause-polling
-opencdr-deploy fleet deploy security-prod --enable-polling --snapshot-retention-hours 48
+ocdr fleet deploy security-prod --security-profile hardened --poll-concurrency 2
+ocdr fleet deploy security-prod --pause-polling
+ocdr fleet deploy security-prod --enable-polling --snapshot-retention-hours 48
 ```
 
 Defaults are standard security, polling enabled, 24-hour snapshots and a queue
@@ -272,11 +274,11 @@ source builds reattach those tables and their original detection evidence bucket
 through a saved import-only plan:
 
 ```bash
-opencdr-deploy fleet recover security-prod \
+ocdr fleet recover security-prod \
   --profile security-admin --security-account-id 222222222222 --region us-east-1 --stage prod \
   --out fleet-recovery.json
 # Review the saved plan and copy its digest before execution:
-opencdr-deploy fleet recover security-prod \
+ocdr fleet recover security-prod \
   --profile security-admin --security-account-id 222222222222 --region us-east-1 --stage prod \
   --execute --plan fleet-recovery.json --expected-plan-digest REVIEWED_64_CHARACTER_SHA256
 ```
@@ -294,20 +296,19 @@ workspace for that review. These implementations still need live acceptance.
 ## Install the optional MCP client
 
 OpenCDR's MCP management server is distributed independently and is not required
-by Core. Install it into the same Python environment as `opencdr-deploy`:
+by Core. Install it into the same Python environment as `ocdr`.
 
 ```bash
-opencdr-deploy mcp install
-opencdr-deploy mcp status
+ocdr mcp install
+ocdr mcp status
 
 # Upgrade to the latest published release, or select an exact version.
-opencdr-deploy mcp install --upgrade
-opencdr-deploy mcp install --version 0.1.0
+ocdr mcp install --upgrade
+ocdr mcp install --version 0.1.0
 ```
 
-This also works when `opencdr-deploy` was installed with `pipx`: the MCP package
-is injected into the deployment manager's isolated environment, and the
-`opencdr-mcp` executable is placed beside `opencdr-deploy`. Use `--dry-run` to
+If you installed the CLI with `pipx`, the MCP package goes into the same isolated
+environment and places `opencdr-mcp` beside `ocdr`. Use `--dry-run` to
 show the exact pip command without changing the environment.
 
 MCP 0.3.0 supports IAM-capable Core releases with an API URL, expected deployment
@@ -336,7 +337,7 @@ exact release tag into its managed source directory and retain each installed
 version:
 
 ```bash
-opencdr-deploy installations add customer-production \
+ocdr installations add customer-production \
   --core-version v1.2.1 \
   --stage prod \
   --region eu-west-1 \
@@ -346,22 +347,22 @@ opencdr-deploy installations add customer-production \
   --archive true \
   --xray true
 
-opencdr-deploy installations versions customer-production
+ocdr installations versions customer-production
 # Upgrade or roll back by selecting another published tag.
-opencdr-deploy installations upgrade customer-production \
+ocdr installations upgrade customer-production \
   --core-version v1.2.0 \
   --prepare
 
 # Local checkouts remain supported for development and forks.
-opencdr-deploy installations add customer-staging \
+ocdr installations add customer-staging \
   --repository ~/src/opencdr-staging \
   --stage staging \
   --region us-east-1 \
   --aws-profile customer-staging \
   --archive false
 
-opencdr-deploy installations list
-opencdr-deploy installations show customer-production
+ocdr installations list
+ocdr installations show customer-production
 ```
 
 Managed releases default to `https://github.com/dbnz-io/opencdr.git` and
@@ -413,15 +414,15 @@ Reconcile all entries, or select one:
 
 ```bash
 # Validate and show intended source operations without writing state.
-opencdr-deploy apply --file fleet.toml --dry-run
+ocdr apply --file fleet.toml --dry-run
 
 # Download Core versions and update the local registry.
-opencdr-deploy apply --file fleet.toml
+ocdr apply --file fleet.toml
 
 # Explicit exception: deploy independent stacks, for example across customer organizations.
-opencdr-deploy apply --file fleet.toml --prepare --deploy --per-account
+ocdr apply --file fleet.toml --prepare --deploy --per-account
 
-opencdr-deploy apply --file fleet.toml \
+ocdr apply --file fleet.toml \
   --select customer-a-production \
   --prepare --deploy
 ```
@@ -442,7 +443,7 @@ new fleet within one AWS Organization.
 ## Install dependencies and deploy
 
 ```bash
-DEPLOY=(opencdr-deploy --deployment customer-production)
+DEPLOY=(ocdr --deployment customer-production)
 
 "${DEPLOY[@]}" doctor
 "${DEPLOY[@]}" prepare
@@ -473,7 +474,7 @@ workstation, deploying and verifying the result. Each step says what to expect
 and what to do if it fails.
 
 The platform prepares a configuration file and matching instructions. You run
-opencdr-deploy on your approved deployment workstation using your existing AWS
+`ocdr` on your approved deployment workstation using your existing AWS
 profile. There are no platform deployment roles, OIDC setup or platform-triggered
 infrastructure updates. You do not need a separate Core clone.
 
@@ -506,7 +507,7 @@ Serverless parameters can be registered without upgrading this tool:
 
 ## Operate Core
 
-`opencdr-deploy` is the supported operator interface. It selects the correct
+`ocdr` is the supported operator interface. It selects the correct
 Core release, AWS profile, account, region, and stage before invoking a
 version-compatible workflow:
 
@@ -552,10 +553,10 @@ selected management path and an owner-readable connection file, for example
 
 ```bash
 chmod 600 customer-dev.json
-opencdr-deploy api request GET /status --connection customer-dev.json
-opencdr-deploy api request POST /rules/validate \
+ocdr api request GET /status --connection customer-dev.json
+ocdr api request POST /rules/validate \
   --connection customer-dev.json --file candidate.json
-opencdr-deploy api request GET /rules/runtime-status --connection customer-dev.json
+ocdr api request GET /rules/runtime-status --connection customer-dev.json
 ```
 
 The file must use the regional AWS HTTPS endpoint. IAM requires all three

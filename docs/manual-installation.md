@@ -358,11 +358,11 @@ must already have authorized the proposer to read and mutate and the reviewer
 to read and approve `configuration.write` for `fleet:enrollment-policy`.
 Keep existing review policy and grants intact. Use separate immutable IAM
 principal IDs for the two profiles and exact Fleet management API invoke
-permissions. Run `opencdr-deploy fleet status --fleet "$PROPOSER"` to verify
+permissions. Run `ocdr fleet status --fleet "$PROPOSER"` to verify
 the connection before using the commands below.
 
 1. Read the current revision using
-   `opencdr-deploy fleet request GET /v1/enrollment-policy --fleet "$PROPOSER"`.
+   `ocdr fleet request GET /v1/enrollment-policy --fleet "$PROPOSER"`.
    If you used the guided installer, export the exact reviewed mode and scope
    with `ocdr install enrollment-intent --plan "$PLAN" --plan-sha256 "$PLAN_SHA" --output enrollment-intent.json`.
    Review the explicit scope and retention on removal. To prepare the native

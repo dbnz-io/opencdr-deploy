@@ -18,9 +18,9 @@ bucket for later releases. It blocks public access, enforces TLS and bucket owne
 ownership, enables encryption and versioning, and retains the bucket on deletion.
 
 ```sh
-opencdr-deploy release bootstrap --profile customer-admin \
+ocdr release bootstrap --profile customer-admin \
   --account-id 123456789012 --region us-east-1
-opencdr-deploy release execute REVIEWED_BOOTSTRAP_CHANGE_SET_ARN \
+ocdr release execute REVIEWED_BOOTSTRAP_CHANGE_SET_ARN \
   --profile customer-admin --account-id 123456789012 --region us-east-1
 ```
 
@@ -29,11 +29,11 @@ bucket can be used instead. Bootstrap creates a new stack; it does not adopt or
 modify an existing bucket. AWS authentication must already be configured.
 
 ```sh
-opencdr-deploy release verify ./release --sha256 MANIFEST_SHA256
-opencdr-deploy release plan ./release --sha256 MANIFEST_SHA256 \
+ocdr release verify ./release --sha256 MANIFEST_SHA256
+ocdr release plan ./release --sha256 MANIFEST_SHA256 \
   --profile customer-admin --account-id 123456789012 --region us-east-1 \
   --stage prod --artifact-bucket CUSTOMER_OWNED_ARTIFACT_BUCKET
-opencdr-deploy release execute REVIEWED_CHANGE_SET_ARN \
+ocdr release execute REVIEWED_CHANGE_SET_ARN \
   --profile customer-admin --account-id 123456789012 --region us-east-1
 ```
 
@@ -68,10 +68,10 @@ roles and requires a separate migration review.
 Create one secret-free connection file usable by both CLI and MCP:
 
 ```sh
-opencdr-deploy release connection ./customer.json --url CORE_STAGE_URL \
+ocdr release connection ./customer.json --url CORE_STAGE_URL \
   --profile customer-operator --account-id 123456789012 \
   --region us-east-1 --stage prod --access operator
-opencdr-deploy api request GET /status --connection ./customer.json
+ocdr api request GET /status --connection ./customer.json
 OPENCDR_CONFIG_FILE=./customer.json opencdr-mcp
 ```
 

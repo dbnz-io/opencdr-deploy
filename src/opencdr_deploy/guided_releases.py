@@ -183,8 +183,8 @@ def verify_artifact_bucket(session, bucket, account, region, *, stackset=False):
 def artifact_bucket_instructions(profile, account, region):
     identity = ["--profile", profile, "--account-id", account, "--region", region]
     return (
-        shlex.join(["opencdr-deploy", "release", "bootstrap", *identity]),
+        shlex.join(["ocdr", "release", "bootstrap", *identity]),
         shlex.join(
-            ["opencdr-deploy", "release", "execute", "REVIEWED_BOOTSTRAP_CHANGE_SET_ARN", *identity]
+            ["ocdr", "release", "execute", "REVIEWED_BOOTSTRAP_CHANGE_SET_ARN", *identity]
         ),
     )

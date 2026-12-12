@@ -688,7 +688,7 @@ def _deploy(args, registry, save, runner):
             and retained_tables(session, config["stage"])
         ):
             raise FleetManagerError(
-                "Retained tables found without a stack. Review: opencdr-deploy fleet recover "
+                "Retained tables found without a stack. Review: ocdr fleet recover "
                 + args.name
                 + " --profile "
                 + config["aws_profile"]
@@ -725,7 +725,7 @@ def _deploy(args, registry, save, runner):
     if args.package_only or args.fleet_command == "package":
         print(f"Package ready: {artifact}. No AWS stack was created or updated.")
         print(
-            f"Deploy this exact package: opencdr-deploy fleet deploy {args.name} "
+            f"Deploy this exact package: ocdr fleet deploy {args.name} "
             f"--artifact {artifact}"
         )
         return 0
@@ -1038,7 +1038,7 @@ def execute(args, registry, registry_path, *, runner, save_registry):
             print(json.dumps(result, indent=2))
             print(
                 "Storage reattached; polling stays paused. Build a compatible reviewed runtime "
-                "package with: opencdr-deploy fleet package " + args.name
+                "package with: ocdr fleet package " + args.name
             )
             return 0
         if args.fleet_command in {"deploy", "package"}:

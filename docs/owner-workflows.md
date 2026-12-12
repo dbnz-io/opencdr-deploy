@@ -1,6 +1,6 @@
 # Owner reviews and jobs
 
-Use `opencdr-deploy workflow --connection CONNECTION.json --mode core|fleet ACTION`.
+Use `ocdr workflow --connection CONNECTION.json --mode core|fleet ACTION`.
 The connection is verified against its exact deployment. Mutation responses must match the
 owner, review, request ID and revision. Preserve an unchanged JSON request after an unknown
 outcome; read the receipt before retrying. No workflow automatically retries writes.

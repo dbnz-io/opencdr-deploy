@@ -30,8 +30,8 @@ delegated StackSets access check was denied for that session. Use a verified
 management or delegated role for the AWS control plane. The approved pilot OU
 and compatible licensed release bundles still need to be confirmed before Apply.
 For a manual rehearsal, install Deploy from the verified local candidate in a
-dedicated virtual environment. Check that `opencdr-deploy stacksets member --help`
-and `opencdr-deploy release detection-activation plan --help` show the options
+dedicated virtual environment. Check that `ocdr stacksets member --help`
+and `ocdr release detection-activation plan --help` show the options
 used below. Use the normal licensed build and release export process for the
 Core and Fleet artifacts. [Prebuilt releases](prebuilt-releases.md)
 
@@ -161,10 +161,10 @@ for this pilot. Set `STACKSET_CALL_AS` to `self` or `delegated-admin`.
 Add one `--principal-arn` per reviewed IAM principal.
 
 ```sh
-opencdr-deploy release verify ./core-release --sha256 "$CORE_RELEASE_SHA256"
+ocdr release verify ./core-release --sha256 "$CORE_RELEASE_SHA256"
 (
   set -C
-  opencdr-deploy stacksets plan ./core-release --sha256 "$CORE_RELEASE_SHA256" \
+  ocdr stacksets plan ./core-release --sha256 "$CORE_RELEASE_SHA256" \
     --profile "$STACKSET_PLAN_PROFILE" --account-id "$ADMIN_ACCOUNT" \
     --organization-id "$ORGANIZATION_ID" --management-account-id "$ORG_MANAGEMENT_ACCOUNT" \
     --call-as "$STACKSET_CALL_AS" --region "$AWS_REGION" --stage "$CORE_STAGE" \
@@ -181,11 +181,11 @@ Core principals and the bucket. Record the SHA-256 of the exact reviewed file as
 Use `shasum -a 256 core-stackset-plan.json` on macOS or `sha256sum` on Linux.
 
 ```sh
-opencdr-deploy stacksets apply --plan core-stackset-plan.json \
+ocdr stacksets apply --plan core-stackset-plan.json \
   --plan-sha256 "$REVIEWED_PLAN_SHA256" --directory ./core-release \
   --profile "$STACKSET_APPLY_PROFILE"
 
-opencdr-deploy stacksets observe --plan core-stackset-plan.json \
+ocdr stacksets observe --plan core-stackset-plan.json \
   --plan-sha256 "$REVIEWED_PLAN_SHA256" --profile "$STACKSET_OBSERVE_PROFILE" \
   > core-stackset-observe.json
 ```
@@ -226,7 +226,7 @@ successful observation file and record its byte SHA-256 as `OBSERVE_SHA256`.
    Check that Core `GET /status` reports the expected deployment and version.
 
    ```sh
-   MEMBER_STACK_ARN=$(opencdr-deploy stacksets member --plan core-stackset-plan.json \
+   MEMBER_STACK_ARN=$(ocdr stacksets member --plan core-stackset-plan.json \
      --plan-sha256 "$REVIEWED_PLAN_SHA256" --receipt core-stackset-observe.json \
      --receipt-sha256 "$OBSERVE_SHA256" --profile "$STACKSET_OBSERVE_PROFILE" \
      --target-account-id "$MEMBER_ACCOUNT" --region "$AWS_REGION")
@@ -235,10 +235,10 @@ successful observation file and record its byte SHA-256 as `OBSERVE_SHA256`.
      --region "$AWS_REGION" --stack-name "$MEMBER_STACK_ARN" \
      --query 'Stacks[0].Outputs[?contains([`ServiceEndpoint`,`CoreAccountId`,`CoreHomeRegion`,`CoreVersion`,`CoreSecurityProfile`],OutputKey)]'
 
-   opencdr-deploy release connection ./core-admin.json --url "$CORE_URL" \
+   ocdr release connection ./core-admin.json --url "$CORE_URL" \
      --profile "$CORE_BACKFILL_PROFILE" --account-id "$MEMBER_ACCOUNT" \
      --region "$AWS_REGION" --stage "$CORE_STAGE" --access administrator
-   opencdr-deploy api request GET /status --connection ./core-admin.json
+   ocdr api request GET /status --connection ./core-admin.json
    ```
 
 2. Wait at least **16 minutes after the latest stack or Lambda change**. Then run a
@@ -253,7 +253,7 @@ successful observation file and record its byte SHA-256 as `OBSERVE_SHA256`.
    digests. The activation planner uses its own review digest.
 
    ```sh
-   opencdr-deploy release detection-activation plan "$MEMBER_STACK_ARN" \
+   ocdr release detection-activation plan "$MEMBER_STACK_ARN" \
      --action activate --directory ./core-release --release-sha256 "$CORE_RELEASE_SHA256" \
      --stackset-plan core-stackset-plan.json --stackset-plan-sha256 "$REVIEWED_PLAN_SHA256" \
      --stackset-receipt core-stackset-observe.json --stackset-receipt-sha256 "$OBSERVE_SHA256" \
@@ -262,7 +262,7 @@ successful observation file and record its byte SHA-256 as `OBSERVE_SHA256`.
      --backfill-id "$BACKFILL_ID" --reason 'Reviewed staging pilot backfill and findings' \
      --output activation.json
 
-   opencdr-deploy release detection-activation apply activation.json \
+   ocdr release detection-activation apply activation.json \
      --sha256 "$ACTIVATION_PLAN_SHA256" --stackset-admin-profile "$STACKSET_ACTIVATION_PROFILE" \
      --profile "$CORE_MEMBER_PROFILE" --account-id "$MEMBER_ACCOUNT" --region "$AWS_REGION"
    ```
@@ -287,7 +287,7 @@ successful observation file and record its byte SHA-256 as `OBSERVE_SHA256`.
 
    ```sh
    stackset_scoped() {
-     opencdr-deploy stacksets "$@" --account-id "$ADMIN_ACCOUNT" \
+     ocdr stacksets "$@" --account-id "$ADMIN_ACCOUNT" \
        --region "$AWS_REGION" --call-as "$STACKSET_CALL_AS" \
        --stack-set-arn "$STACK_SET_ARN" --targets ./stackset-targets.json \
        --targets-sha256 "$APPROVED_TARGETS_SHA256"

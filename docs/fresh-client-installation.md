@@ -17,7 +17,7 @@ account identity. Keep bootstrap administration separate from ordinary API acces
 Use a new run directory and an empty Deploy registry, restrictive permissions,
 and the release-supported Python/OS combination. Obtain the exact Deploy/MCP
 packages, dependency locks and Core/Fleet bundles from the reviewed release
-channel. Check manifest hashes against separately obtained expected values;
+channel. Use a Deploy package that provides `ocdr`. Check manifest hashes against separately obtained expected values;
 never replace unavailable assets with `latest` or source-build workarounds.
 The historical macOS arm64/CPython3.14 wheelhouse is not a portable Linux/Windows
 claim. Keep separate Deploy and MCP virtual environments when their locks differ.
@@ -39,7 +39,7 @@ A separately reviewed existing customer-owned bucket remains an explicit alterna
 
 ```sh
 aws sts get-caller-identity --profile "$PROFILE"
-opencdr-deploy release bootstrap --profile "$PROFILE" \
+ocdr release bootstrap --profile "$PROFILE" \
   --account-id "$ACCOUNT" --region "$REGION" > bootstrap-plan.json
 ```
 
@@ -51,7 +51,7 @@ bucket behavior. This stack contains no engine runtime or customer detections.
 After review, execute the same ARN through Deploy:
 
 ```sh
-opencdr-deploy release execute "$BOOTSTRAP_CHANGE_SET_ARN" \
+ocdr release execute "$BOOTSTRAP_CHANGE_SET_ARN" \
   --profile "$PROFILE" --account-id "$ACCOUNT" --region "$REGION"
 aws cloudformation describe-stacks --profile "$PROFILE" --region "$REGION" \
   --stack-name "opencdr-artifacts-$REGION"

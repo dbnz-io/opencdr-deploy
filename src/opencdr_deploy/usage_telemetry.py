@@ -332,7 +332,7 @@ def run(args):
         "stack_id": result["StackId"],
         "applied": False,
         "action": args.action,
-        "execution": "Independently review, then use opencdr-deploy release execute",
+        "execution": "Independently review, then use ocdr release execute",
     }
     with args.output.open("x") as stream:
         stream.write(json.dumps(value, indent=2) + "\n")

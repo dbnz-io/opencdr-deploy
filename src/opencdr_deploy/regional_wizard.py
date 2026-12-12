@@ -87,6 +87,30 @@ def _choose_regions(regions, label, *, multiple=False, all_enabled=False):
     return selected(wizard.saved(label, read, valid))
 
 
+def _fleet_retry_actions(row, fleet):
+    wizard.heading("Fleet setup needs attention")
+    print("  Fleet Manager deployment status: Not started")
+    failed_reads = {
+        check["action"] for check in row.get("checks", []) if check["state"] != "allowed"
+    }
+    if "s3:ListBucket" in failed_reads:
+        wizard.print_wrapped(
+            f"Artifact bucket {fleet['artifact_bucket']} could not be verified with AWS profile "
+            f"{fleet['profile']} for account {fleet['account_id']} in {fleet['region']}.",
+            color="33",
+        )
+        wizard.print_wrapped(
+            "Check that the bucket exists in this account and Region and that this profile has "
+            "s3:ListBucket on it. After fixing access, retry preflight, or choose an already "
+            "approved bucket."
+        )
+    actions = {"Retry": "Retry AWS preflight", "Change artifact bucket": "Change artifact bucket"}
+    if failed_reads != {"s3:ListBucket"} or row["state"] != "unverified":
+        actions.update({"Change Region": "Change Region", "Change stage name": "Change stage name"})
+    actions["Save and exit"] = "Save and exit"
+    return actions
+
+
 def _new_fleet(profiles):
     profile = wizard.saved("fleet-profile", lambda: wizard.selected_profile(profiles))
     session, account = wizard.identity_input(profile, required=True)
@@ -94,7 +118,10 @@ def _new_fleet(profiles):
     label = "Fleet Manager deployment Region"
     while True:
         [region] = _choose_regions(inventory, label)
-        fleet, _ = wizard.deployment_input("fleet", profile, session, account, region=region)
+        fleet = wizard.deployment_target("fleet", profile, session, account, region=region)
+        wizard.print_wrapped(
+            "Checking the Fleet deployment target and artifact bucket before packaging Fleet."
+        )
         row = _new_scope(
             _check(
                 profile,
@@ -108,22 +135,21 @@ def _new_fleet(profiles):
         )
         _display_preflight([row])
         if row["state"] == "available":
-            fleet.update(wizard.bootstrap_input())
-            return fleet
-        action = wizard.choose(
-            "Fleet setup",
-            [
-                "Retry",
-                "Change Region",
-                "Change stage name",
-                "Change artifact bucket",
-                "Save and exit",
-            ],
-        )
+            wizard.heading("Fleet preflight passed")
+            wizard.print_wrapped(
+                "Next, select or build the Fleet package, then configure Core and save the plan. "
+                "Deployment starts after you review and apply the AWS change set."
+            )
+            return {
+                **wizard.complete_deployment_target("fleet", fleet),
+                **wizard.bootstrap_input(),
+            }
+        action = wizard.choose("Fleet setup", _fleet_retry_actions(row, fleet))
         if action == "Save and exit":
             raise EOFError
         if action == "Change Region":
             wizard.forget_answer(label)
+            wizard.forget_answer("Existing, approved artifact bucket for this account")
         if action == "Change stage name":
             wizard.forget_answer(wizard.FLEET_STAGE_PROMPT)
         if action == "Change artifact bucket":
@@ -172,7 +198,8 @@ def _existing_fleet(registry_path, local):
 
 def _fleet(mode, registry_path, local):
     options = [EXISTING, NEW] if mode == "organization" else [INDEPENDENT, EXISTING]
-    wizard.heading("Fleet Manager")
+    wizard.heading("Setup 2 of 4 · Fleet Manager")
+    wizard.print_wrapped("Choose where Core registrations will be managed.")
     decision = wizard.setting_choice("Fleet Manager", options)
     if decision == INDEPENDENT:
         return None
@@ -394,8 +421,8 @@ def _forwarding(cohort, selected, requested, seed):
 
 
 def _gather_core(local, mode, fleet, requested_mode):
-    wizard.heading("OpenCDR Core")
-    print("Select the AWS profile that will deploy Core.")
+    wizard.heading("Setup 3 of 4 · OpenCDR Core")
+    wizard.print_wrapped("Choose the Core deployment profile and where to monitor AWS events.")
     profile = wizard.saved("core-profile", lambda: wizard.selected_profile(local["profiles"]))
     session, account = wizard.identity_input(profile, required=True)
     inventory, seed = _regions(profile, session, account)
@@ -464,6 +491,9 @@ def _gather_core(local, mode, fleet, requested_mode):
             )
             == "yes"
         )
+    wizard.print_wrapped(
+        "Press Enter unless you have existing custom IAM roles that need the Core management API."
+    )
     principals = wizard.setting(
         "Additional exact IAM role ARNs, separated by spaces (optional)",
         valid=lambda value: all(guide.matches(guide.ROLE, item) for item in value.split()),
@@ -559,7 +589,8 @@ def _gather_core(local, mode, fleet, requested_mode):
 
 
 def _display_plan(topology, fleet, cohorts, routes, excluded):
-    wizard.heading("Review your installation plan")
+    wizard.heading("Setup 4 of 4 · Review your installation plan")
+    wizard.print_wrapped("Review the planned targets and any coverage that needs attention.")
     wizard.print_wrapped(FORWARD if topology == "forward" else REGIONAL)
     if fleet:
         action = "Reuse" if guide.is_reused_fleet({"fleet": fleet}) else "Deploy"
@@ -610,7 +641,8 @@ def _new_plan(registry_path, requested_enrollment_mode):
     if requested_enrollment_mode:
         wizard.save_answer("requested-enrollment", requested_enrollment_mode)
     local = guide.inspect_local(registry_path)
-    wizard.heading("Installation scope")
+    wizard.heading("Setup 1 of 4 · Installation scope")
+    wizard.print_wrapped("Choose whether to set up one account or an AWS Organization.")
     if requested_enrollment_mode:
         print("  Multiple AWS accounts (AWS Organization)")
     mode = (
@@ -693,6 +725,10 @@ def start(registry_path, requested_enrollment_mode=None):
     wizard.print_wrapped("Set up Fleet Manager if needed, or connect to an existing one.")
     wizard.print_wrapped("Check AWS access and review the plan before deployment.")
     print()
+    wizard.print_wrapped(
+        "First configure Fleet and Core. Then save the plan, approve deployment, and verify in AWS."
+    )
+    print()
     wizard.print_wrapped("To save and leave setup, enter /exit or press Ctrl+C.", indent="")
     with Draft.open(registry_path) as draft:
         try:
@@ -748,6 +784,7 @@ def _continue_setup(registry_path, draft, requested_enrollment_mode):
                 break
     wizard.heading("Plan saved")
     print(f"  {result['plan']}")
+    wizard.print_wrapped("Deployment status: Not started.")
     wizard.print_wrapped(
         "Press Enter to leave the plan saved, or type yes to start deployment review."
     )

@@ -31,7 +31,7 @@ planning. These IDs are independent even when some values match.
 ## Plan and deploy
 
 ```sh
-opencdr-deploy stacksets plan ./core-release --sha256 "$CORE_RELEASE_SHA256" \
+ocdr stacksets plan ./core-release --sha256 "$CORE_RELEASE_SHA256" \
   --profile "$STACKSET_PROFILE" --account-id "$ADMIN_ACCOUNT" \
   --organization-id "$ORGANIZATION_ID" --management-account-id "$ORG_MANAGEMENT_ACCOUNT" \
   --region "$AWS_REGION" --stage "$CORE_STAGE" --stack-set-name "$STACK_SET_NAME" \
@@ -43,7 +43,7 @@ opencdr-deploy stacksets plan ./core-release --sha256 "$CORE_RELEASE_SHA256" \
 
 Add `--call-as delegated-admin` when using a delegated administrator. For
 a supported update, use the existing exact `--stack-set-arn`. The
-`opencdr-deploy release plan` command chooses the same StackSet planner when
+`ocdr release plan` command chooses the same StackSet planner when
 you pass the Organization or OU target flags. A single-account release
 continues to produce a CloudFormation change set. A source-based TOML batch
 requires an explicit `--per-account` to deploy independent stacks.
@@ -53,11 +53,11 @@ scope. Independently record the SHA-256 of the reviewed plan bytes. Apply
 only that file using the approved administrator credentials.
 
 ```sh
-opencdr-deploy stacksets apply --plan core-stackset-plan.json \
+ocdr stacksets apply --plan core-stackset-plan.json \
   --plan-sha256 "$REVIEWED_PLAN_SHA256" --directory ./core-release \
   --profile "$STACKSET_PROFILE"
 
-opencdr-deploy stacksets observe --plan core-stackset-plan.json \
+ocdr stacksets observe --plan core-stackset-plan.json \
   --plan-sha256 "$REVIEWED_PLAN_SHA256" --profile "$STACKSET_PROFILE"
 ```
 

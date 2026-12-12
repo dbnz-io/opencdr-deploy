@@ -1129,7 +1129,7 @@ def cmd_apply(args: argparse.Namespace, registry: dict[str, Any], registry_path:
         if len(target_accounts) > 1 or None in target_accounts:
             raise DeployError(
                 "Multi-account deployment defaults to service-managed StackSets. "
-                "Prepare and apply an exact reviewed plan with 'opencdr-deploy stacksets'. "
+                "Prepare and apply an exact reviewed plan with 'ocdr stacksets'. "
                 "Use --per-account for explicitly independent installations."
             )
 

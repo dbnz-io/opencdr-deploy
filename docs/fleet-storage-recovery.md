@@ -54,7 +54,7 @@ stage from the deployment record. Keep the deployment registry and plan in a
 restricted operator directory.
 
 ```bash
-opencdr-deploy fleet recover security-prod \
+ocdr fleet recover security-prod \
   --profile security-admin --security-account-id 735252692417 \
   --region us-east-1 --stage prod --out fleet-recovery.json
 ```
@@ -82,7 +82,7 @@ Copy the digest from the reviewed plan into the command; do not modify the file
 to force it to match changed live storage.
 
 ```bash
-opencdr-deploy fleet recover security-prod \
+ocdr fleet recover security-prod \
   --profile security-admin --security-account-id 735252692417 \
   --region us-east-1 --stage prod \
   --execute --plan fleet-recovery.json \
@@ -123,9 +123,9 @@ contain its real immutable release tag; no compatible tag is asserted here.
 
 ```bash
 : "${FLEET_VERSION:?Set the reviewed compatible Fleet release tag}"
-opencdr-deploy fleet package security-prod \
+ocdr fleet package security-prod \
   --fleet-version "$FLEET_VERSION" --output ./fleet-recovery-runtime
-opencdr-deploy fleet deploy security-prod --artifact ./fleet-recovery-runtime
+ocdr fleet deploy security-prod --artifact ./fleet-recovery-runtime
 ```
 
 Before the second command, review the package manifest/template and recorded

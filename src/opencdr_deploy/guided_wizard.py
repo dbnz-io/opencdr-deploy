@@ -444,18 +444,7 @@ def _artifact_bucket_input(profile, session, account, region, *, stackset):
     return saved(label, read, valid)
 
 
-def deployment_input(
-    part,
-    profile,
-    session,
-    account,
-    *,
-    stackset=False,
-    region=None,
-    stage=None,
-    reviewed_release=None,
-    selected_principals=None,
-):
+def deployment_target(part, profile, session, account, *, stackset=False, region=None, stage=None):
     preflight_selected = region is not None
     default_region = session.region_name if session else None
     region_label = (
@@ -494,27 +483,54 @@ def deployment_input(
             print(f"{found['stack']}: {found['state']}")
         except (BotoCoreError, ClientError, FleetManagerError):
             print("AWS could not verify whether an installation already exists in that scope.")
-    directory, pin = reviewed_release or release(
-        part, {"profile": profile, "account_id": account, "region": region, "stage": stage}
-    )
-    config = {
+    return {
         "profile": profile,
         "account_id": account,
         "region": region,
         "stage": stage,
-        "release_directory": directory,
-        "release_sha256": pin,
         "artifact_bucket": _artifact_bucket_input(
             profile, session, account, region, stackset=stackset
         ),
-        "principal_arns": selected_principals
-        if selected_principals is not None
-        else setting(
+    }
+
+
+def complete_deployment_target(part, target, *, reviewed_release=None, selected_principals=None):
+    directory, pin = reviewed_release or release(part, guide.part_scope(target))
+    if selected_principals is None:
+        print_wrapped(
+            "Press Enter unless you have existing custom IAM roles that need management API access."
+        )
+        selected_principals = setting(
             "Exact additional IAM role ARNs, separated by spaces (optional)",
             valid=lambda value: all(guide.matches(guide.ROLE, item) for item in value.split()),
             error="Enter exact AWS IAM role ARNs separated by spaces.",
-        ).split(),
+        ).split()
+    return {
+        **target,
+        "release_directory": directory,
+        "release_sha256": pin,
+        "principal_arns": selected_principals,
     }
+
+
+def deployment_input(
+    part,
+    profile,
+    session,
+    account,
+    *,
+    stackset=False,
+    region=None,
+    stage=None,
+    reviewed_release=None,
+    selected_principals=None,
+):
+    target = deployment_target(
+        part, profile, session, account, stackset=stackset, region=region, stage=stage
+    )
+    config = complete_deployment_target(
+        part, target, reviewed_release=reviewed_release, selected_principals=selected_principals
+    )
     return config, session
 
 

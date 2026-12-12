@@ -107,7 +107,7 @@ def plan_release(args):
         raise ScopeInputError(
             "A StackSet release requires the Organization, management account, StackSet name, "
             "exact OUs, target accounts and artifact bucket owner. "
-            "See 'opencdr-deploy stacksets plan --help'."
+            "See 'ocdr stacksets plan --help'."
         )
     direct_options = (
         "legacy_api",

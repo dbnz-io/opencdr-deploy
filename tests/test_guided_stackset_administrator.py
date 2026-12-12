@@ -236,11 +236,22 @@ def test_start_keeps_fleet_host_administrator_and_member_targets_separate(
 
     monkeypatch.setattr(wizard.guide, "own_session", reader)
 
+    def fleet_target(part, profile, session, account, *, region):
+        assert (part, profile, session, account, region) == (
+            "fleet", "fleet-security", fleet_session, FLEET, REGION
+        )
+        return wizard.guide.part_scope(fleet) | {"artifact_bucket": fleet["artifact_bucket"]}
+
+    def complete_fleet_target(part, target):
+        assert part == "fleet" and target["account_id"] == FLEET
+        assert probes[-1] == ("fleet-security", FLEET, "fleet", {REGION: "fleet-artifacts"})
+        return fleet.copy()
+
+    monkeypatch.setattr(wizard, "deployment_target", fleet_target)
+    monkeypatch.setattr(wizard, "complete_deployment_target", complete_fleet_target)
+
     def target(part, profile, session, account, *, region, stage=None, **_):
         assert region == REGION
-        if part == "fleet":
-            assert (profile, session, account) == ("fleet-security", fleet_session, FLEET)
-            return fleet.copy(), session
         assert part == "core" and (profile, session, account) == ("stackset", selected, ADMIN)
         return {
             "profile": profile,

@@ -6,9 +6,9 @@ operations only. A SQLite stage is inert: even a retained `sending` job or enabl
 cannot execute. This is part of P7, not a completed live ownership migration.
 
 ```sh
-opencdr-deploy migration-archive export source.json ./archive
-opencdr-deploy migration-archive verify ./archive --sha256 MANIFEST_SHA256
-opencdr-deploy migration-archive stage ./archive --sha256 MANIFEST_SHA256 \
+ocdr migration-archive export source.json ./archive
+ocdr migration-archive verify ./archive --sha256 MANIFEST_SHA256
+ocdr migration-archive stage ./archive --sha256 MANIFEST_SHA256 \
   --database ./migration-stage.sqlite
 ```
 
@@ -58,7 +58,7 @@ current physical storage bindings, and export immutable artifacts with native re
 checks. It does not write to AWS:
 
 ```sh
-opencdr-deploy migration-archive capture-library ./library-archive \
+ocdr migration-archive capture-library ./library-archive \
   --profile "$PROFILE" --account-id "$ACCOUNT" --region "$REGION" --stack "$STACK"
 ```
 
@@ -98,7 +98,7 @@ This map is data only; it does not register or authorize a Fleet member. Library
 use an empty object because the authoring library is owner-wide.
 
 ```sh
-opencdr-deploy migration-archive import-preview ./case-archive \
+ocdr migration-archive import-preview ./case-archive \
   --sha256 "$ARCHIVE_SHA256" --agent-map ./agent-map.json --output ./preview.json
 ```
 
