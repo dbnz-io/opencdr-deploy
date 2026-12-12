@@ -125,6 +125,51 @@ def _install(tmp_path, monkeypatch, topology, fleet_choice=regional_wizard.INDEP
     return result, guide.read_json(output, result["plan_sha256"], private=True), asks
 
 
+@pytest.mark.parametrize("answer", ["1", "One AWS account", "standalone"])
+def test_displayed_scope_labels_keep_the_saved_value(monkeypatch, capsys, answer):
+    options = {"standalone": "One AWS account", "organization": "Multiple AWS accounts"}
+    monkeypatch.setattr(wizard, "ask", lambda _: answer)
+    assert wizard.choose("Installation scope", options) == "standalone"
+    assert capsys.readouterr().out == "  1. One AWS account\n  2. Multiple AWS accounts\n"
+
+
+def test_long_menu_option_wraps_under_its_label(monkeypatch, capsys):
+    monkeypatch.setenv("COLUMNS", "36")
+    monkeypatch.setattr(wizard, "ask", lambda _: "1")
+    option = "Deploy a Core in each selected AWS Region"
+    assert wizard.choose("Deployment", [option]) == option
+    assert capsys.readouterr().out.splitlines() == [
+        "  1. Deploy a Core in each selected",
+        "     AWS Region",
+    ]
+
+
+def test_preflight_groups_unknown_writes_and_shows_specific_denials(capsys):
+    regional_wizard._display_preflight(
+        [
+            {
+                "account_id": ACCOUNT,
+                "region": HOME,
+                "kind": "core",
+                "state": "blocked",
+                "write_permissions": [
+                    {"state": "unverified", "action": "cloudformation:DeleteChangeSet"},
+                    {"state": "unverified", "action": "cloudformation:CreateChangeSet"},
+                    {
+                        "state": "simulated-explicitDeny",
+                        "action": "events:PutRule",
+                        "policy": "scp",
+                    },
+                ],
+            }
+        ]
+    )
+    output = capsys.readouterr().out
+    assert "Write permissions unverified for 2 AWS actions." in output
+    assert "cloudformation:DeleteChangeSet" not in output
+    assert "events:PutRule · simulated-explicitDeny · SCP" in output
+
+
 @pytest.mark.usefixtures("choices")
 def test_install_introduces_the_running_cli_before_first_prompt(tmp_path, monkeypatch, capsys):
     def choose(label, _):
@@ -132,8 +177,8 @@ def test_install_introduces_the_running_cli_before_first_prompt(tmp_path, monkey
         output = capsys.readouterr().out
         assert f"OpenCDR setup (ocdr {__version__})" in output
         assert "AWS accounts and Regions to monitor with OpenCDR Core" in output
-        assert "deploy a new Fleet Manager or reuse an existing one" in output
-        assert "checks AWS access and lets you review the plan before deployment" in output
+        assert "Set up Fleet Manager if needed, or connect to an existing one" in output
+        assert "Check AWS access and review the plan before deployment" in output
         raise EOFError
 
     monkeypatch.setattr(wizard, "choose", choose)
@@ -151,7 +196,15 @@ def test_install_matches_topology_and_keeps_scp_exclusion_explicit(tmp_path, mon
     assert plan["forwarding"] == [{"account_id": ACCOUNT, "source_region": SECOND}]
     assert [row["region"] for row in plan["excluded"]] == [DENIED]
     assert "Continue with only the verified coverage shown above? Type yes" in asks
-    assert "cloudformation:DescribeStacks · denied · SCP" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert f"Blocked: Core · {DENIED} · {ACCOUNT}" in output
+    assert "cloudformation:DescribeStacks · denied · SCP" in output
+    assert output.index("Review your installation plan") < output.index("Core deployments")
+    assert f"Event forwarding to {HOME}" in output
+    assert f"{SECOND} · AWS account {ACCOUNT}" in output
+    assert f"Excluded coverage\n  {DENIED} · AWS account {ACCOUNT}" in output
+    assert "Event forwarding: blocked · cloudformation:DescribeStacks" in output
+    assert "Plan saved" in output
 
 
 @pytest.mark.usefixtures("choices", "fleet")

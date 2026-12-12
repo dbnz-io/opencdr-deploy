@@ -18,6 +18,17 @@ EXISTING = "Reuse an existing Fleet Manager"
 NEW = "Deploy a new Fleet Manager"
 INDEPENDENT = "Install Core independently"
 
+TARGET_LABELS = {
+    "core": "Core",
+    "fleet": "Fleet Manager",
+    "member": "Member account",
+    "stackset-admin": "StackSet administrator",
+    "stackset-artifact": "StackSet artifacts",
+    "forwarding": "Event forwarding",
+    "member-profile": "Member profile",
+    "home-core": "Home Core",
+}
+
 
 def _regions(profile, session, account):
     seed = session.region_name or "us-east-1"
@@ -30,7 +41,12 @@ def _regions(profile, session, account):
 
 def _choose_regions(regions, label, *, multiple=False, all_enabled=False):
     catalog = {item["region"]: item["state"] for item in regions}
-    print("Type an AWS Region code such as us-east-1. Enter list to see available Regions.")
+    hint = (
+        "Enter Region codes separated by commas or spaces, or enter all-enabled."
+        if all_enabled
+        else "Enter a Region code such as us-east-1."
+    )
+    wizard.print_wrapped(f"{hint} Enter list to see available Regions.", indent="")
 
     def selected(value):
         if value == "all-enabled" and all_enabled:
@@ -49,8 +65,11 @@ def _choose_regions(regions, label, *, multiple=False, all_enabled=False):
         while True:
             value = wizard.ask(label).lower()
             if value == "list":
-                print("Available Regions")
-                print(", ".join(region for region, state in catalog.items() if state == "enabled"))
+                wizard.heading("Available Regions")
+                wizard.print_wrapped(
+                    ", ".join(region for region, state in catalog.items() if state == "enabled")
+                )
+                print()
                 continue
             if not valid(value):
                 unavailable = [
@@ -153,7 +172,7 @@ def _existing_fleet(registry_path, local):
 
 def _fleet(mode, registry_path, local):
     options = [EXISTING, NEW] if mode == "organization" else [INDEPENDENT, EXISTING]
-    print("[Fleet Manager]")
+    wizard.heading("Fleet Manager")
     decision = wizard.setting_choice("Fleet Manager", options)
     if decision == INDEPENDENT:
         return None
@@ -225,18 +244,35 @@ def _check(profile, account, region, seed, kind, stage, **kwargs):
 
 
 def _display_preflight(rows):
-    print("[AWS preflight]")
-    print("Available means AWS verified the Region and required read access.")
-    print("Write approval still depends on the live AWS change set and operation.")
+    if not rows:
+        return
+    wizard.heading("AWS preflight")
+    available = sum(row["state"] == "available" for row in rows)
+    print(f"  Region and read checks: {available} available, {len(rows) - available} to review")
+    wizard.print_wrapped(
+        "Available means the Region and required reads were verified. "
+        "You still review AWS changes before deployment."
+    )
     for row in rows:
-        print(f"  {row['account_id']}  {row['region']:<18}  {row['kind']:<14}  {row['state']}")
-        for observation in [*row.get("checks", []), *row.get("write_permissions", [])]:
+        state = row["state"].replace("-", " ").capitalize()
+        target = TARGET_LABELS.get(row["kind"], row["kind"])
+        wizard.print_wrapped(f"{state}: {target} · {row['region']} · {row['account_id']}")
+        unknown_writes = 0
+        observations = list(row.get("checks", []))
+        for permission in row.get("write_permissions", []):
+            if permission["state"] == "unverified" and not permission.get("code"):
+                unknown_writes += 1
+            else:
+                observations.append(permission)
+        for observation in observations:
             if observation["state"] not in {"allowed", "simulated-allowed"}:
                 evidence = observation.get("code") or observation["state"]
                 policy = f" · {observation['policy'].upper()}" if observation.get("policy") else ""
-                print(f"    {observation['action']} · {evidence}{policy}")
+                wizard.print_wrapped(f"{observation['action']} · {evidence}{policy}", indent="    ")
+        if unknown_writes:
+            print(f"    Write permissions unverified for {unknown_writes} AWS actions.")
         if row.get("message"):
-            print(f"    {row['message']}")
+            wizard.print_wrapped(row["message"], indent="    ")
 
 
 def _stage(base, region, first):
@@ -358,7 +394,7 @@ def _forwarding(cohort, selected, requested, seed):
 
 
 def _gather_core(local, mode, fleet, requested_mode):
-    print("[OpenCDR Core]")
+    wizard.heading("OpenCDR Core")
     print("Select the AWS profile that will deploy Core.")
     profile = wizard.saved("core-profile", lambda: wizard.selected_profile(local["profiles"]))
     session, account = wizard.identity_input(profile, required=True)
@@ -522,6 +558,48 @@ def _gather_core(local, mode, fleet, requested_mode):
     return topology, requested, cohorts, forwarding, excluded, reports
 
 
+def _display_plan(topology, fleet, cohorts, routes, excluded):
+    wizard.heading("Review your installation plan")
+    wizard.print_wrapped(FORWARD if topology == "forward" else REGIONAL)
+    if fleet:
+        action = "Reuse" if guide.is_reused_fleet({"fleet": fleet}) else "Deploy"
+        wizard.print_wrapped(
+            f"Fleet Manager: {action} · AWS account {fleet['account_id']} "
+            f"· {fleet['region']} · stage {fleet['stage']}"
+        )
+    else:
+        print("  Fleet Manager: none (independent Core)")
+
+    if "organization" in cohorts[0]["config"]:
+        wizard.heading("Organization access")
+        for cohort in cohorts:
+            wizard.display_organization_roles(cohort["config"])
+
+    wizard.heading("Core deployments")
+    for cohort in cohorts:
+        stage = cohort["config"]["core"]["stage"]
+        print(f"  {cohort['region']} · stage {stage}")
+        accounts = ", ".join(sorted(cohort["members"]))
+        wizard.print_wrapped(f"AWS accounts: {accounts}", indent="    ")
+
+    if routes:
+        wizard.heading(f"Event forwarding to {cohorts[0]['region']}")
+        for route in routes:
+            print(f"  {route['source_region']} · AWS account {route['account_id']}")
+
+    if excluded:
+        wizard.heading("Excluded coverage")
+        for row in excluded:
+            print(f"  {row['region']} · AWS account {row['account_id']}")
+            for reason in row["reasons"]:
+                name = TARGET_LABELS.get(reason["kind"], reason["kind"])
+                state = reason["state"].replace("-", " ")
+                missing = ", ".join(reason.get("missing_permissions", []))
+                detail = f" · {missing}" if missing else ""
+                wizard.print_wrapped(f"{name}: {state}{detail}", indent="    ")
+    print()
+
+
 def _new_plan(registry_path, requested_enrollment_mode):
     saved_enrollment = wizard.saved_answer("requested-enrollment")
     guide.require(
@@ -532,13 +610,18 @@ def _new_plan(registry_path, requested_enrollment_mode):
     if requested_enrollment_mode:
         wizard.save_answer("requested-enrollment", requested_enrollment_mode)
     local = guide.inspect_local(registry_path)
-    print("[Installation scope]")
+    wizard.heading("Installation scope")
+    if requested_enrollment_mode:
+        print("  Multiple AWS accounts (AWS Organization)")
     mode = (
         "organization"
         if requested_enrollment_mode
         else wizard.setting_choice(
             "Installation scope",
-            ["standalone", "organization"],
+            {
+                "standalone": "One AWS account",
+                "organization": "Multiple AWS accounts (AWS Organization)",
+            },
         )
     )
     wizard.save_answer("last-step", "Fleet Manager setup")
@@ -553,24 +636,7 @@ def _new_plan(registry_path, requested_enrollment_mode):
             requested_enrollment_mode,
         )
     wizard.save_answer("last-step", "Review installation plan")
-    if mode == "organization":
-        for cohort in cohorts:
-            wizard.display_organization_roles(cohort["config"])
-    wizard.display(
-        {
-            "topology": topology,
-            "core_deployments": [
-                {
-                    "region": cohort["region"],
-                    "stage": cohort["config"]["core"]["stage"],
-                    "accounts": sorted(cohort["members"]),
-                }
-                for cohort in cohorts
-            ],
-            "forwarding": routes,
-            "excluded": excluded,
-        }
-    )
+    _display_plan(topology, fleet, cohorts, routes, excluded)
     if excluded:
         guide.require(
             wizard.ask("Continue with only the verified coverage shown above? Type yes", "no")
@@ -613,7 +679,7 @@ def _review_plan(registry_path, plan, *, resumed=False):
         output=None,
     )
     if resumed:
-        print("[Check existing deployment progress]")
+        wizard.heading("Check existing deployment progress")
         regional_install.run_parent(
             argparse.Namespace(**{**vars(args), "install_command": "status"}), registry_path
         )
@@ -622,12 +688,12 @@ def _review_plan(registry_path, plan, *, resumed=False):
 
 def start(registry_path, requested_enrollment_mode=None):
     wizard.terminal()
-    print(f"\nOpenCDR setup (ocdr {__version__})\n")
-    print("Choose which AWS accounts and Regions to monitor with OpenCDR Core.")
-    print("You can deploy a new Fleet Manager or reuse an existing one.")
-    print("The wizard checks AWS access and lets you review the plan before deployment.")
+    wizard.heading(f"OpenCDR setup (ocdr {__version__})")
+    wizard.print_wrapped("Choose the AWS accounts and Regions to monitor with OpenCDR Core.")
+    wizard.print_wrapped("Set up Fleet Manager if needed, or connect to an existing one.")
+    wizard.print_wrapped("Check AWS access and review the plan before deployment.")
     print()
-    print("Enter /exit at a setup prompt or press Ctrl+C to save your setup and leave.")
+    wizard.print_wrapped("To save and leave setup, enter /exit or press Ctrl+C.", indent="")
     with Draft.open(registry_path) as draft:
         try:
             return _continue_setup(registry_path, draft, requested_enrollment_mode)
@@ -649,6 +715,7 @@ def _resume_saved_plan(registry_path, plan, *, resumed=True):
 
 def _continue_setup(registry_path, draft, requested_enrollment_mode):
     if draft.answers or draft.plan:
+        wizard.heading("Saved setup")
         with wizard.recording(draft):
             if draft.plan:
                 print(f"Saved deployment plan at {draft.plan['plan']}.")
@@ -679,7 +746,8 @@ def _continue_setup(registry_path, draft, requested_enrollment_mode):
                     draft.clear()
             else:
                 break
-    wizard.display(result)
+    wizard.heading("Plan saved")
+    print(f"  {result['plan']}")
     if wizard.ask("Review the first regional deployment now? Type yes", "no") == "yes":
         _resume_saved_plan(registry_path, result, resumed=False)
     return result

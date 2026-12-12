@@ -2,8 +2,10 @@
 
 import json
 import os
+import shutil
 import stat
 import sys
+import textwrap
 from argparse import Namespace
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -98,20 +100,49 @@ def ask(label, default=None):
     return answer or (default or "")
 
 
+def heading(title):
+    print(f"\n{title}")
+
+
+def print_wrapped(text, *, indent="  ", continuation=None):
+    columns = shutil.get_terminal_size(fallback=(80, 24)).columns
+    print(
+        textwrap.fill(
+            text,
+            width=max(20, columns),
+            initial_indent=indent,
+            subsequent_indent=indent if continuation is None else continuation,
+            break_long_words=False,
+            break_on_hyphens=False,
+        )
+    )
+
+
+def print_choices(labels):
+    digits = len(str(len(labels)))
+    for index, label in enumerate(labels, 1):
+        prefix = f"  {index:>{digits}}. "
+        print_wrapped(label, indent=prefix, continuation=" " * len(prefix))
+
+
 def choose(label, values):
-    for index, value in enumerate(values, 1):
-        print(f"{index}. {value}")
+    keys = list(values)
+    titles = list(values.values()) if isinstance(values, dict) else keys
+    labels = dict(zip(titles, keys, strict=True))
+    print_choices(titles)
     while True:
         value = ask(label)
         if value in values:
             return value
+        if value in labels:
+            return labels[value]
         if (
             value.isascii()
             and value.isdecimal()
-            and len(value) <= len(str(len(values)))
-            and 1 <= int(value) <= len(values)
+            and len(value) <= len(str(len(keys)))
+            and 1 <= int(value) <= len(keys)
         ):
-            return values[int(value) - 1]
+            return keys[int(value) - 1]
         print("Enter a listed number or the full option name.")
 
 
@@ -133,9 +164,8 @@ def display(value):
 
 
 def selected_profile(profiles):
-    print("[AWS profile]")
-    for index, profile in enumerate(profiles, 1):
-        print(f"{index}. {profile}")
+    heading("AWS profile")
+    print_choices(profiles)
     while True:
         selection = ask("Enter a profile name or number")
         if (
@@ -232,7 +262,7 @@ def release(part, target=None):
         entry = None
         print(f"The pinned official {component} catalogue could not be verified.")
 
-    print(f"[{component} release source]")
+    heading(f"{component} release source")
     options = {}
     if target is not None:
         options["Build from a local source repository"] = lambda: _local_release(
@@ -281,7 +311,7 @@ def _setup_error(error):
 
 
 def identity_input(profile, *, required=False, expected=None):
-    print("[AWS permission check]")
+    heading("AWS permission check")
     print("OpenCDR checks AWS identity, Regions, and installation access with read-only calls.")
     if ask(f"Allow AWS checks using profile {profile}? Type yes", "no") != "yes":
         guide.require(not required, "The selected profile needs AWS identity verification")
