@@ -66,8 +66,8 @@ The installer fetches and verifies the official Core artifact pinned in the CLI
 release when you need a new Core. It fetches a Fleet Manager artifact when you
 choose to deploy a new Fleet Manager. You can also use your organization's
 [signed release catalogue](docs/manual-installation.md#approved-release-catalogue)
-or approved offline artifacts. The installer shows the reviewed artifact-bucket
-bootstrap commands for the selected account and Region.
+or approved offline artifacts. The wizard can review and set up the artifact bucket
+for the selected account and Region in the same terminal.
 
 Choose one AWS account for standalone Core or select the AWS Organization and
 member targets for a Fleet installation. The installer asks before reading AWS

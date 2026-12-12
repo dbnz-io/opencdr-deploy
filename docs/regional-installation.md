@@ -25,6 +25,16 @@ activated before its reviewed registration. One verified Fleet can be shared
 across the regional Core plans. If you choose to deploy a new Fleet, its
 reviewed deployment can proceed independently of the first Core Region.
 
+## Set up the deployment bucket
+
+Enter an approved S3 bucket name in the selected account and Region, or press
+Enter to review setting up the default bucket. The wizard first asks permission
+to prepare a CloudFormation change set. Review the AWS resource changes, then
+approve applying them. The wizard shows stack progress and continues after it
+verifies the bucket. If you close the wizard, continue setup to check the same
+operation. This step prepares storage for deployment packages. Fleet and Core
+deployment have their own review and apply steps.
+
 ## Build from a local repository
 
 Under the release source for each new component, choose **Build from a local

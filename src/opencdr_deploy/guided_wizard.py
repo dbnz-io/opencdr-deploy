@@ -354,57 +354,22 @@ def identity_input(profile, *, required=False, expected=None):
         )
 
 
-def _bucket_next_steps(profile, account, region, *, upgrade):
-    bootstrap, execute = guided_releases.artifact_bucket_instructions(profile, account, region)
-    heading("S3 bucket for deployment packages")
-    print_wrapped(
-        "Fleet and Core deployments through this wizard need S3 for the Lambda ZIP. "
-        "To avoid creating a new bucket, enter an approved bucket in this AWS account and Region."
-    )
-    if upgrade:
-        print_wrapped(
-            "The default bucket exists. For StackSets it needs verified versioning and "
-            "write-once protection. Review the upgrade below or use another approved bucket.",
-            color="33",
-        )
-        bootstrap += " --upgrade-existing"
-    ready = "UPDATE_COMPLETE" if upgrade else "CREATE_COMPLETE"
-
-    heading("Next steps")
-    print_wrapped(
-        "In another terminal, prepare the bucket's CloudFormation change set.",
-        indent="  1. ",
-        continuation="     ",
-    )
-    print(f"     {bootstrap}")
-    print()
-    print_wrapped(
-        "Review the change set, including the bucket protections, and check the costs. "
-        "Use the change set ARN in place of REVIEWED_BOOTSTRAP_CHANGE_SET_ARN below.",
-        indent="  2. ",
-        continuation="     ",
-    )
-    print(f"     {execute}")
-    print()
-    print_wrapped(
-        f"After executing, wait for the bucket stack to reach {ready}. "
-        "Then return here and press Enter.",
-        indent="  3. ",
-        continuation="     ",
-    )
-    print_wrapped("To finish bucket setup later, enter /exit to save your progress.")
-    print()
-
-
 def _artifact_bucket_input(profile, session, account, region, *, stackset):
+    from . import guided_bucket_setup
+
     label = (
         f"Existing, approved Core artifact bucket owned by AWS account {account}"
         if stackset
         else "Existing, approved artifact bucket for this account"
     )
+    key = sha256(f"artifact-bucket/{account}/{region}".encode()).hexdigest()
+    draft = _draft.get()
 
     def valid(name):
         return guide.matches(guide.BUCKET, name)
+
+    def pending():
+        return draft is not None and key in draft.answers
 
     def verified_default():
         bucket = guided_releases.verified_default_artifact_bucket(
@@ -418,14 +383,20 @@ def _artifact_bucket_input(profile, session, account, region, *, stackset):
         return bucket
 
     def read():
-        bucket = verified_default()
+        bucket = None if pending() else verified_default()
         prompt = label
         if not bucket:
-            upgrade = stackset and guided_releases.verified_default_artifact_bucket(
-                session, account, region
+            heading("S3 bucket for deployment packages")
+            print_wrapped(
+                "Use an approved bucket in this account and Region, or set up the default bucket "
+                "here. Fleet and Core use it to upload the Lambda package."
             )
-            _bucket_next_steps(profile, account, region, upgrade=bool(upgrade))
-            prompt = f"AWS account {account} artifact bucket (Enter to recheck)"
+            if pending():
+                print_wrapped("A bucket operation is saved. Press Enter to check its progress.")
+            else:
+                print_wrapped("Press Enter to review setting up the default bucket.")
+            print_wrapped("Type an existing bucket name, or enter /exit to save and leave.")
+            prompt = f"AWS account {account} artifact bucket (Enter for guided setup)"
         while True:
             answer = ask(prompt, bucket)
             if valid(answer):
@@ -433,13 +404,20 @@ def _artifact_bucket_input(profile, session, account, region, *, stackset):
             if answer:
                 print_wrapped("Enter the approved S3 bucket name.", color="33")
                 continue
-            if bucket := verified_default():
+            if not pending() and (bucket := verified_default()):
                 return bucket
-            print_wrapped(
-                "The default bucket is still unverified. Check the bucket stack and AWS access, "
-                "then press Enter to retry, enter another bucket name, or use /exit.",
-                color="33",
-            )
+            try:
+                bucket = guided_bucket_setup.run(
+                    profile, account, region, stackset=stackset, draft=draft, key=key
+                )
+            except (BotoCoreError, ClientError, FleetManagerError) as error:
+                print_wrapped(_setup_error(error), color="33")
+                print_wrapped("Press Enter to check again, type an existing bucket name, or /exit.")
+                continue
+            if bucket:
+                if draft is not None:
+                    draft.forget(key)
+                return bucket
 
     return saved(label, read, valid)
 

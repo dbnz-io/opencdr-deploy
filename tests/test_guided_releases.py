@@ -1,5 +1,4 @@
 import json
-import shlex
 import shutil
 import subprocess
 import zipfile
@@ -100,28 +99,6 @@ def test_independent_signer_pins_exact_release_files(tmp_path):
     catalogue.write_text(catalogue.read_text() + "\n")
     with pytest.raises(FleetManagerError, match="independently configured"):
         guided_releases.reviewed_release("core", "opencdr", tmp_path)
-
-
-def test_bucket_instructions_use_existing_reviewed_commands():
-    first, second = guided_releases.artifact_bucket_instructions(
-        "fixture", "111111111111", "us-east-1"
-    )
-    for command in (first, second):
-        assert shlex.split(command)[-6:] == [
-            "--profile",
-            "fixture",
-            "--account-id",
-            "111111111111",
-            "--region",
-            "us-east-1",
-        ]
-    assert shlex.split(first)[:3] == ["ocdr", "release", "bootstrap"]
-    assert shlex.split(second)[:4] == [
-        "ocdr",
-        "release",
-        "execute",
-        "REVIEWED_BOOTSTRAP_CHANGE_SET_ARN",
-    ]
 
 
 def test_default_artifact_bucket_requires_expected_owner_and_explicit_region():

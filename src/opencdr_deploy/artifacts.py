@@ -482,16 +482,17 @@ def prepare_change(
     }
 
 
-def prepare_bootstrap(args, session=None):
-    """Prepare the customer-owned artifact bucket through the same review flow."""
-    if not re.fullmatch(r"\d{12}", args.account_id) or not re.fullmatch(
-        r"[a-z]{2}(?:-[a-z]+)+-\d+", args.region
+def _artifact_bucket_name(account_id, region):
+    if not re.fullmatch(r"\d{12}", account_id) or not re.fullmatch(
+        r"[a-z]{2}(?:-[a-z]+)+-\d+", region
     ):
         raise FleetManagerError("Use a valid AWS account ID and region")
-    session = session or boto3.Session(profile_name=args.profile, region_name=args.region)
-    verify_account(session, args.account_id)
-    cfn = aws_client(session, "cloudformation")
-    bucket = f"opencdr-artifacts-{args.account_id}-{args.region}"
+    return f"opencdr-artifacts-{account_id}-{region}"
+
+
+def artifact_bucket_template(account_id, region, *, write_once=True):
+    """Return the exact CloudFormation template used for OpenCDR artifact buckets."""
+    bucket = _artifact_bucket_name(account_id, region)
     template = {
         "AWSTemplateFormatVersion": "2010-09-09",
         "Description": "Customer-owned OpenCDR release artifacts",
@@ -541,72 +542,110 @@ def prepare_bootstrap(args, session=None):
         },
         "Outputs": {"ArtifactBucketName": {"Value": {"Ref": "ArtifactBucket"}}},
     }
-    from .stackset_deploy import PREFIX, partition, verify_bucket
+    if write_once:
+        from .stackset_deploy import PREFIX
 
-    stack = "opencdr-artifacts-" + args.region
-    statements = template["Resources"]["ArtifactBucketPolicy"]["Properties"]["PolicyDocument"][
-        "Statement"
-    ]
-    artifact_objects = {"Fn::Sub": "${ArtifactBucket.Arn}/" + PREFIX + "*"}
-    protection = {"Effect": "Deny", "Principal": "*", "Resource": artifact_objects}
-    safeguards = [
-        protection
-        | {"Action": "s3:PutObject", "Condition": {"Null": {"s3:if-none-match": "true"}}},
-        protection | {"Action": ["s3:DeleteObject", "s3:DeleteObjectVersion"]},
-    ]
-    original = None
-    matches_previous_bootstrap = False
-    if getattr(args, "upgrade_existing", False):
-        original = cfn.get_template(StackName=stack, TemplateStage="Original")["TemplateBody"]
-        if isinstance(original, str):
-            original = json.loads(original)
-        matches_previous_bootstrap = original == template
-        if matches_previous_bootstrap:
-            s3 = aws_client(session, "s3")
-            policy = json.loads(
-                s3.get_bucket_policy(Bucket=bucket, ExpectedBucketOwner=args.account_id)["Policy"]
-            )
-            bucket_arn = f"arn:{partition(args.region)}:s3:::{bucket}"
-            expected = statements[0] | {"Resource": [bucket_arn, bucket_arn + "/*"]}
-            if policy != {"Version": "2012-10-17", "Statement": [expected]}:
-                raise FleetManagerError(
-                    "The live bucket policy differs from the original OpenCDR policy. "
-                    "Ask the bucket owner to review the StackSet artifact policy."
-                )
-    statements.extend(safeguards)
-    if getattr(args, "upgrade_existing", False) and not matches_previous_bootstrap:
-        if original == template:
-            verify_bucket(
-                aws_client(session, "s3"),
-                {
-                    "artifact_bucket": bucket,
-                    "artifact_bucket_owner": args.account_id,
-                    "region": args.region,
-                },
-            )
-            return {"stack": stack, "artifact_bucket": bucket, "state": "already-protected"}
-        raise FleetManagerError(
-            "The existing bucket stack is not the original OpenCDR bootstrap template. "
-            "Ask the bucket owner to review the StackSet artifact policy."
+        statements = template["Resources"]["ArtifactBucketPolicy"]["Properties"]["PolicyDocument"][
+            "Statement"
+        ]
+        artifact_objects = {"Fn::Sub": "${ArtifactBucket.Arn}/" + PREFIX + "*"}
+        protection = {"Effect": "Deny", "Principal": "*", "Resource": artifact_objects}
+        safeguards = [
+            protection
+            | {"Action": "s3:PutObject", "Condition": {"Null": {"s3:if-none-match": "true"}}},
+            protection | {"Action": ["s3:DeleteObject", "s3:DeleteObjectVersion"]},
+        ]
+        statements.extend(safeguards)
+    return template
+
+
+def bootstrap_upgrade_status(session, account_id, region):
+    """Classify a managed bucket upgrade without changing its stack or policy."""
+    from .stackset_deploy import partition, verify_bucket
+
+    bucket = _artifact_bucket_name(account_id, region)
+    verify_account(session, account_id)
+    cfn = aws_client(session, "cloudformation")
+    stack = "opencdr-artifacts-" + region
+    original = cfn.get_template(StackName=stack, TemplateStage="Original")["TemplateBody"]
+    if isinstance(original, str):
+        original = json.loads(original)
+
+    original_bootstrap = artifact_bucket_template(account_id, region, write_once=False)
+    if original == original_bootstrap:
+        policy = json.loads(
+            aws_client(session, "s3").get_bucket_policy(
+                Bucket=bucket, ExpectedBucketOwner=account_id
+            )["Policy"]
         )
+        bucket_arn = f"arn:{partition(region)}:s3:::{bucket}"
+        statement = original_bootstrap["Resources"]["ArtifactBucketPolicy"]["Properties"][
+            "PolicyDocument"
+        ]["Statement"][0]
+        expected = statement | {"Resource": [bucket_arn, bucket_arn + "/*"]}
+        if policy != {"Version": "2012-10-17", "Statement": [expected]}:
+            raise FleetManagerError(
+                "The live bucket policy differs from the original OpenCDR policy. "
+                "Ask the bucket owner to review the StackSet artifact policy."
+            )
+        return "upgrade"
+    if original == artifact_bucket_template(account_id, region):
+        verify_bucket(
+            aws_client(session, "s3"),
+            {
+                "artifact_bucket": bucket,
+                "artifact_bucket_owner": account_id,
+                "region": region,
+            },
+        )
+        return "already-protected"
+    raise FleetManagerError(
+        "The existing bucket stack is not the original OpenCDR bootstrap template. "
+        "Ask the bucket owner to review the StackSet artifact policy."
+    )
+
+
+def prepare_bootstrap(args, session=None, *, request_token=None, wait=True):
+    """Prepare the customer-owned artifact bucket through the same review flow."""
+    bucket = _artifact_bucket_name(args.account_id, args.region)
+    if request_token is not None and not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9-]{0,109}", request_token
+    ):
+        raise FleetManagerError("Use a valid artifact bucket request token")
+    session = session or boto3.Session(profile_name=args.profile, region_name=args.region)
+    stack = "opencdr-artifacts-" + args.region
+    change_type = "CREATE"
+    if getattr(args, "upgrade_existing", False):
+        status = bootstrap_upgrade_status(session, args.account_id, args.region)
+        if status == "already-protected":
+            return {"stack": stack, "artifact_bucket": bucket, "state": status}
+        change_type = "UPDATE"
+    else:
+        verify_account(session, args.account_id)
+
+    cfn = aws_client(session, "cloudformation")
+    template = artifact_bucket_template(args.account_id, args.region)
     result = cfn.create_change_set(
         StackName=stack,
-        ChangeSetName="opencdr-bootstrap-" + uuid.uuid4().hex,
-        ChangeSetType="UPDATE" if matches_previous_bootstrap else "CREATE",
+        ChangeSetName="opencdr-bootstrap-" + (request_token or uuid.uuid4().hex),
+        ChangeSetType=change_type,
         TemplateBody=json.dumps(template),
         Description="Create a private, encrypted, retained OpenCDR artifact bucket",
+        **({"ClientToken": request_token} if request_token is not None else {}),
     )
+    receipt = {
+        "change_set_arn": result["Id"],
+        "stack": stack,
+        "artifact_bucket": bucket,
+        "executed": False,
+    }
+    if not wait:
+        return {**receipt, "stack_id": result["StackId"]}
     cfn.get_waiter("change_set_create_complete").wait(
         ChangeSetName=result["Id"], WaiterConfig={"Delay": 5, "MaxAttempts": 60}
     )
     review = cfn.describe_change_set(ChangeSetName=result["Id"])
-    return {
-        "change_set_arn": result["Id"],
-        "stack": stack,
-        "artifact_bucket": bucket,
-        "changes": review.get("Changes", []),
-        "executed": False,
-    }
+    return {**receipt, "changes": review.get("Changes", [])}
 
 
 def configure_parser(commands):
@@ -894,7 +933,7 @@ def run(args):
     return 0
 
 
-def execute_change(args, session=None, *, create_only=False):
+def execute_change(args, session=None, *, create_only=False, request_token=None):
     from . import core_console_observer as observer
 
     upgrade_connection = observer.upgrade_input(args)
@@ -984,7 +1023,10 @@ def execute_change(args, session=None, *, create_only=False):
                 previous,
                 args.change_set_arn,
             )
-    cfn.execute_change_set(ChangeSetName=args.change_set_arn)
+    cfn.execute_change_set(
+        ChangeSetName=args.change_set_arn,
+        **({"ClientRequestToken": request_token} if request_token is not None else {}),
+    )
     return {
         "change_set_arn": args.change_set_arn,
         "stack_id": review["StackId"],

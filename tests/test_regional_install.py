@@ -159,9 +159,9 @@ def test_heading_respects_terminal_color_preferences(
     assert re.sub(r"\033\[[0-9;]+m", "", output) == "\n==> Next steps\n"
 
 
-def test_bucket_setup_rechecks_on_enter_without_repeating_the_commands(monkeypatch, capsys):
+def test_bucket_setup_rechecks_default_on_enter_before_opening_a_new_review(monkeypatch, capsys):
     bucket = f"opencdr-artifacts-{ACCOUNT}-{HOME}"
-    answers = iter([None, None, bucket])
+    answers = iter([None, bucket])
     session = object()
 
     def verify(selected_session, account, region, *, stackset):
@@ -172,36 +172,24 @@ def test_bucket_setup_rechecks_on_enter_without_repeating_the_commands(monkeypat
     monkeypatch.setattr("builtins.input", lambda _: "")
     assert wizard._artifact_bucket_input(PROFILE, session, ACCOUNT, HOME, stackset=False) == bucket
     assert list(answers) == []
-    output = " ".join(capsys.readouterr().out.split())
-    assert "deployments through this wizard need S3" in output
-    assert output.count("ocdr release bootstrap") == 1
-    assert output.count("ocdr release execute") == 1
-    assert "bucket stack to reach CREATE_COMPLETE" in output
-    assert "still unverified" in output
+    output = capsys.readouterr().out
+    assert "Press Enter to review setting up the default bucket" in output
+    assert "ocdr release bootstrap" not in output
+    assert "ocdr release execute" not in output
     assert f"Verified artifact bucket {bucket}" in output
 
 
-def test_stackset_keeps_strict_recheck_and_accepts_an_existing_bucket(monkeypatch, capsys):
-    bucket = f"opencdr-artifacts-{ACCOUNT}-{HOME}"
-    checks = iter([(True, None), (False, bucket), (True, None)])
-    entries = iter(["", "approved-core-bucket"])
-
-    def verify(_session, _account, _region, *, stackset=False):
-        expected, found = next(checks)
-        assert stackset is expected
-        return found
+def test_stackset_still_accepts_a_customer_owned_bucket_name(monkeypatch):
+    def verify(_session, _account, _region, *, stackset):
+        assert stackset is True
+        return None
 
     monkeypatch.setattr(wizard.guided_releases, "verified_default_artifact_bucket", verify)
-    monkeypatch.setattr("builtins.input", lambda _: next(entries))
+    monkeypatch.setattr("builtins.input", lambda _: "approved-core-bucket")
     assert (
         wizard._artifact_bucket_input(PROFILE, object(), ACCOUNT, HOME, stackset=True)
         == "approved-core-bucket"
     )
-    assert list(checks) == []
-    output = " ".join(capsys.readouterr().out.split())
-    assert "--upgrade-existing" in output
-    assert "bucket stack to reach UPDATE_COMPLETE" in output
-    assert "still unverified" in output
 
 
 def test_saving_and_exiting_without_a_bucket_retains_the_draft(tmp_path, monkeypatch):
