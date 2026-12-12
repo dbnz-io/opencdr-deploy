@@ -5,9 +5,9 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+from . import __version__, regional_install, regional_preflight, stackset_deploy
 from . import guided_install as guide
 from . import guided_wizard as wizard
-from . import regional_install, regional_preflight, stackset_deploy
 from .artifacts import sha256
 from .fleet_api import FleetManagerError, aws_client, endpoint
 from .wizard_draft import Draft
@@ -622,7 +622,11 @@ def _review_plan(registry_path, plan, *, resumed=False):
 
 def start(registry_path, requested_enrollment_mode=None):
     wizard.terminal()
-    print("[OpenCDR installation]")
+    print(f"\nOpenCDR setup (ocdr {__version__})\n")
+    print("Choose which AWS accounts and Regions to monitor with OpenCDR Core.")
+    print("You can deploy a new Fleet Manager or reuse an existing one.")
+    print("The wizard checks AWS access and lets you review the plan before deployment.")
+    print()
     print("Enter /exit at a setup prompt or press Ctrl+C to save your setup and leave.")
     with Draft.open(registry_path) as draft:
         try:

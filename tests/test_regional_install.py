@@ -8,6 +8,7 @@ from test_guided_fleet_reuse import fleet  # noqa: F401
 from test_guided_install import organization, pinned_release  # noqa: F401
 
 from opencdr_deploy import (
+    __version__,
     cli,
     local_release,
     official_releases,
@@ -122,6 +123,23 @@ def _install(tmp_path, monkeypatch, topology, fleet_choice=regional_wizard.INDEP
     monkeypatch.setattr(wizard, "ask", ask)
     result = wizard.start(tmp_path / "registry.json")
     return result, guide.read_json(output, result["plan_sha256"], private=True), asks
+
+
+@pytest.mark.usefixtures("choices")
+def test_install_introduces_the_running_cli_before_first_prompt(tmp_path, monkeypatch, capsys):
+    def choose(label, _):
+        assert label == "Installation scope"
+        output = capsys.readouterr().out
+        assert f"OpenCDR setup (ocdr {__version__})" in output
+        assert "AWS accounts and Regions to monitor with OpenCDR Core" in output
+        assert "deploy a new Fleet Manager or reuse an existing one" in output
+        assert "checks AWS access and lets you review the plan before deployment" in output
+        raise EOFError
+
+    monkeypatch.setattr(wizard, "choose", choose)
+    assert cli.main(["--registry", str(tmp_path / "registry.json"), "install"]) == 0
+    output = capsys.readouterr().out
+    assert "Your completed choices are saved" in output
 
 
 @pytest.mark.usefixtures("choices", "pinned_release")
