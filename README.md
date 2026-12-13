@@ -57,9 +57,14 @@ scripts can still use the original executable. Until the guided release is on
 PyPI, use the source instructions above or a reviewed wheel that provides `ocdr`. If you installed a historical
 `ocdr` Core wheel from GitHub, use a separate Python environment for this CLI.
 
-The wizard discovers Region availability, checks deployment and forwarding access,
-and lets you choose separate Core stacks or a home Core with EventBridge forwarding.
-Select **Reuse an existing Fleet Manager** to attach new Cores to that Fleet.
+Fleet Manager manages Core agents. OpenCDR Core runs detections. Use
+`ocdr install fleet` to deploy and verify Fleet and save its private configuration
+JSON. Supply the workspace bootstrap file during setup for a Control Plane
+connection JSON as well. Choose **Continue to Core installation** or use
+`ocdr install core` later to reuse the verified Fleet or install Core independently.
+
+The Core wizard discovers Regions, checks deployment and forwarding access, and
+lets you choose regional Core stacks or a home Core with EventBridge forwarding.
 See [regional installation and preflight](docs/regional-installation.md).
 
 The installer fetches and verifies the official Core artifact pinned in the CLI
@@ -70,7 +75,7 @@ or approved offline artifacts. The wizard can review and set up the artifact buc
 for the selected account and Region in the same terminal.
 
 Choose one AWS account for standalone Core or select the AWS Organization and
-member targets for a Fleet installation. The installer asks before reading AWS
+member targets for a multi-account Core installation. The installer asks before reading AWS
 and reviews each operation before applying it. Enter `/back` to revisit the
 previous setup choice and `/exit` to save and leave. Run `ocdr install` again
 to continue your draft. To continue a saved plan, use

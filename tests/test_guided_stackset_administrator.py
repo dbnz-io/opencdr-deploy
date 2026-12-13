@@ -289,7 +289,7 @@ def test_start_keeps_fleet_host_administrator_and_member_targets_separate(
         }
 
     monkeypatch.setattr(wizard, "discover_enrollment_candidates", discovery)
-    result = wizard.start(tmp_path, "automatic")
+    result = regional_wizard.start(tmp_path, "automatic")
     assert result["plan"] == str(plan_path)
     assert result["cloud_writes"] is False
     reviewed = wizard.guide.read_json(plan_path, result["plan_sha256"], private=True)
@@ -391,7 +391,7 @@ def test_single_account_start_only_collects_core_inputs(tmp_path, monkeypatch):
         }, selected
 
     monkeypatch.setattr(wizard, "deployment_input", target)
-    result = wizard.start(tmp_path)
+    result = regional_wizard.start(tmp_path)
     assert result["plan"] == str(plan_path)
     assert result["cloud_writes"] is False
     reviewed = wizard.guide.read_json(plan_path, result["plan_sha256"], private=True)

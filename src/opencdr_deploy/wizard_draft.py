@@ -45,10 +45,21 @@ class Draft:
         self._plan = plan
 
     @classmethod
-    @contextmanager
-    def open(cls, registry_path):
+    def _location(cls, registry_path, fleet):
         registry = Path(registry_path).expanduser().resolve()
-        path = registry.with_name(registry.name + ".install-draft.json")
+        suffix = ".fleet-install-draft.json" if fleet else ".install-draft.json"
+        return registry, registry.with_name(registry.name + suffix)
+
+    @classmethod
+    def saved_plan(cls, registry_path, *, fleet=False):
+        registry, path = cls._location(registry_path, fleet)
+        _, plan = cls._read(path, registry)
+        return plan
+
+    @classmethod
+    @contextmanager
+    def open(cls, registry_path, *, fleet=False):
+        registry, path = cls._location(registry_path, fleet)
         lock_path = path.with_name(path.name + ".lock")
         try:
             registry.parent.mkdir(parents=True, mode=0o700, exist_ok=True)

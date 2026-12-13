@@ -123,7 +123,7 @@ def _install(tmp_path, monkeypatch, topology, fleet_choice=regional_wizard.INDEP
     monkeypatch.setattr(regional_preflight, "check", check)
     monkeypatch.setattr(wizard, "choose", choose)
     monkeypatch.setattr(wizard, "ask", ask)
-    result = wizard.start(tmp_path / "registry.json")
+    result = regional_wizard.start(tmp_path / "registry.json")
     return result, guide.read_json(output, result["plan_sha256"], private=True), asks
 
 
@@ -250,19 +250,19 @@ def test_preflight_groups_unknown_writes_and_shows_specific_denials(capsys):
 
 @pytest.mark.usefixtures("choices")
 def test_install_introduces_the_running_cli_before_first_prompt(tmp_path, monkeypatch, capsys):
-    def choose(label, _):
-        assert label == "Installation scope"
-        output = capsys.readouterr().out
-        assert f"OpenCDR setup (ocdr {__version__})" in output
-        assert "AWS accounts and Regions to monitor with OpenCDR Core" in output
-        assert "Set up Fleet Manager if needed, or connect to an existing one" in output
-        assert "Check AWS access and review the plan before deployment" in output
-        raise EOFError
+    def choose(label, options):
+        assert label == "Choose an installation"
+        assert options["fleet"] == "Fleet Manager installation"
+        assert options["core"] == "OpenCDR Core installation"
+        output = " ".join(capsys.readouterr().out.split())
+        assert f"OpenCDR installation (ocdr {__version__})" in output
+        assert "Fleet Manager manages Core agents" in output
+        assert "OpenCDR Core runs detections in your AWS accounts" in output
+        return "exit"
 
     monkeypatch.setattr(wizard, "choose", choose)
     assert cli.main(["--registry", str(tmp_path / "registry.json"), "install"]) == 0
-    output = capsys.readouterr().out
-    assert "Your completed choices are saved" in output
+    assert json.loads(capsys.readouterr().out) == {"setup": "exited"}
 
 
 @pytest.mark.usefixtures("choices", "pinned_release")
@@ -507,7 +507,7 @@ def test_back_crosses_setup_sections_and_preserves_the_draft(tmp_path, monkeypat
         return next(answers)
 
     monkeypatch.setattr("builtins.input", read)
-    assert wizard.start(registry) == {"setup": "paused", "plan": None}
+    assert regional_wizard.start(registry) == {"setup": "paused", "plan": None}
     assert prompts[:8] == [
         "Installation scope: ",
         "Fleet Manager: ",
@@ -527,7 +527,7 @@ def test_back_crosses_setup_sections_and_preserves_the_draft(tmp_path, monkeypat
 
     answers = iter(["continue setup", str(plan), "no"])
     prompts.clear()
-    result = wizard.start(registry)
+    result = regional_wizard.start(registry)
     assert result["cloud_writes"] is False
     assert len(prompts) == 3
     assert guide.read_json(plan)["cohorts"][0]["config"]["core"]["stage"] == "test"
@@ -630,10 +630,10 @@ def test_saved_setup_restores_answers_and_checks_written_plan_before_proceeding(
         return default or ""
 
     monkeypatch.setattr(wizard, "ask", ask)
-    assert wizard.start(registry) == {"setup": "paused", "plan": None}
+    assert regional_wizard.start(registry) == {"setup": "paused", "plan": None}
     paused = False
     calls.clear()
-    result = wizard.start(registry)
+    result = wizard.start(registry, phase="core")
     assert "Installation scope" not in calls
     assert not any(prompt.startswith("Regions to monitor") for prompt in calls)
     assert wizard.CORE_STAGE_PROMPT not in calls
@@ -650,7 +650,7 @@ def test_saved_setup_restores_answers_and_checks_written_plan_before_proceeding(
 
     monkeypatch.setattr(regional_install, "run_parent", run_parent)
     calls.clear()
-    assert wizard.start(registry)["plan_sha256"] == result["plan_sha256"]
+    assert wizard.start(registry, phase="core")["plan_sha256"] == result["plan_sha256"]
     assert calls == ["Continue from where you left off?"]
     assert observed == ["status", "resume"]
 

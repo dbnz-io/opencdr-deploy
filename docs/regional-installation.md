@@ -1,10 +1,28 @@
 # Regional installation and AWS preflight
 
-Start with `ocdr install` in a terminal. The installer verifies your named AWS
-profile, discovers its AWS Regions and asks which Regions you want to monitor.
+Start with `ocdr install` in a terminal and choose **Fleet Manager installation**
+or **OpenCDR Core installation**. Fleet Manager manages and registers Core
+agents. Core runs detections in the AWS accounts and Regions you select.
+
+## Install Fleet Manager
+
+Use `ocdr install fleet` to configure Fleet, review its change set, apply it
+and verify the deployed stack. The stage becomes part of the
+`opencdr-fleet-manager-{stage}` AWS stack name. The installer saves a private Fleet
+configuration JSON for later Core setup. To get a Control Plane connection
+JSON as well, supply that workspace's private Fleet bootstrap file during
+setup. The installer shows the file paths after verifying Fleet. Choose
+**Continue to Core installation** or **Finish for now**.
+
+## Install Core
+
+Use `ocdr install core` to continue later. Choose **Use Fleet from this
+installer** to verify and reuse the original Fleet, or select another
+existing Fleet. Single-account Core also supports independent installation.
+The installer verifies your named AWS profile, discovers its AWS Regions
+and asks which Regions you want to monitor.
 Type Region codes such as `us-east-1`. At a Region prompt, enter `list` to see
-the available Regions. When you choose a new Fleet Manager, its stage name
-becomes part of the `opencdr-fleet-manager-{stage}` AWS stack name.
+the available Regions.
 
 - **Forward to a home Core.** Choose a Core home Region. For Organization setup,
   each selected account has its own home Core. A reviewed EventBridge stack in
@@ -22,8 +40,7 @@ enter its endpoint, account, Region and stage. Select the AWS profile authorized
 to manage its registrations. The installer verifies the Fleet, its physical
 stack and the IAM roles it uses to read Core. Each new Core is verified and
 activated before its reviewed registration. One verified Fleet can be shared
-across the regional Core plans. If you choose to deploy a new Fleet, its
-reviewed deployment can proceed independently of the first Core Region.
+across the regional Core plans.
 
 ## Choose Organization targets
 

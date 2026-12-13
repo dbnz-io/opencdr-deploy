@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 
 from . import __version__, regional_install, regional_preflight, stackset_deploy
@@ -18,6 +19,7 @@ CORE_LAYOUT_PROMPT = "Core deployment layout (enter 1 or 2)"
 EXISTING = "Reuse an existing Fleet Manager"
 NEW = "Deploy a new Fleet Manager"
 INDEPENDENT = "Install Core independently"
+RECENT_FLEET = "Use Fleet from this installer"
 
 TARGET_LABELS = {
     "core": "Core",
@@ -198,7 +200,63 @@ def _existing_fleet(registry_path, local):
     )
 
 
-def _fleet(mode, registry_path, local):
+def _installed_fleet(fleet_plan, profiles):
+    from . import fleet_installation, fleet_wizard
+
+    key = "selected-fleet-plan"
+    if remembered := wizard.saved_answer(key):
+        fleet_plan = json.loads(remembered)
+    guide.require(fleet_plan is not None, "Open the saved Fleet installation to verify its result")
+    wizard.save_answer(key, json.dumps(fleet_plan))
+    args = fleet_wizard.plan_args(fleet_plan)
+    config = guide.read_plan(args.plan, args.plan_sha256)
+    profile_key = "installed-fleet-admin-profile"
+    profile = wizard.saved_answer(profile_key) or config["fleet"]["profile"]
+    while True:
+        try:
+            fleet = fleet_installation.reuse(args, config, profile=profile)
+        except regional_install.REGIONAL_FAILURES as error:
+            print(wizard._setup_error(error))
+            print("Core registration needs an AWS profile with access to this Fleet Manager.")
+            action = wizard.choose(
+                "Fleet administrator access",
+                ["Retry", "Choose a different profile", "Save and exit"],
+            )
+            if action == "Save and exit":
+                raise EOFError from None
+            if action == "Choose a different profile":
+                profile = wizard.selected_profile(profiles)
+                wizard.save_answer(profile_key, profile)
+        else:
+            wizard.print_wrapped(
+                f"Using verified Fleet Manager in {fleet['account_id']} · "
+                f"{fleet['region']} · {fleet['stage']}."
+            )
+            return fleet
+
+
+def _fleet(mode, registry_path, local, *, core_only=False, fleet_plan=None):
+    if core_only:
+        wizard.heading("Core setup 2 of 4 · Fleet registration")
+        wizard.print_wrapped(
+            "Choose which Fleet Manager will manage and register these Core agents."
+        )
+        options = []
+        if fleet_plan or wizard.saved_answer("selected-fleet-plan"):
+            options.append(RECENT_FLEET)
+        options.append(EXISTING)
+        if mode == "standalone":
+            options.append(INDEPENDENT)
+        elif not fleet_plan:
+            wizard.print_wrapped(
+                "To install a Fleet Manager first, save and run ocdr install fleet."
+            )
+        decision = wizard.setting_choice("Fleet Manager", options)
+        if decision == RECENT_FLEET:
+            return _installed_fleet(fleet_plan, local["profiles"])
+        if decision == EXISTING:
+            return _existing_fleet(registry_path, local)
+        return None
     options = [EXISTING, NEW] if mode == "organization" else [INDEPENDENT, EXISTING]
     wizard.heading("Setup 2 of 4 · Fleet Manager")
     wizard.print_wrapped("Choose where Core registrations will be managed.")
@@ -425,8 +483,10 @@ def _forwarding(cohort, selected, requested, seed):
     return routes, reports, excluded
 
 
-def _gather_core(local, mode, fleet, requested_mode):
-    wizard.heading("Setup 3 of 4 · OpenCDR Core")
+def _gather_core(local, mode, fleet, requested_mode, *, core_only=False):
+    wizard.heading(
+        "Core setup 3 of 4 · Detection coverage" if core_only else "Setup 3 of 4 · OpenCDR Core"
+    )
     wizard.print_wrapped("Choose the Core deployment profile and where to monitor AWS events.")
     profile = wizard.saved("core-profile", lambda: wizard.selected_profile(local["profiles"]))
     session, account = wizard.identity_input(profile, required=True)
@@ -631,7 +691,7 @@ def _display_plan(topology, fleet, cohorts, routes, excluded):
     print()
 
 
-def _new_plan(registry_path, requested_enrollment_mode):
+def _new_plan(registry_path, requested_enrollment_mode, *, core_only=False, fleet_plan=None):
     saved_enrollment = wizard.saved_answer("requested-enrollment")
     guide.require(
         requested_enrollment_mode in (None, saved_enrollment) or saved_enrollment is None,
@@ -641,7 +701,11 @@ def _new_plan(registry_path, requested_enrollment_mode):
     if requested_enrollment_mode:
         wizard.save_answer("requested-enrollment", requested_enrollment_mode)
     local = guide.inspect_local(registry_path)
-    wizard.heading("Setup 1 of 4 · Installation scope")
+    wizard.heading(
+        "Core setup 1 of 4 · Installation scope"
+        if core_only
+        else "Setup 1 of 4 · Installation scope"
+    )
     wizard.print_wrapped("Choose whether to set up one account or an AWS Organization.")
     if requested_enrollment_mode:
         print("  Multiple AWS accounts (AWS Organization)")
@@ -658,7 +722,7 @@ def _new_plan(registry_path, requested_enrollment_mode):
     )
     wizard.save_answer("last-step", "Fleet Manager setup")
     with wizard.section("fleet"):
-        fleet = _fleet(mode, registry_path, local)
+        fleet = _fleet(mode, registry_path, local, core_only=core_only, fleet_plan=fleet_plan)
     wizard.save_answer("last-step", "Core setup")
     with wizard.section("core"):
         topology, requested, cohorts, routes, excluded, reports = _gather_core(
@@ -666,6 +730,7 @@ def _new_plan(registry_path, requested_enrollment_mode):
             mode,
             fleet,
             requested_enrollment_mode,
+            core_only=core_only,
         )
     wizard.save_answer("last-step", "Review installation plan")
     _display_plan(topology, fleet, cohorts, routes, excluded)
@@ -718,15 +783,26 @@ def _review_plan(registry_path, plan, *, resumed=False):
     regional_install.run_parent(args, registry_path)
 
 
-def start(registry_path, requested_enrollment_mode=None):
+def start(registry_path, requested_enrollment_mode=None, *, core_only=False, fleet_plan=None):
     wizard.terminal()
-    wizard.heading(f"OpenCDR setup (ocdr {__version__})")
-    wizard.print_wrapped("Choose the AWS accounts and Regions to monitor with OpenCDR Core.")
-    wizard.print_wrapped("Set up Fleet Manager if needed, or connect to an existing one.")
+    title = "OpenCDR Core installation" if core_only else "OpenCDR setup"
+    wizard.heading(f"{title} (ocdr {__version__})")
+    wizard.print_wrapped("Core runs detections in the AWS accounts and Regions you choose.")
+    if core_only:
+        from . import fleet_wizard
+
+        if fleet_plan is None:
+            try:
+                fleet_plan = fleet_wizard.last_installation(registry_path)
+            except regional_install.REGIONAL_FAILURES as error:
+                print(wizard._setup_error(error))
+        wizard.print_wrapped("Connect Core to a verified Fleet Manager or run it independently.")
+    else:
+        wizard.print_wrapped("Set up Fleet Manager if needed, or connect to an existing one.")
     wizard.print_wrapped("Check AWS access and review the plan before deployment.")
     print()
     wizard.print_wrapped(
-        "First configure Fleet and Core. Then save the plan, approve deployment, and verify in AWS."
+        "Configure the installation, save your plan, then review the AWS deployment."
     )
     print()
     wizard.print_wrapped(
@@ -735,7 +811,13 @@ def start(registry_path, requested_enrollment_mode=None):
     )
     with Draft.open(registry_path) as draft:
         try:
-            return _continue_setup(registry_path, draft, requested_enrollment_mode)
+            return _continue_setup(
+                registry_path,
+                draft,
+                requested_enrollment_mode,
+                core_only=core_only,
+                fleet_plan=fleet_plan,
+            )
         except (wizard.Back, EOFError, KeyboardInterrupt):
             print("\nYour completed choices are saved. Run ocdr install to continue.")
             return {"setup": "paused", "plan": draft.plan}
@@ -752,7 +834,10 @@ def _resume_saved_plan(registry_path, plan, *, resumed=True):
                 raise EOFError from None
 
 
-def _continue_setup(registry_path, draft, requested_enrollment_mode):
+def _continue_setup(
+    registry_path, draft, requested_enrollment_mode, *, core_only=False, fleet_plan=None
+):
+    new_phase = core_only
     if draft.answers or draft.plan:
         wizard.heading("Saved setup")
         with wizard.recording(draft):
@@ -760,6 +845,7 @@ def _continue_setup(registry_path, draft, requested_enrollment_mode):
                 print(f"Saved deployment plan at {draft.plan['plan']}.")
             elif step := wizard.saved_answer("last-step"):
                 print(f"Saved setup step: {step}.")
+            legacy = wizard.saved_answer("setup-phase") is None
             action = wizard.choose(
                 "Continue from where you left off?",
                 ["Continue setup", "Start over", "Save and exit"],
@@ -770,12 +856,21 @@ def _continue_setup(registry_path, draft, requested_enrollment_mode):
             draft.clear()
         elif draft.plan:
             return _resume_saved_plan(registry_path, draft.plan)
+        elif legacy:
+            core_only = False
 
     with wizard.recording(draft) as history:
         while True:
             history.clear()
             try:
-                result = _new_plan(registry_path, requested_enrollment_mode)
+                if core_only:
+                    wizard.save_answer("setup-phase", "core")
+                result = _new_plan(
+                    registry_path,
+                    requested_enrollment_mode,
+                    core_only=core_only,
+                    fleet_plan=fleet_plan,
+                )
                 draft.set_plan(result["plan"], result["plan_sha256"])
             except wizard.Back:
                 if history:
@@ -795,6 +890,7 @@ def _continue_setup(registry_path, draft, requested_enrollment_mode):
                     raise EOFError from None
                 if action == "Start over":
                     draft.clear()
+                    core_only = new_phase
             else:
                 break
     wizard.heading("Plan saved")

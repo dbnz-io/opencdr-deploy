@@ -747,7 +747,7 @@ def test_wizard_does_not_offer_legacy_keys_with_a_workspace_bootstrap(
         return answers[label]
 
     monkeypatch.setattr(guided_wizard, "ask", ask)
-    result = guided_wizard.start(tmp_path)
+    result = regional_wizard.start(tmp_path)
     reviewed = regional_wizard.regional_install.open_parent(
         Namespace(plan=path, plan_sha256=result["plan_sha256"])
     )[1]

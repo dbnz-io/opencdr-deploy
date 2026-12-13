@@ -2,6 +2,8 @@ import json
 from argparse import Namespace
 
 import pytest
+from test_guided_fleet_reuse import FLEET_ACCOUNT, FLEET_REGION, FLEET_URL
+from test_guided_fleet_reuse import fleet as verified_fleet_fixture
 from test_guided_install import disallow_session, organization
 from test_guided_install import pinned_release as pinned_release_fixture
 
@@ -10,6 +12,7 @@ from opencdr_deploy import guided_wizard as wizard
 from opencdr_deploy.fleet_api import FleetManagerError
 
 pinned_release = pinned_release_fixture
+verified_fleet = verified_fleet_fixture
 
 
 def reviewed(tmp_path, *, mode="review-first"):
@@ -154,3 +157,33 @@ def test_fleet_prepare_does_not_offer_early_enrollment_intent(
     monkeypatch.setattr(wizard, "delegated_next", lambda *_: "prepare Core")
     assert wizard.workflow(args, config) == ("prepare Core", {}, [])
     assert not guide.companion(args.plan, "fleet", "enrollment-intent.json").exists()
+
+
+def test_completed_organization_core_exports_policy_using_already_installed_fleet(
+    tmp_path, pinned_release, verified_fleet, monkeypatch
+):
+    config = organization(tmp_path)
+    config["fleet"] = guide.reuse_fleet_target(
+        {
+            "api_url": FLEET_URL,
+            "security_account_id": FLEET_ACCOUNT,
+            "region": FLEET_REGION,
+            "stage": "pilot",
+        },
+        "fleet-admin",
+    )
+    config = guide.validate_config(config, tmp_path)
+    path = tmp_path / "core-plan.json"
+    args = Namespace(plan=path, plan_sha256=guide.plan(config, path)["plan_sha256"])
+    complete_native_work(monkeypatch, args, config)
+    monkeypatch.setattr(guide, "connection", disallow_session)
+    assert wizard.workflow(args, config)[0] == "export enrollment intent"
+
+    result = wizard.installation_step(args, config, "export enrollment intent", {})
+    assert guide.read_json(result["enrollment_intent"], private=True)["policy"] == (
+        guide.enrollment_policy(config)
+    )
+    assert "connection" not in result
+    assert wizard.workflow(args, config)[1]["fleet_handoff"] == result
+    args.skip_enrollment_handoff = True
+    assert wizard.workflow(args, config)[1] == {}

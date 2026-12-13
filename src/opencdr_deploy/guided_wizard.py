@@ -16,6 +16,7 @@ import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
 from . import (
+    __version__,
     artifacts,
     guided_members,
     guided_organization,
@@ -1061,10 +1062,53 @@ def display_organization_roles(config):
     print(f"Core artifact bucket: {core['artifact_bucket']} · AWS account {core['account_id']}")
 
 
-def start(registry_path, requested_enrollment_mode=None):
+def start(registry_path, requested_enrollment_mode=None, *, phase=None):
+    from . import fleet_wizard, regional_wizard
+
+    terminal()
+    if phase is None:
+        heading(f"OpenCDR installation (ocdr {__version__})")
+        print_wrapped(
+            "Fleet Manager manages Core agents. OpenCDR Core runs detections in your AWS accounts."
+        )
+        try:
+            phase = choose(
+                "Choose an installation",
+                {
+                    "fleet": "Fleet Manager installation",
+                    "core": "OpenCDR Core installation",
+                    "exit": "Exit",
+                },
+            )
+        except (Back, EOFError, KeyboardInterrupt):
+            phase = "exit"
+    if phase == "exit":
+        return {"setup": "exited"}
+    guide.require(phase in {"fleet", "core"}, "Choose Fleet Manager or Core installation.")
+    if phase == "core":
+        return regional_wizard.start(registry_path, requested_enrollment_mode, core_only=True)
+    result = fleet_wizard.start(registry_path)
+    return offer_core(registry_path, result, requested_enrollment_mode)
+
+
+def offer_core(registry_path, result, requested_enrollment_mode=None):
     from . import regional_wizard
 
-    return regional_wizard.start(registry_path, requested_enrollment_mode)
+    if result.get("deployment_verified"):
+        print_wrapped("You can continue in this terminal or run ocdr install core later.")
+        try:
+            step = choose("What next?", ["Continue to Core installation", "Finish for now"])
+        except (Back, EOFError, KeyboardInterrupt):
+            return result
+        if step == "Continue to Core installation":
+            plan = {key: result[key] for key in ("plan", "plan_sha256")}
+            return {
+                "fleet": result,
+                "core": regional_wizard.start(
+                    registry_path, requested_enrollment_mode, core_only=True, fleet_plan=plan
+                ),
+            }
+    return result
 
 
 def confirm(path, pin, action, *, digest=None, show_review=True):
@@ -1195,14 +1239,49 @@ def completed_status(args, config, account, member):
     return None
 
 
-def fleet_handoff(args, config, *, export_intent=False):
+def _require_enrollment_plan(args, config):
     approved = guide.read_plan(args.plan, args.plan_sha256)
     guide.require(
         approved == config and config["mode"] == "organization",
         "Fleet handoff must use the original reviewed Organization installation",
     )
-    connection = guide.companion(args.plan, "fleet", "connection.json")
+
+
+def _enrollment_handoff(args, config, export_intent):
     intent = guide.companion(args.plan, "fleet", "enrollment-intent.json")
+    policy = guide.enrollment_policy(config)
+    expected = {
+        "schema": "opencdr.enrollment-intent/v1",
+        "policy": policy,
+        "plan_sha256": args.plan_sha256,
+    }
+    if export_intent and not intent.exists() and not intent.is_symlink():
+        guide.enrollment_intent(step_args(args, output=intent), config)
+    guide.require(
+        guide.read_json(intent, private=True) == expected,
+        "Saved enrollment intent differs from the reviewed plan. Preserve the original file.",
+    )
+    return {
+        "enrollment_intent": str(intent),
+        "requested_enrollment_mode": policy["mode"],
+        "cloud_writes": False,
+    }
+
+
+def _existing_fleet_handoff(args, config, *, export_intent=False):
+    _require_enrollment_plan(args, config)
+    return {
+        **_enrollment_handoff(args, config, export_intent),
+        "next": (
+            "In the connected Fleet's Enrollment policy, import this file to review "
+            "the requested mode and scope."
+        ),
+    }
+
+
+def fleet_handoff(args, config, *, export_intent=False):
+    _require_enrollment_plan(args, config)
+    connection = guide.companion(args.plan, "fleet", "connection.json")
     bundle = guide.read_json(connection, private=True)
     fleet = config["fleet"]
     guide.require(
@@ -1224,23 +1303,9 @@ def fleet_handoff(args, config, *, export_intent=False):
             bundle["externalId"] == bootstrap["external_id"],
             "The private Fleet connection differs from the reviewed workspace",
         )
-    policy = guide.enrollment_policy(config)
-    expected = {
-        "schema": "opencdr.enrollment-intent/v1",
-        "policy": policy,
-        "plan_sha256": args.plan_sha256,
-    }
-    if export_intent and not intent.exists() and not intent.is_symlink():
-        guide.enrollment_intent(step_args(args, output=intent), config)
-    guide.require(
-        guide.read_json(intent, private=True) == expected,
-        "Saved enrollment intent differs from the reviewed plan. Preserve the original file.",
-    )
     return {
         "connection": str(connection),
-        "enrollment_intent": str(intent),
-        "requested_enrollment_mode": policy["mode"],
-        "cloud_writes": False,
+        **_enrollment_handoff(args, config, export_intent),
         "next": [
             "Open Fleet Manager setup in the Control Plane and import the private connection file.",
             "Open the connected Fleet's Enrollment policy and import the enrollment intent file "
@@ -1299,7 +1364,12 @@ def workflow(args, config):
         print("Fleet registrations are verified. Polling and enrollment have separate state.")
     extras.append("save a local operator connection")
     if reused and organization:
-        return None, {}, extras
+        if getattr(args, "skip_enrollment_handoff", False):
+            return None, {}, extras
+        intent = guide.companion(args.plan, "fleet", "enrollment-intent.json")
+        if not intent.exists():
+            return "export enrollment intent", {}, extras
+        return None, {"fleet_handoff": _existing_fleet_handoff(args, config)}, extras
     part = "fleet" if fleet and not reused else "core"
     if not guide.companion(args.plan, part, "connection.json").exists():
         return f"export {part.title()} connection", {}, extras
@@ -1427,6 +1497,8 @@ def installation_step(args, config, step, context):
             else result
         )
     if step == "export enrollment intent":
+        if guide.is_reused_fleet(config):
+            return _existing_fleet_handoff(args, config, export_intent=True)
         return fleet_handoff(args, config, export_intent=True)
     return members_step(args, config, step, context)
 
@@ -1496,5 +1568,11 @@ def resume(args, config, *, registry_path=None):
             print("Could not access the selected file. Keep the original reviewed files.")
     result = {"plan": str(args.plan), "plan_sha256": args.plan_sha256}
     if fleet_files:
-        result.update({name: fleet_files[name] for name in ("connection", "enrollment_intent")})
+        result.update(
+            {
+                name: fleet_files[name]
+                for name in ("connection", "enrollment_intent")
+                if name in fleet_files
+            }
+        )
     return result

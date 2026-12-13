@@ -173,9 +173,17 @@ def scope_arguments(config, fleet_roles=()):
 
 def validate_config(config, base):
     mode = config.get("mode")
-    require(mode in ("standalone", "organization"), "Choose standalone or organization mode")
-    expected = {"mode", "core"}
+    require(
+        mode in ("fleet", "standalone", "organization"),
+        "Choose Fleet, standalone Core or Organization mode",
+    )
+    expected = {"mode", "fleet"} if mode == "fleet" else {"mode", "core"}
     reused = is_reused_fleet(config)
+    require(
+        mode != "fleet" or not reused,
+        "A Fleet-only installation plan must deploy a new Fleet Manager. "
+        "Select an existing Fleet during Core setup.",
+    )
     if mode == "organization":
         expected.update(("fleet", "organization"))
     elif reused:
@@ -425,6 +433,21 @@ def plan(config, output):
             "and Fleet registration are separately verified."
         ),
     }
+    if config["mode"] == "fleet":
+        effects = reviewed["effects"]
+        effects.pop("core_trust")
+        effects.pop("organizations")
+        effects.update(
+            prepare=(
+                "Upload the pinned release to the selected bucket and prepare a "
+                "CloudFormation CREATE change set."
+            ),
+            apply="Apply only the exact reviewed Fleet Manager CREATE change set.",
+            completion=(
+                "Verify the installed Fleet Manager in AWS. Export its private "
+                "Control Plane connection when configured. Core deployment is a separate step."
+            ),
+        )
     if is_reused_fleet(config):
         reviewed["effects"].update(
             prepare=(
@@ -1256,9 +1279,21 @@ def console_connection_endpoint(value, target):
 def connection(args, config):
     part = getattr(args, "part", None) or ("core" if config["mode"] == "standalone" else "fleet")
     if part == "core":
-        require(config["mode"] == "standalone", "Organization members connect through Fleet")
+        require(config["mode"] == "standalone", "This plan has no standalone Core connection")
         return core_connection(args, config)
 
+    private_write(args.output, fleet_connection_bundle(args, config))
+    return {
+        "connection": str(args.output),
+        "scope_verified": True,
+        "next": (
+            "Import this private Fleet connection bundle in the Console to verify hosted access."
+        ),
+    }
+
+
+def fleet_connection_bundle(args, config):
+    """Read the original Fleet stack's verified private Console connection."""
     require(
         not getattr(args, "profile", None),
         "Fleet export uses the profile from the approved install",
@@ -1331,14 +1366,7 @@ def connection(args, config):
             value["externalId"] == expected["external_id"],
             "Fleet connection external ID differs from the platform-issued input",
         )
-    private_write(args.output, {**value, "endpoint": connection_url})
-    return {
-        "connection": str(args.output),
-        "scope_verified": True,
-        "next": (
-            "Import this private Fleet connection bundle in the Console to verify hosted access."
-        ),
-    }
+    return {**value, "endpoint": connection_url}
 
 
 def core_connection(args, config):
@@ -1628,7 +1656,7 @@ def configure(commands):
     from . import regional_install
 
     install = commands.add_parser(
-        "install", help="guided installation and review for standalone Core or AWS Organizations"
+        "install", help="install Fleet Manager and OpenCDR Core in guided phases"
     )
     install.add_argument(
         "--enrollment-mode",
@@ -1637,6 +1665,14 @@ def configure(commands):
     )
     actions = install.add_subparsers(dest="install_command")
     regional_install.configure(actions)
+    actions.add_parser("fleet", help="install Fleet Manager and save its connection JSON")
+    core = actions.add_parser("core", help="install Core independently or with an existing Fleet")
+    core.add_argument(
+        "--enrollment-mode",
+        dest="core_enrollment_mode",
+        choices=ENROLLMENT_MODES,
+        help="prefill Console's desired future Organization enrollment mode",
+    )
     actions.add_parser(
         "inspect", help="list local tools, profiles and known deployments without calling AWS"
     )
@@ -1782,18 +1818,28 @@ def run(args, registry_path):
 
     command = args.install_command
     require(
-        not args.enrollment_mode or command in (None, "plan"),
-        "Enrollment mode applies only to a new installation plan",
+        not args.enrollment_mode or command in (None, "plan", "core"),
+        "Enrollment mode applies only to a new Core installation plan",
     )
     if command in regional_install.COMMANDS:
         return regional_install.run(args, registry_path)
     if command in {"resume", "status"} and regional_install.is_plan(args.plan, args.plan_sha256):
         return regional_install.run_parent(args, registry_path)
-    if command is None:
+    if command in (None, "fleet", "core"):
         from .guided_wizard import start
 
         try:
-            result = start(registry_path, args.enrollment_mode)
+            if command is None:
+                result = start(registry_path, args.enrollment_mode)
+            else:
+                enrollment_mode = getattr(args, "core_enrollment_mode", None)
+                require(
+                    not args.enrollment_mode or enrollment_mode in (None, args.enrollment_mode),
+                    "Enrollment mode flags conflict",
+                )
+                result = start(
+                    registry_path, enrollment_mode or args.enrollment_mode, phase=command
+                )
         except EOFError:
             raise FleetManagerError(
                 "Input closed. Keep any original reviewed plan or receipt"
@@ -1836,6 +1882,10 @@ def run(args, registry_path):
             from . import guided_adoption
 
             result = guided_adoption.adopt(args, config, registry_path)
+        elif config["mode"] == "fleet":
+            from . import fleet_wizard, guided_wizard
+
+            result = guided_wizard.offer_core(registry_path, fleet_wizard.resume(args, config))
         else:
             from . import guided_wizard
 
@@ -1843,6 +1893,10 @@ def run(args, registry_path):
     else:
         require(matches(SHA, args.plan_sha256), "Use an exact installation plan SHA-256")
         config = read_plan(args.plan, args.plan_sha256)
+        require(
+            config["mode"] != "fleet" or command in {"prepare", "apply", "status", "connection"},
+            "This is a Fleet Manager plan. Start Core installation with ocdr install core.",
+        )
         from . import guided_members, guided_organization, guided_registration
 
         operations = {
