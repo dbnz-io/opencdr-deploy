@@ -155,16 +155,16 @@ def test_start_keeps_fleet_host_administrator_and_member_targets_separate(
         [
             "2",
             "1",
-            REGION,
+            "",
             "2",
             "2",
-            REGION,
+            "",
             "pilot",
             "yes",
             "2",
-            OU,
-            "pilot-set",
-            MEMBER,
+            "",
+            "",
+            "",
             "4",
             "",
             str(plan_path),
@@ -226,13 +226,18 @@ def test_start_keeps_fleet_host_administrator_and_member_targets_separate(
             MANAGEMENT,
             REGION,
         )
-        return SimpleNamespace(
-            client=lambda *_args, **_kwargs: SimpleNamespace(
-                list_parents=lambda **kwargs: {
-                    "Parents": [{"Id": OU, "Type": "ORGANIZATIONAL_UNIT"}],
-                }
-            )
+        return manager
+
+    manager = SimpleNamespace(
+        client=lambda *_args, **_kwargs: SimpleNamespace(
+            describe_organization=lambda: {
+                "Organization": {"Id": ORG, "ManagementAccountId": MANAGEMENT}
+            },
+            list_parents=lambda **kwargs: {
+                "Parents": [{"Id": OU, "Type": "ORGANIZATIONAL_UNIT"}],
+            },
         )
+    )
 
     monkeypatch.setattr(wizard.guide, "own_session", reader)
 
@@ -272,7 +277,15 @@ def test_start_keeps_fleet_host_administrator_and_member_targets_separate(
         observed.update(kwargs)
         return {
             "state": "complete",
-            "accounts": [{"eligibility": "candidate", "account_id": MEMBER}],
+            "accounts": [
+                {"eligibility": "candidate", "account_id": MEMBER, "parent_ou_id": OU},
+                {
+                    "eligibility": "candidate",
+                    "account_id": "444444444444",
+                    "parent_ou_id": "ou-abcd-87654321",
+                },
+                {"eligibility": "candidate", "account_id": MANAGEMENT, "parent_ou_id": OU},
+            ],
         }
 
     monkeypatch.setattr(wizard, "discover_enrollment_candidates", discovery)
@@ -291,14 +304,16 @@ def test_start_keeps_fleet_host_administrator_and_member_targets_separate(
     assert config["organization"]["call_as"] == "delegated-admin"
     assert config["organization"]["management_profile"] == "management"
     assert config["organization"]["enrollment_mode"] == "automatic"
+    assert config["organization"]["stack_set_name"] == "opencdr-pilot"
     assert probes == [
         ("fleet-security", FLEET, "fleet", {REGION: "fleet-artifacts"}),
         ("management", MANAGEMENT, "stackset-admin", None),
         ("member", MEMBER, "member", None),
         ("stackset", ADMIN, "stackset-artifact", {REGION: "core-artifacts"}),
     ]
-    assert observed["session"] is selected
-    assert observed["reader_account_id"] == ADMIN
+    assert observed["session"] is manager
+    assert observed["profile"] == "management"
+    assert observed["reader_account_id"] == MANAGEMENT
     assert observed["organizational_unit_ids"] == [OU]
     output = capsys.readouterr().out
     assert f"Fleet Manager host: AWS account {FLEET}" in output
@@ -319,6 +334,8 @@ def test_start_keeps_fleet_host_administrator_and_member_targets_separate(
     section_starts = [output.index(f"\n\n==> {section}\n") for section in sections]
     assert section_starts == sorted(section_starts)
     assert "An OU is a group of AWS accounts" in output
+    assert "Discovered OUs using AWS profile management" in output
+    assert output.count("Press Enter to use the single discovered choice.") == 2
     assert "ou-abcd-12345678" in output
 
 

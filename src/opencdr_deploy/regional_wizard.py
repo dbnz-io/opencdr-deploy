@@ -40,8 +40,11 @@ def _regions(profile, session, account):
     return inventory["regions"], seed
 
 
-def _choose_regions(regions, label, *, multiple=False, all_enabled=False):
+def _choose_regions(regions, label, *, multiple=False, all_enabled=False, default=None):
     catalog = {item["region"]: item["state"] for item in regions}
+    enabled = [region for region, state in catalog.items() if state == "enabled"]
+    if default not in enabled:
+        default = enabled[0] if len(enabled) == 1 else None
     hint = (
         "Enter Region codes separated by commas or spaces, or enter all-enabled."
         if all_enabled
@@ -50,7 +53,7 @@ def _choose_regions(regions, label, *, multiple=False, all_enabled=False):
 
     def selected(value):
         if value == "all-enabled" and all_enabled:
-            return [region for region, state in catalog.items() if state == "enabled"]
+            return enabled
         return value.replace(",", " ").split()
 
     def valid(value):
@@ -65,12 +68,10 @@ def _choose_regions(regions, label, *, multiple=False, all_enabled=False):
         print()
         wizard.print_wrapped(f"{hint} Enter list to see available Regions.", indent="")
         while True:
-            value = wizard.ask(label).lower()
+            value = wizard.ask(label, default).lower()
             if value == "list":
                 wizard.heading("Available Regions")
-                wizard.print_wrapped(
-                    ", ".join(region for region, state in catalog.items() if state == "enabled")
-                )
+                wizard.print_wrapped(", ".join(enabled))
                 print()
                 continue
             if not valid(value):
@@ -119,7 +120,7 @@ def _new_fleet(profiles):
     inventory, seed = _regions(profile, session, account)
     label = "Fleet Manager deployment Region"
     while True:
-        [region] = _choose_regions(inventory, label)
+        [region] = _choose_regions(inventory, label, default=session.region_name)
         fleet = wizard.deployment_target("fleet", profile, session, account, region=region)
         wizard.print_wrapped(
             "Checking the Fleet deployment target and artifact bucket before packaging Fleet."
@@ -209,12 +210,15 @@ def _fleet(mode, registry_path, local):
     return _new_fleet(local["profiles"])
 
 
-def _profiles_and_parents(core, org, profiles, seed):
+def _profiles_and_parents(core, org, profiles, seed, reader):
     if org is None:
         return {core["account_id"]: core["profile"]}, {}
-    reader = {**core, "region": seed}
-    if org.get("management_profile"):
-        reader.update(profile=org["management_profile"], account_id=org["management_account_id"])
+    if reader is None:
+        reader = {**core, "region": seed}
+        if org.get("management_profile"):
+            reader.update(
+                profile=org["management_profile"], account_id=org["management_account_id"]
+            )
     client = aws_client(guide.own_session(reader), "organizations")
     parent_by_account = {}
     member_profiles = {}
@@ -445,6 +449,7 @@ def _gather_core(local, mode, fleet, requested_mode):
         "Regions to monitor, separated by commas or spaces (or all-enabled)",
         multiple=True,
         all_enabled=True,
+        default=session.region_name,
     )
     base = {
         "profile": profile,
@@ -453,12 +458,12 @@ def _gather_core(local, mode, fleet, requested_mode):
         "stage": wizard.deployment_stage("core", key="Core stage", stackset=mode == "organization"),
     }
     guide.require(guide.matches(guide.STAGE, base["stage"]), "Use a valid Core stage")
-    org = (
-        wizard.org_input(base, session, requested_mode, local["profiles"])
-        if mode == "organization"
-        else None
-    )
-    profiles, parents = _profiles_and_parents(base, org, local["profiles"], seed)
+    org, reader = (None, None)
+    if mode == "organization":
+        org, reader = wizard.org_input(
+            base, session, requested_mode, local["profiles"], fleet=fleet
+        )
+    profiles, parents = _profiles_and_parents(base, org, local["profiles"], seed, reader)
     candidates, reports, excluded = _cohort_candidates(
         base,
         org,
@@ -474,6 +479,7 @@ def _gather_core(local, mode, fleet, requested_mode):
         [home] = _choose_regions(
             [{"region": item[0]["region"], "state": "enabled"} for item in candidates],
             "Core home Region",
+            default=session.region_name,
         )
         candidates = [item for item in candidates if item[0]["region"] == home]
         excluded = [item for item in excluded if item["region"] == home]

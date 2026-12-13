@@ -15,7 +15,14 @@ from pathlib import Path
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
-from . import artifacts, guided_members, guided_organization, guided_registration, guided_releases
+from . import (
+    artifacts,
+    guided_members,
+    guided_organization,
+    guided_registration,
+    guided_releases,
+    stackset_deploy,
+)
 from . import guided_install as guide
 from .enrollment_discovery import discover_enrollment_candidates
 from .fleet_api import FleetManagerError
@@ -718,28 +725,132 @@ def org_units(client):
     return rows, not queue
 
 
-def org_input(core, session, mode, profiles):
-    organization = {}
-    heading("AWS Organization")
-    if session:
-        client = session.client("organizations", config=CONFIG)
+def _organization_identity(client):
+    org = client.describe_organization().get("Organization", {})
+    return org.get("Id"), org.get("ManagementAccountId") or org.get("MasterAccountId")
+
+
+def _organization_scope(core, session, fleet):
+    org_id, management = None, None
+    try:
+        if session:
+            org_id, management = _organization_identity(
+                session.client("organizations", config=CONFIG)
+            )
+    except (BotoCoreError, ClientError):
+        pass
+    if org_id:
+        print_wrapped(f"AWS Organization {org_id} is visible to profile {core['profile']}.")
+    else:
+        print_wrapped(f"Profile {core['profile']} could not verify the AWS Organization.")
+
+    candidate_org, candidate_management = None, None
+    if (not org_id or not management) and fleet and fleet["profile"] != core["profile"]:
         try:
-            organization = client.describe_organization()["Organization"]
-            print(f"AWS Organization {organization['Id']} is visible to the selected profile.")
-        except (BotoCoreError, ClientError):
-            print("This profile could not verify the Organization.")
-    org_id = organization.get("Id") or setting(
+            proposed = _organization_identity(
+                guide.own_session(fleet).client("organizations", config=CONFIG)
+            )
+            if org_id in {None, proposed[0]} and management in {None, proposed[1]}:
+                candidate_org, candidate_management = proposed
+        except (BotoCoreError, ClientError, FleetManagerError):
+            pass
+        if candidate_org:
+            print_wrapped(
+                f"AWS profile {fleet['profile']} found Organization {candidate_org}. "
+                "Review the suggested Organization and management account for Core."
+            )
+    org_id = org_id or setting(
         "Expected AWS Organization ID",
+        candidate_org,
         valid=lambda value: guide.matches(r"o-[a-z0-9]{10,32}", value),
     )
-    management = (
-        organization.get("ManagementAccountId")
-        or organization.get("MasterAccountId")
-        or setting(
-            "Expected Organizations management account ID",
-            valid=lambda value: guide.matches(r"\d{12}", value),
-        )
+    management = management or setting(
+        "Expected Organizations management account ID",
+        candidate_management if candidate_org == org_id else None,
+        valid=lambda value: guide.matches(stackset_deploy.ACCOUNT, value),
     )
+    return org_id, management
+
+
+def _organization_inventory(core, session, admin, fleet, org_id, management):
+    targets = []
+    if profile := admin.get("management_profile"):
+        targets.append(
+            {
+                **core,
+                "profile": profile,
+                "account_id": management,
+                "region": (session.region_name if session else None) or core["region"],
+            }
+        )
+    if session is not None:
+        targets.append(core)
+    if fleet is not None:
+        targets.append(fleet)
+
+    checked = set()
+    best = (None, None, {}, False)
+    for target in targets:
+        identity = (target["profile"], target["account_id"])
+        if identity in checked:
+            continue
+        checked.add(identity)
+        try:
+            reader = session if target is core else guide.own_session(target)
+            client = reader.client("organizations", config=CONFIG)
+            if _organization_identity(client) != (org_id, management):
+                continue
+        except (BotoCoreError, ClientError, FleetManagerError):
+            continue
+        try:
+            units, complete = org_units(client)
+        except (BotoCoreError, ClientError, FleetManagerError):
+            units, complete = {}, False
+        if complete:
+            return target, reader, units, True
+        if best[0] is None or len(units) > len(best[2]):
+            best = target, reader, units, False
+    return best
+
+
+def _select_org_targets(key, prompt, options, pattern, *, complete=False, excluded=()):
+    by_number = {str(index): ident for index, ident in enumerate(options, 1)}
+    default = next(iter(options)) if complete and len(options) == 1 else None
+
+    def valid(value):
+        values = value.split()
+        return (
+            1 <= len(values) <= stackset_deploy.MAX_ACCOUNTS
+            and len(set(values)) == len(values)
+            and all(ident not in excluded and guide.matches(pattern, ident) for ident in values)
+        )
+
+    if not valid(saved_answer(key) or ""):
+        if options:
+            print_choices(
+                [f"{name} ({ident})" if name else ident for ident, name in options.items()]
+            )
+            print_wrapped("Enter the listed numbers or IDs, separated by spaces.")
+        else:
+            print_wrapped("Enter one or more IDs separated by spaces.")
+        if default:
+            print_wrapped("Press Enter to use the single discovered choice.")
+
+    def read():
+        value = ask(prompt, default)
+        return " ".join(by_number.get(item, item) for item in value.replace(",", " ").split())
+
+    return saved(
+        key,
+        read,
+        valid,
+        error=f"Choose 1 to {stackset_deploy.MAX_ACCOUNTS} distinct, eligible IDs.",
+    ).split()
+
+
+def org_input(core, session, mode, profiles, *, fleet=None):
+    heading("AWS Organization")
+    org_id, management = _organization_scope(core, session, fleet)
     call_as = "self" if core["account_id"] == management else "delegated-admin"
     aws_mode = "SELF" if call_as == "self" else "DELEGATED_ADMIN"
     heading("StackSet administrator")
@@ -768,42 +879,44 @@ def org_input(core, session, mode, profiles):
             admin["management_profile"] = management_profile
     heading("AWS organizational units (OUs)")
     print_wrapped(
-        "An OU is a group of AWS accounts. Choose the OUs that contain the accounts you want "
-        "to monitor. You'll choose the individual accounts in a separate step."
+        "An OU is a group of AWS accounts. CloudFormation uses the OUs and the individual "
+        "accounts you select to scope this Core StackSet deployment. Choose the OUs that "
+        "directly contain the accounts you want to monitor."
     )
-    if organization:
-        try:
-            units, complete = org_units(client)
-            for ou, name in sorted(units.items(), key=lambda row: row[1]):
-                print(f"  {ou}  {name}")
-            if not complete:
-                print_wrapped("AWS returned only part of the OU hierarchy.")
-        except (BotoCoreError, ClientError):
-            print_wrapped(f"AWS could not list the OU hierarchy with profile {core['profile']}.")
+    reader, org_session, units, complete = _organization_inventory(
+        core, session, admin, fleet, org_id, management
+    )
+    if units:
+        print_wrapped(f"Discovered OUs using AWS profile {reader['profile']}.")
+        if not complete:
+            print_wrapped("AWS returned only part of the OU hierarchy.")
+    else:
+        print_wrapped(
+            "No OUs were listed by the selected profiles. Discovery needs AWS Organizations "
+            "read access from the management account or a delegated administrator account, "
+            "including organizations:ListRoots and organizations:ListOrganizationalUnitsForParent."
+        )
     print_wrapped(
-        "Enter one or more OU IDs separated by spaces, for example ou-abcd-12345678. "
-        "Copy the IDs from the AWS Organizations console if they aren't listed here."
+        "For an unlisted OU, open AWS Organizations → AWS accounts, select the OU, and copy "
+        "its ID, for example ou-abcd-12345678."
     )
-    ous = setting(
+    ous = _select_org_targets(
         "Exact approved AWS organizational unit IDs, separated by spaces",
-        valid=lambda value: (
-            bool(value.split())
-            and all(
-                guide.matches(r"ou-[a-z0-9]{4,32}-[a-z0-9]{8,32}", item) for item in value.split()
-            )
-        ),
-        error="Enter OU IDs that begin with ou-, separated by spaces.",
-    ).split()
+        "OUs to include",
+        dict(sorted(units.items(), key=lambda row: row[1])),
+        stackset_deploy.OU,
+        complete=complete,
+    )
     discovery = None
-    if session and ous:
+    if reader is not None:
         discovery = discover_enrollment_candidates(
-            profile=core["profile"],
-            reader_account_id=core["account_id"],
+            profile=reader["profile"],
+            reader_account_id=reader["account_id"],
             organization_id=org_id,
             management_account_id=management,
             organizational_unit_ids=ous,
             regions=[core["region"]],
-            session=session,
+            session=org_session,
         )
     heading("Future AWS accounts")
     print_wrapped("Choose how Fleet should handle accounts that join the selected scope later.")
@@ -816,41 +929,47 @@ def org_input(core, session, mode, profiles):
     heading("Core CloudFormation StackSet")
     print_wrapped(
         "Choose a name for the StackSet that deploys Core across the selected accounts and "
-        "Regions. Enter a name such as opencdr-prod."
+        "Regions. Press Enter to use the name based on your Core stage, or type another name."
     )
     stack_set_name = setting(
         "Name for the new Core StackSet",
-        valid=lambda value: guide.matches(r"[A-Za-z][A-Za-z0-9-]{0,127}", value),
+        f"opencdr-{core['stage']}",
+        valid=lambda value: guide.matches(stackset_deploy.STACK_NAME, value),
         error="Start the StackSet name with a letter. Use letters, numbers or hyphens.",
     )
     heading("AWS accounts to deploy Core to")
+    candidates = {}
     if discovery is not None:
-        candidates = [
-            row["account_id"] for row in discovery["accounts"] if row["eligibility"] == "candidate"
-        ]
-        print(f"Organizations inventory: {discovery['state']}.")
-        if candidates:
-            print_wrapped("Active member candidates: " + ", ".join(candidates))
-        else:
-            print_wrapped("No candidate account was verified from this lookup.")
-    print_wrapped("Enter the 12-digit account IDs within the chosen OUs, separated by spaces.")
+        candidates = {
+            row["account_id"]: f"Account in {units.get(row['parent_ou_id'], row['parent_ou_id'])}"
+            for row in discovery["accounts"]
+            if row["eligibility"] == "candidate"
+            and row["parent_ou_id"] in ous
+            and row["account_id"] != management
+        }
+        print_wrapped(f"Account inventory from {reader['profile']}: {discovery['state']}.")
+    print_wrapped(
+        "Choose the accounts to deploy to within the selected OUs. For an unlisted account, "
+        "copy its 12-digit ID from AWS Organizations → AWS accounts."
+    )
+    accounts = _select_org_targets(
+        "Exact approved member account IDs separated by spaces",
+        "AWS accounts to include",
+        candidates,
+        stackset_deploy.ACCOUNT,
+        complete=discovery is not None and discovery["state"] == "complete",
+        excluded={management},
+    )
     return {
         "organization_id": org_id,
         "management_account_id": management,
         "call_as": call_as,
         "stack_set_name": stack_set_name,
         "organizational_unit_ids": ous,
-        "target_account_ids": setting(
-            "Exact approved member account IDs separated by spaces",
-            valid=lambda value: (
-                bool(value.split())
-                and all(guide.matches(r"\d{12}", item) for item in value.split())
-            ),
-            error="Enter one or more 12-digit AWS account IDs.",
-        ).split(),
+        "target_account_ids": accounts,
         "enrollment_mode": mode,
         **admin,
-    }
+    }, reader
 
 
 def bootstrap_input(product="Fleet"):

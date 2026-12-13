@@ -25,6 +25,16 @@ activated before its reviewed registration. One verified Fleet can be shared
 across the regional Core plans. If you choose to deploy a new Fleet, its
 reviewed deployment can proceed independently of the first Core Region.
 
+## Choose Organization targets
+
+For the multi-account Core deployment, the StackSet uses the selected AWS
+organizational units (OUs) and the accounts you choose within them. The
+installer offers OUs and eligible accounts discovered using the selected
+management, Core, or Fleet profile with verified access to the same
+Organization. When AWS returns a complete list with one choice, press Enter
+to use it. For other choices, enter the numbers shown or paste the IDs from
+**AWS Organizations → AWS accounts**.
+
 ## Set up the deployment bucket
 
 Enter an approved S3 bucket name in the selected account and Region, or press
