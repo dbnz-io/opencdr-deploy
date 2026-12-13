@@ -71,7 +71,9 @@ for the selected account and Region in the same terminal.
 
 Choose one AWS account for standalone Core or select the AWS Organization and
 member targets for a Fleet installation. The installer asks before reading AWS
-and reviews each operation before applying it. To continue a saved plan, use
+and reviews each operation before applying it. Enter `/back` to revisit the
+previous setup choice and `/exit` to save and leave. Run `ocdr install` again
+to continue your draft. To continue a saved plan, use
 `ocdr install resume --plan "$PLAN" --plan-sha256 "$PLAN_SHA"`.
 
 For standalone Console access, use the private workspace bootstrap file to

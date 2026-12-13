@@ -1,6 +1,7 @@
 import json
 import time
 from copy import deepcopy
+from hashlib import sha256
 from types import SimpleNamespace
 
 import pytest
@@ -178,6 +179,33 @@ def test_inline_bucket_setup_reviews_and_applies_before_continuing(
     assert "another terminal" not in output
 
 
+def test_back_from_bucket_apply_preserves_the_original_review(tmp_path, monkeypatch, aws):
+    registry = tmp_path / "registry.json"
+    key = sha256(f"artifact-bucket/{ACCOUNT}/{REGION}".encode()).hexdigest()
+    session = guided_bucket_setup.guide.own_session(
+        {"profile": PROFILE, "account_id": ACCOUNT, "region": REGION}
+    )
+    answers = iter(["", "yes", "yse", "/back", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+
+    with Draft.open(registry) as draft, guided_wizard.recording(draft):
+        with pytest.raises(EOFError):
+            guided_wizard._artifact_bucket_input(PROFILE, session, ACCOUNT, REGION, stackset=False)
+        assert key in draft.answers
+    assert len(aws.create_calls) == 1
+    assert aws.execute_calls == []
+    original = aws.change_arn
+    answers = iter(["", "yes"])
+    with Draft.open(registry) as draft, guided_wizard.recording(draft):
+        assert (
+            guided_wizard._artifact_bucket_input(PROFILE, session, ACCOUNT, REGION, stackset=False)
+            == BUCKET
+        )
+    assert len(aws.create_calls) == 1
+    assert len(aws.execute_calls) == 1
+    assert aws.execute_calls[0]["ChangeSetName"] == original
+
+
 def test_inline_bucket_setup_resumes_original_change_set_after_interrupt(
     tmp_path, monkeypatch, aws
 ):
@@ -226,7 +254,6 @@ def test_inline_bucket_setup_reviews_existing_manual_change_set(tmp_path, monkey
     assert aws.create_calls == []
     assert len(aws.execute_calls) == 1
     assert aws.execute_calls[0]["ChangeSetName"] == aws.change_arn
-
 
 
 def test_declining_apply_leaves_only_the_review_and_resumes_without_preparing_again(

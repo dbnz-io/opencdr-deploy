@@ -14,6 +14,7 @@ from .wizard_draft import Draft
 
 FORWARD = "Forward selected Regions to a home Core in each account"
 REGIONAL = "Deploy a Core in each selected Region"
+CORE_LAYOUT_PROMPT = "Core deployment layout (enter 1 or 2)"
 EXISTING = "Reuse an existing Fleet Manager"
 NEW = "Deploy a new Fleet Manager"
 INDEPENDENT = "Install Core independently"
@@ -46,7 +47,6 @@ def _choose_regions(regions, label, *, multiple=False, all_enabled=False):
         if all_enabled
         else "Enter a Region code such as us-east-1."
     )
-    wizard.print_wrapped(f"{hint} Enter list to see available Regions.", indent="")
 
     def selected(value):
         if value == "all-enabled" and all_enabled:
@@ -62,6 +62,8 @@ def _choose_regions(regions, label, *, multiple=False, all_enabled=False):
         )
 
     def read():
+        print()
+        wizard.print_wrapped(f"{hint} Enter list to see available Regions.", indent="")
         while True:
             value = wizard.ask(label).lower()
             if value == "list":
@@ -149,11 +151,10 @@ def _new_fleet(profiles):
             raise EOFError
         if action == "Change Region":
             wizard.forget_answer(label)
-            wizard.forget_answer("Existing, approved artifact bucket for this account")
         if action == "Change stage name":
             wizard.forget_answer(wizard.FLEET_STAGE_PROMPT)
         if action == "Change artifact bucket":
-            wizard.forget_answer("Existing, approved artifact bucket for this account")
+            wizard.forget_answer(wizard.artifact_bucket_choice(account, region))
 
 
 def _existing_fleet(registry_path, local):
@@ -426,18 +427,19 @@ def _gather_core(local, mode, fleet, requested_mode):
     profile = wizard.saved("core-profile", lambda: wizard.selected_profile(local["profiles"]))
     session, account = wizard.identity_input(profile, required=True)
     inventory, seed = _regions(profile, session, account)
-    topology = (
-        "forward"
-        if wizard.setting_choice(
-            "How should these Regions be monitored?",
-            [
-                FORWARD,
-                REGIONAL,
-            ],
-        )
-        == FORWARD
-        else "regional"
+    layout_options = [FORWARD, REGIONAL]
+
+    def choose_layout():
+        wizard.heading("Core deployment layout")
+        wizard.print_wrapped("Choose how to deploy Core. You'll enter Region codes next.")
+        return wizard.choose(CORE_LAYOUT_PROMPT, layout_options)
+
+    layout = wizard.saved(
+        "How should these Regions be monitored?",
+        choose_layout,
+        lambda value: value in layout_options,
     )
+    topology = "forward" if layout == FORWARD else "regional"
     requested = _choose_regions(
         inventory,
         "Regions to monitor, separated by commas or spaces (or all-enabled)",
@@ -448,11 +450,7 @@ def _gather_core(local, mode, fleet, requested_mode):
         "profile": profile,
         "account_id": account,
         "region": requested[0],
-        "stage": wizard.setting(
-            "Core stage",
-            valid=lambda value: guide.matches(guide.STAGE, value),
-            error="Enter a lowercase stage name with no spaces.",
-        ),
+        "stage": wizard.deployment_stage("core", key="Core stage", stackset=mode == "organization"),
     }
     guide.require(guide.matches(guide.STAGE, base["stage"]), "Use a valid Core stage")
     org = (
@@ -491,14 +489,10 @@ def _gather_core(local, mode, fleet, requested_mode):
             )
             == "yes"
         )
-    wizard.print_wrapped(
-        "Press Enter unless you have existing custom IAM roles that need the Core management API."
-    )
-    principals = wizard.setting(
+    principals = wizard.additional_roles(
         "Additional exact IAM role ARNs, separated by spaces (optional)",
-        valid=lambda value: all(guide.matches(guide.ROLE, item) for item in value.split()),
-        error="Enter exact AWS IAM role ARNs separated by spaces.",
-    ).split()
+        "Core",
+    )
     cohorts = []
     for core, selected_org, selected in candidates:
         region = core["region"]
@@ -671,7 +665,7 @@ def _new_plan(registry_path, requested_enrollment_mode):
     _display_plan(topology, fleet, cohorts, routes, excluded)
     if excluded:
         guide.require(
-            wizard.ask("Continue with only the verified coverage shown above? Type yes", "no")
+            wizard.ask_yes_no("Continue with only the verified coverage shown above? Type yes")
             == "yes",
             "Review the AWS preflight findings before creating a partial-coverage plan",
         )
@@ -729,11 +723,14 @@ def start(registry_path, requested_enrollment_mode=None):
         "First configure Fleet and Core. Then save the plan, approve deployment, and verify in AWS."
     )
     print()
-    wizard.print_wrapped("To save and leave setup, enter /exit or press Ctrl+C.", indent="")
+    wizard.print_wrapped(
+        "Enter /back to change the previous choice, or /exit to save and leave setup.",
+        indent="",
+    )
     with Draft.open(registry_path) as draft:
         try:
             return _continue_setup(registry_path, draft, requested_enrollment_mode)
-        except (EOFError, KeyboardInterrupt):
+        except (wizard.Back, EOFError, KeyboardInterrupt):
             print("\nYour completed choices are saved. Run ocdr install to continue.")
             return {"setup": "paused", "plan": draft.plan}
 
@@ -768,14 +765,26 @@ def _continue_setup(registry_path, draft, requested_enrollment_mode):
         elif draft.plan:
             return _resume_saved_plan(registry_path, draft.plan)
 
-    with wizard.recording(draft):
+    with wizard.recording(draft) as history:
         while True:
+            history.clear()
             try:
                 result = _new_plan(registry_path, requested_enrollment_mode)
                 draft.set_plan(result["plan"], result["plan_sha256"])
+            except wizard.Back:
+                if history:
+                    draft.forget(history[-1])
+                    print("Back to the previous setup choice.")
+                else:
+                    print("This is the first setup choice. Enter /exit to save and leave.")
             except regional_install.REGIONAL_FAILURES as error:
                 print(wizard._setup_error(error))
-                action = wizard.choose("Setup", ["Retry", "Start over", "Save and exit"])
+                try:
+                    action = wizard.choose("Setup", ["Retry", "Start over", "Save and exit"])
+                except wizard.Back:
+                    if history:
+                        draft.forget(history[-1])
+                    continue
                 if action == "Save and exit":
                     raise EOFError from None
                 if action == "Start over":
@@ -788,6 +797,9 @@ def _continue_setup(registry_path, draft, requested_enrollment_mode):
     wizard.print_wrapped(
         "Press Enter to leave the plan saved, or type yes to start deployment review."
     )
-    if wizard.ask("Review the first regional deployment now? Type yes", "no") == "yes":
-        _resume_saved_plan(registry_path, result, resumed=False)
+    try:
+        if wizard.ask_yes_no("Review the first regional deployment now? Type yes") == "yes":
+            _resume_saved_plan(registry_path, result, resumed=False)
+    except wizard.Back:
+        wizard.print_wrapped("Your plan is saved. Run ocdr install to return to deployment review.")
     return result

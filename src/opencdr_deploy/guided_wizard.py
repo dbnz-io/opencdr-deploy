@@ -23,15 +23,27 @@ from .stackset_deploy import CONFIG
 
 _draft = ContextVar("install_draft", default=None)
 _section = ContextVar("install_section", default="setup")
+_history = ContextVar("install_history", default=None)
+_read_consents = ContextVar("install_read_consents", default=None)
 FLEET_STAGE_PROMPT = "Stage name for the Fleet Manager installation (one word)"
+CORE_STAGE_PROMPT = "Stage name for the OpenCDR Core installation (one word)"
+
+
+class Back(Exception):
+    """Return to an earlier prompt without approving an operation."""
 
 
 @contextmanager
 def recording(draft):
+    history = []
     token = _draft.set(draft)
+    history_token = _history.set(history)
+    consent_token = _read_consents.set(set())
     try:
-        yield
+        yield history
     finally:
+        _read_consents.reset(consent_token)
+        _history.reset(history_token)
         _draft.reset(token)
 
 
@@ -49,12 +61,19 @@ def draft_key(key):
     return sha256(f"{_section.get()}/{key}".encode()).hexdigest()
 
 
+def _checkpoint(key):
+    history = _history.get()
+    if history is not None and key not in history:
+        history.append(key)
+
+
 def saved(key, read, valid=None, *, error="Choose a valid value"):
     key = draft_key(key)
     draft = _draft.get()
     if draft is not None and key in draft.answers:
         value = draft.answers[key]
         if valid is None or valid(value):
+            _checkpoint(key)
             return value
         draft.forget(key)
     while True:
@@ -62,6 +81,7 @@ def saved(key, read, valid=None, *, error="Choose a valid value"):
         if valid is None or valid(value):
             if draft is not None:
                 draft.remember(key, value)
+            _checkpoint(key)
             return value
         print(error)
 
@@ -78,7 +98,16 @@ def saved_answer(key):
 
 def forget_answer(key):
     if (draft := _draft.get()) is not None:
-        draft.forget(draft_key(key))
+        key = draft_key(key)
+        draft.forget(key)
+        history = _history.get()
+        if history is not None and key in history:
+            history.remove(key)
+
+
+def _save_choice(key, value):
+    save_answer(key, value)
+    _checkpoint(draft_key(key))
 
 
 def setting(label, default=None, *, valid=None, error="Choose a valid value"):
@@ -95,9 +124,19 @@ def terminal():
 def ask(label, default=None):
     suffix = f" [{default}]" if default else ""
     answer = input(f"{label}{suffix}: ").strip()
-    if _draft.get() is not None and answer.lower() == "/exit":
+    if answer.casefold() == "/back":
+        raise Back
+    if answer.casefold() == "/exit":
         raise EOFError
     return answer or (default or "")
+
+
+def ask_yes_no(label, default="no"):
+    while True:
+        answer = ask(label, default).casefold()
+        if answer in {"yes", "no"}:
+            return answer
+        print("Type yes or no, or enter /back to go back.")
 
 
 def _style(text, code):
@@ -148,7 +187,15 @@ def choose(label, values):
             and 1 <= int(value) <= len(keys)
         ):
             return keys[int(value) - 1]
-        print("Enter a listed number or the full option name.")
+        folded = value.casefold()
+        matches = {
+            key
+            for key, title in zip(keys, titles, strict=True)
+            if folded in {key.casefold(), title.casefold()}
+        }
+        if len(matches) == 1:
+            return matches.pop()
+        print("Enter a listed number or the full option name, or /back to go back.")
 
 
 def setting_choice(label, values):
@@ -203,21 +250,29 @@ def _verify_release(part, directory, pin):
 def _local_release(part, target, component):
     from . import local_release
 
-    repository = ask(f"{component} repository directory", saved_answer("repository"))
-    source = local_release.inspect_repository(part, repository)
-    save_answer("repository", source["repository"])
-    print(f"Build {component} from Git commit {source['commit']} in {source['repository']}.")
-    if source["dirty"]:
-        print("The build includes the reviewed working-tree changes.")
-    if additions := source.get("untracked_source"):
-        print("Additional source files in this build")
-        for name in additions:
-            print(f"  {name}")
-    print("Packaging runs the repository build tools and may read the verified AWS account.")
-    guide.require(
-        ask("Build this local source? Type yes", "no").lower() == "yes",
-        "Local source build was declined",
-    )
+    while True:
+        try:
+            repository = ask(f"{component} repository directory", saved_answer("repository"))
+        except Back:
+            forget_answer("repository")
+            raise
+        source = local_release.inspect_repository(part, repository)
+        _save_choice("repository", source["repository"])
+        print(f"Build {component} from Git commit {source['commit']} in {source['repository']}.")
+        if source["dirty"]:
+            print("The build includes the reviewed working-tree changes.")
+        if additions := source.get("untracked_source"):
+            print("Additional source files in this build")
+            for name in additions:
+                print(f"  {name}")
+        print("Packaging runs the repository build tools and may read the verified AWS account.")
+        try:
+            approved = ask_yes_no("Build this local source? Type yes")
+        except Back:
+            print(f"Back to the {component} repository directory.")
+            continue
+        guide.require(approved == "yes", "Local source build was declined")
+        break
     return local_release.build_local_release(
         part,
         source["repository"],
@@ -230,15 +285,46 @@ def _local_release(part, target, component):
 
 
 def _artifact_release(part, component):
-    directory = ask(f"{component} release directory", saved_answer("artifact-directory"))
+    try:
+        directory = ask(f"{component} release directory", saved_answer("artifact-directory"))
+    except Back:
+        forget_answer("artifact-directory")
+        forget_answer("artifact-pin")
+        raise
     guide.require(bool(directory), f"Enter the folder containing {component} release.json")
     manifest = setup_path(directory) / "release.json"
     guide.require(manifest.is_file(), f"No release.json found at {manifest}")
-    save_answer("artifact-directory", str(manifest.parent))
+    _save_choice("artifact-directory", str(manifest.parent))
     print(f"Use the approved checksum for {manifest}.")
-    pin = ask(f"Approved SHA-256 for {component} release.json")
-    guide.require(guide.matches(guide.SHA, pin), "Enter the 64-character SHA-256 of release.json")
-    return _verify_release(part, manifest.parent, pin)
+    while True:
+        try:
+            pin = ask(
+                f"Approved SHA-256 for {component} release.json", saved_answer("artifact-pin")
+            )
+        except Back:
+            forget_answer("artifact-pin")
+            raise
+        if guide.matches(guide.SHA, pin):
+            break
+        print("Enter the 64-character SHA-256 of release.json, or /back to go back.")
+    result = _verify_release(part, manifest.parent, pin)
+    _save_choice("artifact-pin", pin)
+    return result
+
+
+def _release_inputs():
+    source = saved_answer("release-source")
+    keys = ["release-source"]
+    if source == "Build from a local source repository":
+        keys.append("repository")
+    elif source == "Use a reviewed release directory":
+        keys.extend(["artifact-directory", "artifact-pin"])
+    return keys
+
+
+def _release_context(part, target):
+    inputs = [saved_answer(key) for key in _release_inputs()]
+    return sha256(json.dumps([part, target, inputs], sort_keys=True).encode()).hexdigest()
 
 
 def release(part, target=None):
@@ -246,12 +332,18 @@ def release(part, target=None):
 
     component = "Core" if part == "core" else "Fleet Manager"
     cached_path, cached_pin = saved_answer("release-path"), saved_answer("release-pin")
-    if cached_path and cached_pin:
+    if (
+        cached_path
+        and cached_pin
+        and saved_answer("release-context") == _release_context(part, target)
+    ):
         try:
             directory, pin, version = _verify_release(part, cached_path, cached_pin)
         except (FleetManagerError, OSError, ValueError):
             print(f"The saved {component} artifact could not be verified. Select its source again.")
         else:
+            for key in _release_inputs():
+                _checkpoint(draft_key(key))
             print(f"Using verified {component} {version} from {directory}.")
             return directory, pin
 
@@ -282,26 +374,38 @@ def release(part, target=None):
             official_releases.fetch_component(part, entry)
         )
     options["Use a reviewed release directory"] = lambda: _artifact_release(part, component)
-    source = saved_answer("release-source")
+
+    def select():
+        choice = choose(f"{component} release source", [*options, "Back", "Save and exit"])
+        if choice == "Save and exit":
+            raise EOFError
+        if choice == "Back":
+            raise Back
+        return choice
+
+    source = None
     while True:
-        if source not in options:
-            source = choose(f"{component} release source", [*options, "Save and exit"])
-            if source == "Save and exit":
-                raise EOFError
-            save_answer("release-source", source)
+        source = source or saved("release-source", select, lambda value: value in options)
         try:
             directory, pin, version = options[source]()
         except (FleetManagerError, BotoCoreError, ClientError, OSError, ValueError) as problem:
             print(_setup_error(problem))
-            action = choose("Release source", ["Retry", "Change release source", "Save and exit"])
+            action = choose(
+                "Release source", ["Retry", "Change release source", "Back", "Save and exit"]
+            )
             if action == "Save and exit":
                 raise EOFError from None
+            if action == "Back":
+                raise Back from None
             if action == "Change release source":
+                for key in _release_inputs()[1:]:
+                    forget_answer(key)
                 forget_answer("release-source")
                 source = None
             continue
         save_answer("release-path", directory)
         save_answer("release-pin", pin)
+        save_answer("release-context", _release_context(part, target))
         print(f"Verified {component} {version} from {directory}.")
         return directory, pin
 
@@ -316,11 +420,14 @@ def _setup_error(error):
 
 
 def identity_input(profile, *, required=False, expected=None):
-    heading("AWS permission check")
-    print("OpenCDR checks AWS identity, Regions, and installation access with read-only calls.")
-    if ask(f"Allow AWS checks using profile {profile}? Type yes", "no") != "yes":
-        guide.require(not required, "The selected profile needs AWS identity verification")
-        return None, None
+    consents = _read_consents.get()
+    binding = (profile, expected)
+    if consents is None or binding not in consents:
+        heading("AWS permission check")
+        print("OpenCDR checks AWS identity, Regions, and installation access with read-only calls.")
+        if ask_yes_no(f"Allow AWS checks using profile {profile}? Type yes") != "yes":
+            guide.require(not required, "The selected profile needs AWS identity verification")
+            return None, None
     while True:
         try:
             session = boto3.Session(profile_name=profile)
@@ -343,15 +450,21 @@ def identity_input(profile, *, required=False, expected=None):
                     "Restore the original profile or start over with the new account.",
                 )
                 save_answer(key, account)
+                if consents is not None:
+                    consents.add(binding)
                 print(f"AWS verified account {account} for {profile}.")
                 return session, account
             print(
                 f"Profile {profile} resolved to account {account}. Fleet is scoped to {expected}."
             )
         guide.require(
-            ask(f"Retry AWS identity verification with {profile}? Type yes", "no") == "yes",
+            ask_yes_no(f"Retry AWS identity verification with {profile}? Type yes") == "yes",
             "The selected AWS profile could not be verified",
         )
+
+
+def artifact_bucket_choice(account, region):
+    return f"artifact-bucket-choice/{account}/{region}"
 
 
 def _artifact_bucket_input(profile, session, account, region, *, stackset):
@@ -410,6 +523,9 @@ def _artifact_bucket_input(profile, session, account, region, *, stackset):
                 bucket = guided_bucket_setup.run(
                     profile, account, region, stackset=stackset, draft=draft, key=key
                 )
+            except Back:
+                print_wrapped("Back to the artifact bucket choice. Bucket progress is saved.")
+                continue
             except (BotoCoreError, ClientError, FleetManagerError) as error:
                 print_wrapped(_setup_error(error), color="33")
                 print_wrapped("Press Enter to check again, type an existing bucket name, or /exit.")
@@ -419,7 +535,34 @@ def _artifact_bucket_input(profile, session, account, region, *, stackset):
                     draft.forget(key)
                 return bucket
 
-    return saved(label, read, valid)
+    return saved(artifact_bucket_choice(account, region), read, valid)
+
+
+def deployment_stage(part, *, key=None, stackset=False):
+    fleet = part == "fleet"
+    label = FLEET_STAGE_PROMPT if fleet else CORE_STAGE_PROMPT
+    key = key or (FLEET_STAGE_PROMPT if fleet else "Stage")
+    if saved_answer(key) is None:
+        heading("Fleet Manager stage" if fleet else "OpenCDR Core stage")
+        if fleet:
+            print("Fleet Manager uses the AWS stack name opencdr-fleet-manager-{stage}.")
+        elif stackset:
+            print_wrapped(
+                "The stage identifies this Core deployment in AWS resource names. "
+                "You'll name the CloudFormation StackSet separately."
+            )
+        else:
+            print_wrapped(
+                "Core uses the AWS stack name opencdr-{stage}. "
+                "The installer adds Region-specific suffixes when needed."
+            )
+        print_wrapped("Enter a lowercase name such as prod, staging, or dev.")
+    return saved(
+        key,
+        lambda: ask(label),
+        lambda value: guide.matches(guide.STAGE, value),
+        error="Start with a lowercase letter. Use up to 18 letters, numbers or hyphens.",
+    )
 
 
 def deployment_target(part, profile, session, account, *, stackset=False, region=None, stage=None):
@@ -431,14 +574,7 @@ def deployment_target(part, profile, session, account, *, stackset=False, region
     region = region or setting(
         region_label, default_region, valid=lambda value: guide.matches(guide.REGION, value)
     )
-    if not stage and part == "fleet":
-        print("Fleet Manager uses the AWS stack name opencdr-fleet-manager-{stage}.")
-    stage_label = FLEET_STAGE_PROMPT if part == "fleet" else "Stage"
-    stage = stage or setting(
-        stage_label,
-        valid=lambda value: guide.matches(guide.STAGE, value),
-        error="Enter a lowercase stage name with letters, numbers or hyphens and no spaces.",
-    )
+    stage = stage or deployment_stage(part, stackset=stackset)
     account = account or setting(
         "Expected 12-digit AWS account ID", valid=lambda value: guide.matches(r"\d{12}", value)
     )
@@ -472,17 +608,33 @@ def deployment_target(part, profile, session, account, *, stackset=False, region
     }
 
 
+def additional_roles(label, product):
+    if saved_answer(label) is None:
+        heading(f"Additional IAM roles for {product} (optional)")
+        print_wrapped(
+            f"Use this if an existing AWS IAM role needs to call the {product} management API. "
+            "This adds the role to the API's allowed callers. The role still needs its own "
+            "permissions for the actions it will perform."
+        )
+        print_wrapped(
+            "Enter full IAM role ARNs separated by spaces, such as "
+            "arn:aws:iam::123456789012:role/SecurityAutomation. Press Enter to skip. "
+            "You can add roles later with a reviewed update to the AWS deployment."
+        )
+    return setting(
+        label,
+        valid=lambda value: all(guide.matches(guide.ROLE, item) for item in value.split()),
+        error="Enter full AWS IAM role ARNs separated by spaces, or press Enter to skip.",
+    ).split()
+
+
 def complete_deployment_target(part, target, *, reviewed_release=None, selected_principals=None):
     directory, pin = reviewed_release or release(part, guide.part_scope(target))
     if selected_principals is None:
-        print_wrapped(
-            "Press Enter unless you have existing custom IAM roles that need management API access."
-        )
-        selected_principals = setting(
+        selected_principals = additional_roles(
             "Exact additional IAM role ARNs, separated by spaces (optional)",
-            valid=lambda value: all(guide.matches(guide.ROLE, item) for item in value.split()),
-            error="Enter exact AWS IAM role ARNs separated by spaces.",
-        ).split()
+            "Fleet Manager" if part == "fleet" else "Core",
+        )
     return {
         **target,
         "release_directory": directory,
@@ -565,6 +717,7 @@ def org_units(client):
 
 def org_input(core, session, mode, profiles):
     organization = {}
+    heading("AWS Organization")
     if session:
         client = session.client("organizations", config=CONFIG)
         try:
@@ -572,15 +725,6 @@ def org_input(core, session, mode, profiles):
             print(f"AWS Organization {organization['Id']} is visible to the selected profile.")
         except (BotoCoreError, ClientError):
             print("This profile could not verify the Organization.")
-        if organization:
-            try:
-                ous, complete = org_units(client)
-                for ou, label in sorted(ous.items(), key=lambda row: row[1]):
-                    print(f"  {ou}  {label}")
-                if not complete:
-                    print("Only some OUs were listed. Enter the exact approved OUs.")
-            except (BotoCoreError, ClientError):
-                print("AWS could not list the full OU hierarchy. Enter exact approved OU IDs.")
     org_id = organization.get("Id") or setting(
         "Expected AWS Organization ID",
         valid=lambda value: guide.matches(r"o-[a-z0-9]{10,32}", value),
@@ -595,18 +739,20 @@ def org_input(core, session, mode, profiles):
     )
     call_as = "self" if core["account_id"] == management else "delegated-admin"
     aws_mode = "SELF" if call_as == "self" else "DELEGATED_ADMIN"
-    print(f"StackSet administrator {core['profile']} will request AWS access as {aws_mode}.")
+    heading("StackSet administrator")
+    print_wrapped(
+        f"Profile {core['profile']} (AWS account {core['account_id']}) will manage Core "
+        f"deployments through CloudFormation StackSets as {aws_mode}."
+    )
     admin = {}
     if call_as == "delegated-admin":
-        print("The native setup checks actual StackSets delegation before deploying Core.")
-        if (
-            setting(
-                "Select an AWS management-account profile for delegation? Type yes",
-                "no",
-                valid=lambda value: value in {"yes", "no"},
-            )
-            == "yes"
-        ):
+        print_wrapped(
+            f"If this account still needs StackSet delegation, type yes to select a profile "
+            f"for the Organization management account {management}. Press Enter to continue "
+            "with existing delegation. The installer verifies access before deployment."
+        )
+        label = "Select an AWS management-account profile for delegation? Type yes"
+        if saved(label, lambda: ask_yes_no(label), lambda value: value in {"yes", "no"}) == "yes":
             management_profile = saved(
                 "organizations-management-profile",
                 lambda: selected_profile([name for name in profiles if name != core["profile"]]),
@@ -617,6 +763,24 @@ def org_input(core, session, mode, profiles):
                 "Select a separate management-account profile for the delegated setup",
             )
             admin["management_profile"] = management_profile
+    heading("AWS organizational units (OUs)")
+    print_wrapped(
+        "An OU is a group of AWS accounts. Choose the OUs that contain the accounts you want "
+        "to monitor. You'll choose the individual accounts in a separate step."
+    )
+    if organization:
+        try:
+            units, complete = org_units(client)
+            for ou, name in sorted(units.items(), key=lambda row: row[1]):
+                print(f"  {ou}  {name}")
+            if not complete:
+                print_wrapped("AWS returned only part of the OU hierarchy.")
+        except (BotoCoreError, ClientError):
+            print_wrapped(f"AWS could not list the OU hierarchy with profile {core['profile']}.")
+    print_wrapped(
+        "Enter one or more OU IDs separated by spaces, for example ou-abcd-12345678. "
+        "Copy the IDs from the AWS Organizations console if they aren't listed here."
+    )
     ous = setting(
         "Exact approved AWS organizational unit IDs, separated by spaces",
         valid=lambda value: (
@@ -625,8 +789,9 @@ def org_input(core, session, mode, profiles):
                 guide.matches(r"ou-[a-z0-9]{4,32}-[a-z0-9]{8,32}", item) for item in value.split()
             )
         ),
-        error="Enter one or more exact AWS OU IDs.",
+        error="Enter OU IDs that begin with ou-, separated by spaces.",
     ).split()
+    discovery = None
     if session and ous:
         discovery = discover_enrollment_candidates(
             profile=core["profile"],
@@ -637,28 +802,40 @@ def org_input(core, session, mode, profiles):
             regions=[core["region"]],
             session=session,
         )
-        candidates = [
-            row["account_id"] for row in discovery["accounts"] if row["eligibility"] == "candidate"
-        ]
-        print(f"Organizations inventory: {discovery['state']}.")
-        if candidates:
-            print("Active member candidates: " + ", ".join(candidates))
-        else:
-            print("No candidate account was verified from this lookup.")
+    heading("Future AWS accounts")
+    print_wrapped("Choose how Fleet should handle accounts that join the selected scope later.")
     mode = mode or setting_choice("Future enrollment preference", list(guide.ENROLLMENT_MODES))
     print(f"Future enrollment requested: {mode}.")
     print(
         "This installation leaves AWS StackSet automatic deployment disabled. "
         "Later changes to that setting use a separate review."
     )
+    heading("Core CloudFormation StackSet")
+    print_wrapped(
+        "Choose a name for the StackSet that deploys Core across the selected accounts and "
+        "Regions. Enter a name such as opencdr-prod."
+    )
+    stack_set_name = setting(
+        "Name for the new Core StackSet",
+        valid=lambda value: guide.matches(r"[A-Za-z][A-Za-z0-9-]{0,127}", value),
+        error="Start the StackSet name with a letter. Use letters, numbers or hyphens.",
+    )
+    heading("AWS accounts to deploy Core to")
+    if discovery is not None:
+        candidates = [
+            row["account_id"] for row in discovery["accounts"] if row["eligibility"] == "candidate"
+        ]
+        print(f"Organizations inventory: {discovery['state']}.")
+        if candidates:
+            print_wrapped("Active member candidates: " + ", ".join(candidates))
+        else:
+            print_wrapped("No candidate account was verified from this lookup.")
+    print_wrapped("Enter the 12-digit account IDs within the chosen OUs, separated by spaces.")
     return {
         "organization_id": org_id,
         "management_account_id": management,
         "call_as": call_as,
-        "stack_set_name": setting(
-            "Name for the new Core StackSet",
-            valid=lambda value: guide.matches(r"[A-Za-z][A-Za-z0-9-]{0,127}", value),
-        ),
+        "stack_set_name": stack_set_name,
         "organizational_unit_ids": ous,
         "target_account_ids": setting(
             "Exact approved member account IDs separated by spaces",
@@ -676,15 +853,31 @@ def org_input(core, session, mode, profiles):
 def bootstrap_input(product="Fleet"):
     label = f"Private {product} bootstrap JSON downloaded from Control Plane (optional)"
     source = saved_answer(label)
+    if source is None:
+        name = "Fleet Manager" if product == "Fleet" else "Core"
+        heading(f"Connect {name} to the hosted Control Plane (optional)")
+        print_wrapped(
+            "In the workspace you want to connect, download its "
+            f"{product} bootstrap JSON. Enter the local path to that file. "
+            "The installer uses it to configure workspace-specific IAM access."
+        )
+        print_wrapped(
+            f"Press Enter to install {name} without the hosted workspace connection. "
+            "Connecting later requires a separately reviewed IAM change to the deployed stack. "
+            "This wizard configures the connection during a new installation."
+        )
     while True:
         if source is None:
-            source = ask(label)
+            source = ask(f"Path to the {product} bootstrap JSON (optional)")
         if not source:
-            save_answer(label, "")
+            _save_choice(label, "")
             return {}
         try:
             path = setup_path(source)
             result = _read_bootstrap(path)
+        except Back:
+            forget_answer(label)
+            source = None
         except (FleetManagerError, OSError, ValueError) as error:
             if _draft.get() is None:
                 raise
@@ -692,7 +885,7 @@ def bootstrap_input(product="Fleet"):
             forget_answer(label)
             source = None
         else:
-            save_answer(label, str(path))
+            _save_choice(label, str(path))
             return result
 
 
@@ -704,10 +897,9 @@ def _read_bootstrap(path):
     )
     if (
         original.st_mode & 0o077
-        and ask(
+        and ask_yes_no(
             "Restrict the bootstrap file to its owner (chmod 600)? Type yes",
-            "no",
-        ).lower()
+        )
         == "yes"
     ):
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -766,7 +958,7 @@ def confirm(path, pin, action, *, digest=None, show_review=True):
         display(document)
     print(f"{action}. Review SHA-256: {pin}")
     guide.require(
-        ask("Confirm this exact action? Type yes", "no").lower() == "yes",
+        ask_yes_no("Confirm this exact action? Type yes") == "yes",
         "No approval recorded for this step",
     )
     pinned()
@@ -1156,6 +1348,7 @@ def resume(args, config, *, registry_path=None):
             display(fleet_files)
         options = ([step] if step else []) + (extras if registry_path else [])
         options += ["status", "refresh progress", "exit"]
+        selected = None
         try:
             selected = choose("Choose the next verified installation step", options)
             if selected == "exit":
@@ -1169,6 +1362,10 @@ def resume(args, config, *, registry_path=None):
                     fleet_files = result
         except EOFError:
             break
+        except Back:
+            if selected is None:
+                break
+            print("Back to installation steps. Review the next action before continuing.")
         except FleetManagerError as error:
             print(f"Step incomplete. {error}")
         except (BotoCoreError, ClientError):

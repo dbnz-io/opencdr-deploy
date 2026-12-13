@@ -696,7 +696,7 @@ def test_wizard_does_not_offer_legacy_keys_with_a_workspace_bootstrap(
     choices = {
         "Installation scope": "standalone",
         "Fleet Manager": regional_wizard.INDEPENDENT,
-        "How should these Regions be monitored?": regional_wizard.REGIONAL,
+        regional_wizard.CORE_LAYOUT_PROMPT: regional_wizard.REGIONAL,
     }
     monkeypatch.setattr(guided_wizard, "choose", lambda label, _: choices[label])
     monkeypatch.setattr(guided_wizard, "selected_profile", lambda _: core["profile"])
@@ -736,7 +736,7 @@ def test_wizard_does_not_offer_legacy_keys_with_a_workspace_bootstrap(
     path = tmp_path / "wizard.json"
     answers = {
         "Regions to monitor, separated by commas or spaces (or all-enabled)": REGION,
-        "Core stage": STAGE,
+        guided_wizard.CORE_STAGE_PROMPT: STAGE,
         "Additional exact IAM role ARNs, separated by spaces (optional)": "",
         "New path for the private regional installation plan": str(path),
         "Review the first regional deployment now? Type yes": "no",

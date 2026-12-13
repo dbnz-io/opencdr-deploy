@@ -72,10 +72,10 @@ def _install(tmp_path, monkeypatch, topology, fleet_choice=regional_wizard.INDEP
     menu = {
         "Installation scope": "standalone",
         "Fleet Manager": fleet_choice,
-        "How should these Regions be monitored?": topology,
+        regional_wizard.CORE_LAYOUT_PROMPT: topology,
     }
     prompts = {
-        "Core stage": "operator-pilot",
+        wizard.CORE_STAGE_PROMPT: "operator-pilot",
         "Core home Region": HOME,
         "Regions to monitor, separated by commas or spaces (or all-enabled)": "all-enabled",
         "New path for the private regional installation plan": str(output),
@@ -127,7 +127,7 @@ def _install(tmp_path, monkeypatch, topology, fleet_choice=regional_wizard.INDEP
     return result, guide.read_json(output, result["plan_sha256"], private=True), asks
 
 
-@pytest.mark.parametrize("answer", ["1", "One AWS account", "standalone"])
+@pytest.mark.parametrize("answer", ["1", "One AWS account", "standalone", "one aws account"])
 def test_displayed_scope_labels_keep_the_saved_value(monkeypatch, capsys, answer):
     options = {"standalone": "One AWS account", "organization": "Multiple AWS accounts"}
     monkeypatch.setattr(wizard, "ask", lambda _: answer)
@@ -415,9 +415,12 @@ def test_new_fleet_locally_builds_and_retries_without_reentering_its_scope(
             "test",
             "",
             "1",
+            repository + "-typo",
+            "ues",
+            "/back",
             repository,
             "yes",
-            "1",
+            "retry",
             "",
             "yes",
             "",
@@ -460,6 +463,88 @@ def test_new_fleet_locally_builds_and_retries_without_reentering_its_scope(
     assert "Available Regions" in output
     assert "opencdr-fleet-manager-{stage}" in output
     assert "Packaging timed out" in output
+    assert "Type yes or no" in output
+    assert "Local source build was declined" not in output
+    assert "Back to the Fleet Manager repository directory" in output
+
+
+@pytest.mark.usefixtures("choices", "pinned_release")
+def test_back_crosses_setup_sections_and_preserves_the_draft(tmp_path, monkeypatch, capsys):
+    registry = tmp_path / "registry.json"
+    plan = tmp_path / "plan.json"
+    monkeypatch.setattr(wizard, "selected_profile", lambda _: wizard.ask("Profile"))
+    monkeypatch.setattr(
+        regional_preflight,
+        "check",
+        lambda _p, _a, regions, **_: {"regions": [{"region": regions[0], "state": "available"}]},
+    )
+    answers = iter(
+        [
+            "standalone",
+            "1",
+            PROFILE,
+            "/back",
+            "/back",
+            "/back",
+            "standalone",
+            "1",
+            PROFILE,
+            SECOND,
+            "2",
+            HOME,
+            "two words",
+            "test",
+            "no",
+            "",
+            "",
+            "/exit",
+        ]
+    )
+    prompts = []
+
+    def read(prompt):
+        prompts.append(prompt)
+        return next(answers)
+
+    monkeypatch.setattr("builtins.input", read)
+    assert wizard.start(registry) == {"setup": "paused", "plan": None}
+    assert prompts[:8] == [
+        "Installation scope: ",
+        "Fleet Manager: ",
+        "Profile: ",
+        f"{regional_wizard.CORE_LAYOUT_PROMPT}: ",
+        "Profile: ",
+        "Fleet Manager: ",
+        "Installation scope: ",
+        "Fleet Manager: ",
+    ]
+    output = " ".join(capsys.readouterr().out.split())
+    assert output.count("Back to the previous setup choice.") == 3
+    assert "You'll enter Region codes next." in output
+    assert prompts.count(f"{regional_wizard.CORE_LAYOUT_PROMPT}: ") == 3
+    assert "Core uses the AWS stack name opencdr-{stage}" in output
+    assert prompts.count(f"{wizard.CORE_STAGE_PROMPT}: ") == 2
+
+    answers = iter(["continue setup", str(plan), "no"])
+    prompts.clear()
+    result = wizard.start(registry)
+    assert result["cloud_writes"] is False
+    assert len(prompts) == 3
+    assert guide.read_json(plan)["cohorts"][0]["config"]["core"]["stage"] == "test"
+
+
+def test_optional_fields_explain_their_input_and_skip(tmp_path, monkeypatch, capsys):
+    answers = iter(["arn:aws:iam::123456789012:role/SecurityAutomation", ""])
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+    with Draft.open(tmp_path / "registry.json") as draft, wizard.recording(draft):
+        assert wizard.additional_roles("Extra roles", "Fleet Manager") == [
+            "arn:aws:iam::123456789012:role/SecurityAutomation"
+        ]
+        assert wizard.bootstrap_input("Fleet") == {}
+    output = " ".join(capsys.readouterr().out.split())
+    assert "You can add roles later with a reviewed update" in output
+    assert "Enter the local path to that file" in output
+    assert "Connecting later requires a separately reviewed IAM change" in output
 
 
 def test_bad_release_manifest_keeps_the_source_menu_available(tmp_path, monkeypatch, capsys):
@@ -486,7 +571,7 @@ def test_saved_setup_restores_answers_and_checks_written_plan_before_proceeding(
     choices = {
         "Installation scope": "standalone",
         "Fleet Manager": regional_wizard.INDEPENDENT,
-        "How should these Regions be monitored?": regional_wizard.REGIONAL,
+        regional_wizard.CORE_LAYOUT_PROMPT: regional_wizard.REGIONAL,
         "Continue from where you left off?": "Continue setup",
     }
 
@@ -507,7 +592,7 @@ def test_saved_setup_restores_answers_and_checks_written_plan_before_proceeding(
         calls.append(label)
         if label.startswith("Regions to monitor"):
             return HOME
-        if label == "Core stage":
+        if label == wizard.CORE_STAGE_PROMPT:
             return "test"
         if label == "New path for the private regional installation plan":
             if paused:
@@ -522,7 +607,7 @@ def test_saved_setup_restores_answers_and_checks_written_plan_before_proceeding(
     result = wizard.start(registry)
     assert "Installation scope" not in calls
     assert not any(prompt.startswith("Regions to monitor") for prompt in calls)
-    assert "Core stage" not in calls
+    assert wizard.CORE_STAGE_PROMPT not in calls
     assert result["cloud_writes"] is False
     assert "Saved setup step: Review installation plan." in capsys.readouterr().out
 

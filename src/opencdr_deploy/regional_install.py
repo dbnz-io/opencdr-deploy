@@ -515,6 +515,7 @@ def run_parent(args, registry_path):
         "Choose Check status to see which deployments ocdr can verify."
     )
     while True:
+        selected = None
         try:
             selected = guided_wizard.choose(
                 "Choose a reviewed regional step",
@@ -532,6 +533,10 @@ def run_parent(args, registry_path):
                 _resume_forward(args, plan, routes[selected])
         except EOFError:
             return 0
+        except guided_wizard.Back:
+            if selected is None:
+                return 0
+            print("Back to regional deployment steps. Review the next action before continuing.")
         except REGIONAL_FAILURES as error:
             guided_wizard.display(_failed_state(error))
             print("Keep this Region’s original files. You can choose another reviewed Region.")

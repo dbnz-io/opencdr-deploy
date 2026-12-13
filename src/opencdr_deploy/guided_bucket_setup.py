@@ -259,7 +259,7 @@ def _apply(cfn, session, target, draft, key, operation, change, template, stacks
     wizard.print_wrapped(f"Change set {change['ChangeSetName']} · AWS account {target.account_id}")
     for name, (action, resource) in changes.items():
         wizard.print_wrapped(f"{action} {resource} ({name})")
-    if wizard.ask("Apply these bucket changes? Type yes", "no") != "yes":
+    if wizard.ask_yes_no("Apply these bucket changes? Type yes") != "yes":
         wizard.print_wrapped("The prepared review is saved. Press Enter to revisit it or /exit.")
         return None
     fresh = _review_status(cfn, target, operation)
@@ -344,7 +344,7 @@ def run(profile, account, region, *, stackset, draft, key):
                 "Preparation creates a CloudFormation review for storage only. "
                 "You approve the bucket changes separately from Fleet and Core deployment."
             )
-            if wizard.ask("Prepare the bucket change set? Type yes", "no") != "yes":
+            if wizard.ask_yes_no("Prepare the bucket change set? Type yes") != "yes":
                 return None
         operation = {
             "name": existing or "opencdr-bootstrap-" + uuid.uuid4().hex,
@@ -367,7 +367,7 @@ def run(profile, account, region, *, stackset, draft, key):
         )
         return None
     if not change:
-        if raw and wizard.ask("Retry preparation of the same change set? Type yes", "no") != "yes":
+        if raw and wizard.ask_yes_no("Retry preparation of the same change set? Type yes") != "yes":
             return None
         wizard.heading("Preparing the AWS bucket change set")
         target.upgrade_existing = operation["upgrade"]

@@ -308,6 +308,18 @@ def test_start_keeps_fleet_host_administrator_and_member_targets_separate(
     assert f"Core member accounts: {MEMBER}" in output
     assert f"Core artifact bucket: core-artifacts · AWS account {ADMIN}" in output
     assert "AWS StackSet automatic deployment disabled" in output
+    sections = [
+        "AWS Organization",
+        "StackSet administrator",
+        "AWS organizational units (OUs)",
+        "Future AWS accounts",
+        "Core CloudFormation StackSet",
+        "AWS accounts to deploy Core to",
+    ]
+    section_starts = [output.index(f"\n\n==> {section}\n") for section in sections]
+    assert section_starts == sorted(section_starts)
+    assert "An OU is a group of AWS accounts" in output
+    assert "ou-abcd-12345678" in output
 
 
 def test_single_account_start_only_collects_core_inputs(tmp_path, monkeypatch):
