@@ -332,18 +332,21 @@ def release(part, target=None):
 
     component = "Core" if part == "core" else "Fleet Manager"
     cached_path, cached_pin = saved_answer("release-path"), saved_answer("release-pin")
-    if (
-        cached_path
-        and cached_pin
-        and saved_answer("release-context") == _release_context(part, target)
-    ):
+    context = saved_answer("release-context")
+    if cached_path and cached_pin and context in {None, _release_context(part, target)}:
         try:
             directory, pin, version = _verify_release(part, cached_path, cached_pin)
         except (FleetManagerError, OSError, ValueError):
             print(f"The saved {component} artifact could not be verified. Select its source again.")
         else:
+            if context is None:
+                # Older drafts stored the verified portable release without its setup inputs.
+                if saved_answer("release-source") == "Use a reviewed release directory":
+                    save_answer("artifact-pin", pin)
+                save_answer("release-context", _release_context(part, target))
             for key in _release_inputs():
-                _checkpoint(draft_key(key))
+                if saved_answer(key) is not None:
+                    _checkpoint(draft_key(key))
             print(f"Using verified {component} {version} from {directory}.")
             return directory, pin
 

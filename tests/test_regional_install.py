@@ -561,6 +561,35 @@ def test_bad_release_manifest_keeps_the_source_menu_available(tmp_path, monkeypa
     assert "Unsupported deployment release" in capsys.readouterr().out
 
 
+def test_older_draft_reuses_its_verified_package_and_binds_its_context(tmp_path, monkeypatch):
+    registry = tmp_path / "registry.json"
+    directory, pin = str(tmp_path / "fleet-release"), "a" * 64
+    target = {"profile": PROFILE, "account_id": ACCOUNT, "region": HOME, "stage": "test"}
+    verified = []
+
+    def verify(part, path, digest):
+        verified.append((part, path, digest))
+        return path, digest, "1.2.3"
+
+    monkeypatch.setattr(wizard, "_verify_release", verify)
+    monkeypatch.setattr(wizard.guided_releases, "reviewed_release", lambda *_: None)
+    monkeypatch.setattr(official_releases, "catalogue", dict)
+    with Draft.open(registry) as draft, wizard.recording(draft):
+        wizard.save_answer("release-path", directory)
+        wizard.save_answer("release-pin", pin)
+        wizard.save_answer("release-source", "Build from a local source repository")
+        wizard.save_answer("repository", str(tmp_path / "fleet-source"))
+
+    with Draft.open(registry) as draft, wizard.recording(draft):
+        assert wizard.release("fleet", target) == (directory, pin)
+        assert wizard.saved_answer("release-context")
+        assert verified == [("fleet", directory, pin)]
+        monkeypatch.setattr("builtins.input", lambda _: "/exit")
+        with pytest.raises(EOFError):
+            wizard.release("fleet", {**target, "stage": "another-stage"})
+        assert verified == [("fleet", directory, pin)]
+
+
 @pytest.mark.usefixtures("choices", "pinned_release")
 def test_saved_setup_restores_answers_and_checks_written_plan_before_proceeding(
     tmp_path, monkeypatch, capsys
