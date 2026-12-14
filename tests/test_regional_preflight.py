@@ -1,10 +1,20 @@
 from contextlib import ExitStack
 from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import boto3
 import pytest
+from botocore.exceptions import (
+    ClientError,
+    SSOTokenLoadError,
+    TokenRetrievalError,
+    UnauthorizedSSOTokenError,
+)
 from botocore.stub import Stubber
 
+from opencdr_deploy import cli, regional_install, sso_access, sso_discovery
+from opencdr_deploy import guided_wizard as wizard
 from opencdr_deploy import regional_preflight as preflight
 from opencdr_deploy.fleet_api import FleetManagerError
 
@@ -91,10 +101,154 @@ def aws(monkeypatch):
             assert profile_name == "deployment-profile"
             return fixture
 
-        monkeypatch.setattr(preflight.boto3, "Session", named_session)
+        monkeypatch.setattr(boto3, "Session", named_session)
         yield fixture
         for _, stub in fixture.clients.values():
             stub.assert_no_pending_responses()
+
+
+def _sts_error(code):
+    return ClientError(
+        {"Error": {"Code": code, "Message": "private AWS detail"}}, "GetCallerIdentity"
+    )
+
+
+def _failed_session(error):
+    session = Mock(region_name=EUROPE)
+    session.client.return_value.get_caller_identity.side_effect = error
+    return session
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        UnauthorizedSSOTokenError(),
+        SSOTokenLoadError(error_msg="private AWS detail"),
+        TokenRetrievalError(provider="sso", error_msg="private AWS detail"),
+        _sts_error("ExpiredToken"),
+        _sts_error("ExpiredTokenException"),
+    ],
+)
+def test_expired_sts_sign_in_reaches_wizard_without_trying_other_regions(monkeypatch, error):
+    session = _failed_session(error)
+    monkeypatch.setattr(preflight, "open_session", Mock(return_value=session))
+    with pytest.raises(type(error)) as failure:
+        preflight.discover("deployment-profile", ACCOUNT)
+    assert failure.value is error
+    session.client.assert_called_once_with("sts", region_name=EAST, config=preflight.AWS_CONFIG)
+    assert "private AWS detail" not in str(regional_install._failed_state(error))
+
+
+@pytest.mark.parametrize(
+    "error",
+    [_sts_error("AccessDenied"), TokenRetrievalError(provider="other", error_msg="private")],
+)
+def test_other_sts_failures_keep_region_fallback_and_sanitized_error(monkeypatch, error):
+    session = _failed_session(error)
+    monkeypatch.setattr(preflight, "open_session", Mock(return_value=session))
+    monkeypatch.setattr(wizard, "_refresh_sso", Mock(side_effect=AssertionError))
+    with pytest.raises(FleetManagerError, match="sts:GetCallerIdentity") as failure:
+        regional_install._refresh_preflight("deployment-profile", ACCOUNT, EAST, "member", "pilot")
+    assert "private" not in str(failure.value)
+    assert [item.kwargs["region_name"] for item in session.client.call_args_list] == [EAST, EUROPE]
+
+
+@pytest.fixture
+def sign_in(monkeypatch):
+    sessions = {"team": {"sso_start_url": "https://fixture.awsapps.com/start", "sso_region": EAST}}
+    profiles = {"deployment-profile": {"sso_session": "team"}}
+    config = SimpleNamespace(full_config={"profiles": profiles, "sso_sessions": sessions})
+    monkeypatch.setattr(sso_discovery, "sessions", lambda: sessions)
+    monkeypatch.setattr(sso_access, "get_session", lambda: config)
+    monkeypatch.setattr(wizard, "get_session", lambda: config)
+    monkeypatch.setattr(wizard.shutil, "which", lambda _: "/fixture/aws")
+    consent = Mock(return_value="yes")
+    login = Mock(return_value=SimpleNamespace(returncode=0))
+    monkeypatch.setattr(wizard, "ask_yes_no", consent)
+    monkeypatch.setattr(wizard.subprocess, "run", login)
+    return consent, login
+
+
+@pytest.mark.parametrize("managed", [True, False])
+def test_resume_refreshes_exact_sso_and_reopens_only_the_member_read(
+    monkeypatch, aws, sign_in, managed
+):
+    consent, login = sign_in
+    profile = (
+        sso_access.profile_for("team", ACCOUNT, "Installer") if managed else "deployment-profile"
+    )
+    flag, name = ("--sso-session", "team") if managed else ("--profile", profile)
+    expired = _failed_session(_sts_error("ExpiredToken"))
+    open_session = Mock(side_effect=[expired, aws])
+    monkeypatch.setattr(preflight, "open_session", open_session)
+    aws.caller()
+    aws.inventory([(EAST, "opt-in-not-required")])
+    aws.stack_missing(EAST)
+    aws.event_bus(EAST)
+
+    regional_install._refresh_preflight(profile, ACCOUNT, EAST, "member", "pilot", simulate=False)
+
+    consent.assert_called_once()
+    assert name in consent.call_args.args[0]
+    login.assert_called_once()
+    assert login.call_args.args[0] == ["/fixture/aws", "sso", "login", flag, name]
+    assert open_session.call_args_list == [call(profile_name=profile)] * 2
+    expired.client.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("answer", "exit_code", "reads"), [("no", 0, 1), ("yes", 1, 1), ("yes", 0, 2)]
+)
+def test_resume_decline_login_failure_or_second_expiry_stops_without_reprompt(
+    monkeypatch, sign_in, answer, exit_code, reads
+):
+    consent, login = sign_in
+    consent.return_value = answer
+    login.return_value.returncode = exit_code
+    profile = sso_access.profile_for("team", ACCOUNT, "Installer")
+    opened = Mock(side_effect=SSOTokenLoadError(error_msg="private AWS detail"))
+    monkeypatch.setattr(preflight, "open_session", opened)
+
+    with pytest.raises(FleetManagerError, match="sign-in is still required") as failure:
+        regional_install._refresh_preflight(profile, ACCOUNT, EAST, "member", "pilot")
+
+    assert "private AWS detail" not in str(failure.value)
+    assert "SSO · Installer" in str(failure.value)
+    assert opened.call_args_list == [call(profile_name=profile)] * reads
+    consent.assert_called_once()
+    assert login.call_count == int(answer == "yes")
+
+
+def test_resume_rechecks_the_exact_account_after_sign_in(monkeypatch, aws, sign_in):
+    profile = sso_access.profile_for("team", ACCOUNT, "Installer")
+    expired = _failed_session(_sts_error("ExpiredToken"))
+    monkeypatch.setattr(preflight, "open_session", Mock(side_effect=[expired, aws]))
+    aws.caller(account="999999999999")
+    with pytest.raises(FleetManagerError, match="different account"):
+        regional_install._refresh_preflight(profile, ACCOUNT, EAST, "member", "pilot")
+    consent, login = sign_in
+    consent.assert_called_once()
+    login.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        _sts_error("ExpiredToken"),
+        SSOTokenLoadError(error_msg="private"),
+        _sts_error("UnknownError"),
+        TokenRetrievalError(provider="other", error_msg="private"),
+    ],
+)
+def test_noninteractive_preflight_sanitizes_sign_in_errors(monkeypatch, capsys, sign_in, error):
+    consent, login = sign_in
+    monkeypatch.setattr(preflight, "open_session", Mock(return_value=_failed_session(error)))
+    args = ["install", "preflight", "--profile", "deployment-profile"]
+    assert cli.main([*args, "--account-id", ACCOUNT, "--region", EAST]) == 1
+    captured = capsys.readouterr()
+    assert not captured.out and "ERROR" in captured.err and "private" not in captured.err
+    consent.assert_not_called()
+    login.assert_not_called()
 
 
 def test_discovery_and_permission_failure_are_per_region(aws):

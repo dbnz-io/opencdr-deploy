@@ -8,7 +8,7 @@ from pathlib import Path
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from . import artifacts
+from . import artifacts, sso_access
 from . import guided_install as guide
 from .fleet_api import FleetManagerError
 
@@ -264,6 +264,7 @@ def receipt_for(args, plan, cohort, *, create):
     child_args = argparse.Namespace(
         plan=child_path,
         plan_sha256=child_pin,
+        approved_member_profiles=dict(cohort["members"]),
         output=None,
         skip_enrollment_handoff=len(plan["cohorts"]) > 1 or bool(plan["excluded"]),
     )
@@ -317,6 +318,13 @@ def forward_target(args, plan, row):
 
 
 def _failed_state(error):
+    from .regional_preflight import sign_in_expired
+
+    if sign_in_expired(error):
+        return {
+            "state": "unavailable",
+            "message": "AWS sign-in is missing or expired. Sign in and retry this check.",
+        }
     if isinstance(error, ClientError):
         detail = error.response.get("Error", {})
         code = detail.get("Code", "")
@@ -362,15 +370,34 @@ def status(args, plan):
 
 
 def _refresh_preflight(profile, account, region, kind, stage, **kwargs):
-    from . import regional_preflight
+    from . import regional_preflight, regional_wizard
 
-    report = regional_preflight.check(profile, account, [region], kind=kind, stage=stage, **kwargs)
+    try:
+        report = regional_wizard._read_with_sso(
+            profile,
+            regional_preflight.check,
+            profile,
+            account,
+            [region],
+            kind=kind,
+            stage=stage,
+            **kwargs,
+        )
+    except (BotoCoreError, ClientError) as error:
+        if not regional_preflight.sign_in_expired(error):
+            raise
+        # Do not let an outer resume handler prompt again or replay the installation.
+        raise FleetManagerError(
+            f"AWS sign-in is still required for {account} · {region} · "
+            f"{sso_access.display_profile(profile)}. Sign in and resume this installation."
+        ) from None
     checks = report.get("regions", [])
     if len(checks) != 1 or checks[0]["state"] != "available":
         row = checks[0] if checks else report
         detail = ", ".join(row.get("missing_permissions", [])) or row.get("message")
         raise FleetManagerError(
-            f"AWS access check for {account} · {region} with profile {profile} is blocked "
+            f"AWS access check for {account} · {region} with profile "
+            f"{sso_access.display_profile(profile)} is blocked "
             f"or unverified. {detail or 'Check profile and Region.'} Other Regions can continue."
         )
 

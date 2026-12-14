@@ -67,7 +67,7 @@ def test_release_connection_can_create_a_verified_delivery_connection(monkeypatc
     from opencdr_deploy.cli import main
 
     observed = []
-    monkeypatch.setattr("opencdr_deploy.core_api.boto3.Session", Mock())
+    monkeypatch.setattr("boto3.Session", Mock())
     monkeypatch.setattr(CoreAPI, "verify", lambda self: observed.append(self.config.copy()))
     connection = tmp_path / "delivery.json"
     assert main(

@@ -133,16 +133,31 @@ Simple mode also accepts numbers or IDs separated by spaces. The management
 account is excluded. Review up to 50 accounts per plan. If the inventory is
 partial, only the verified accounts shown can be selected.
 
-The installer can suggest local SSO and role profiles that match the selected
-accounts. It verifies accepted suggestions with AWS and asks you to choose
-where a match is missing or ambiguous. AWS StackSets deploys with the
-administrator profile. The guided installer also uses a
-[member profile](stacksets-implementation-guidelines.md#member-account-roles)
-in each target account to check access, verify the deployed code, backfill
-events and activate the detection feed. Choosing `skip` excludes that
-account from the deployment. Review the profiles and coverage before
-proceeding. The plan applies to the selected accounts only. Future
-enrollment requires separate review in Fleet Manager.
+### Use one sign-in for multiple accounts
+
+StackSets deploys Core centrally. The installer also needs
+[member permissions](stacksets-implementation-guidelines.md#member-account-roles)
+to check each target, verify the deployed code, backfill events and activate
+detections. With a named AWS CLI v2 IAM Identity Center session you can do
+this without setting up a local profile for each account.
+
+1. Run `ocdr install core`, select your Organization and choose accounts.
+2. Choose **Use AWS SSO** to look up your assigned roles in those accounts.
+   If the installer already found a profile for every account, you can
+   confirm those suggestions together or choose one SSO session instead.
+3. Pick a role when there are several choices. You can choose once for
+   accounts with the same options or choose separately. If the deployment
+   account is also a target, use a different member role there.
+4. Review the accounts and roles and select **Verify these accounts with AWS**.
+   For missing access, select an existing named profile or type `skip` to
+   exclude that account. Check the coverage summary before deployment.
+
+The installer uses temporary credentials with your existing assignments.
+It creates no profiles and grants no new permissions. The plan saves a
+reference to the session, account and role. Sign in again with the same
+session to resume. The AWS CLI and SDK manage their own login cache.
+The plan applies only to selected accounts. Future enrollment requires
+separate review in Fleet Manager.
 
 ## Choose a version
 

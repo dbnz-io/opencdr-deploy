@@ -9,7 +9,14 @@ from uuid import uuid4
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from . import __version__, regional_install, regional_preflight, stackset_deploy
+from . import (
+    __version__,
+    guided_member_sso,
+    regional_install,
+    regional_preflight,
+    sso_access,
+    stackset_deploy,
+)
 from . import guided_install as guide
 from . import guided_wizard as wizard
 from .artifacts import sha256
@@ -390,7 +397,7 @@ def _profile_hints(accounts, profiles):
     return {account: names[0] for account, names in matches.items() if len(names) == 1}
 
 
-def _member_profile(account, profiles, seed, hint):
+def _member_profile(account, profiles, seed, hint, *, admin=None):
     key = f"member-profile/{account}"
     while True:
         if not hint and wizard.saved_answer(key) is None:
@@ -402,19 +409,45 @@ def _member_profile(account, profiles, seed, hint):
         if profile == "skip":
             return None
         try:
-            guide.own_session({"profile": profile, "account_id": account, "region": seed})
-        except regional_install.REGIONAL_FAILURES as error:
-            if wizard._refresh_sso(profile, error):
-                continue
+            member = _read_with_sso(
+                profile,
+                guide.own_session,
+                {"profile": profile, "account_id": account, "region": seed},
+            )
+            if admin and account == admin["account_id"]:
+                # Activation requires a different principal in the administrator account.
+                operator = _read_with_sso(admin["profile"], guide.own_session, admin)
+
+                def principal(session):
+                    identity = aws_client(session, "sts").get_caller_identity()
+                    return identity.get("UserId", "").split(":", 1)[0]
+
+                member_id, admin_id = principal(member), principal(operator)
+                if (
+                    profile == admin["profile"]
+                    or not member_id
+                    or not admin_id
+                    or member_id == admin_id
+                ):
+                    wizard.print_wrapped(
+                        "Core in the administrator account requires a separate member role.",
+                        color="33",
+                    )
+                    raise FleetManagerError("Independent member role required")
+        except regional_install.REGIONAL_FAILURES:
             wizard.print_wrapped(
-                f"Could not verify {profile} for {account}. Check AWS sign-in "
-                "and select a profile for this account.",
+                f"Could not verify {sso_access.display_profile(profile)} for {account}. "
+                "Check AWS sign-in and select a profile for this account.",
                 color="33",
             )
             wizard.forget_answer(key)
             hint = None
         else:
-            wizard.print_wrapped(f"Verified {account} · {profile}", color="32")
+            if sso_access.is_managed(profile):
+                wizard.save_answer(key, profile)
+            wizard.print_wrapped(
+                f"Verified {account} · {sso_access.display_profile(profile)}", color="32"
+            )
             return profile
 
 
@@ -467,33 +500,51 @@ def _profiles_and_parents(core, org, profiles, seed, reader, *, streamlined=Fals
         wizard.heading("Core verification and activation")
         wizard.print_wrapped(
             "StackSets deploys Core using the administrator profile. For each selected account, "
-            "ocdr uses a member profile to check access, verify the deployed code, backfill "
+            "ocdr uses your assigned role to check access, verify the deployed code, backfill "
             "events and activate detections."
         )
         wizard.print_wrapped(
-            "Use an existing SSO or role profile for each account. "
+            "Use one AWS SSO session or existing profiles. "
             "Skipping an account excludes it from this deployment.",
             color="33",
         )
         pending = [a for a in parent_by_account if not wizard.saved_answer(f"member-profile/{a}")]
         hints = _profile_hints(pending, profiles) if pending else {}
-        if hints:
+        assigned = None
+        if core["account_id"] in pending:
+            wizard.print_wrapped(
+                f"{core['account_id']} is also the StackSets administrator. "
+                "Choose a different role for Core in this account.",
+                color="33",
+            )
+            if hints.get(core["account_id"]) == core["profile"]:
+                del hints[core["account_id"]]
+        if len(hints) < len(pending):
+            assigned = guided_member_sso.choose(pending, core["profile"], hints)
+        if assigned is not None:
+            hints = assigned
+        elif hints:
             wizard.heading("Suggested AWS profiles")
             for account, profile in hints.items():
                 wizard.print_wrapped(f"{account} · {profile}")
             digest = sha256(guide.encode(hints))
             choices = ["Verify suggested profiles with AWS", "Select profiles manually"]
+            shared = "Choose one AWS SSO session instead"
+            if len(hints) == len(pending) and guided_member_sso.can_offer_session():
+                choices.append(shared)
             action = wizard.saved(
                 f"member-suggestions/{digest}",
                 lambda: wizard.choose("Member access", choices),
                 lambda answer: answer in choices,
             )
-            if action != choices[0]:
+            if action == shared:
+                hints = guided_member_sso.choose(pending, core["profile"], hints) or {}
+            elif action != choices[0]:
                 hints = {}
 
     for account in parent_by_account:
         if streamlined:
-            profile = _member_profile(account, profiles, seed, hints.get(account))
+            profile = _member_profile(account, profiles, seed, hints.get(account), admin=core)
         else:
             print(f"Choose a profile to install and activate Core in {account}, or enter skip.")
             profile = wizard.saved(

@@ -8,7 +8,6 @@ import uuid
 from importlib.resources import files
 from pathlib import Path
 
-import boto3
 import yaml
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
@@ -16,6 +15,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from . import deployment_template
 from . import guided_install as guide
 from .fleet_api import FleetManagerError
+from .sso_access import open_session
 
 SCHEMA = "opencdr.regional-forwarding/v1"
 CONFIG = Config(
@@ -128,7 +128,7 @@ def _scope(target):
 
 def _aws(scope):
     home_region, source_region = scope["home_region"], scope["source_region"]
-    session = boto3.Session(profile_name=scope["profile"], region_name=home_region)
+    session = open_session(profile_name=scope["profile"], region_name=home_region)
     sts = session.client("sts", config=CONFIG)
     caller = _aws_call("sts:GetCallerIdentity", sts.get_caller_identity)
     account = scope["account_id"]

@@ -10,13 +10,13 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 from .artifacts import load_release, sha256
 from .deployment_template import digest, materialize
 from .fleet_api import FleetManagerError
+from .sso_access import open_session
 from .storage_bindings import METADATA_KEY
 
 SCHEMA = "opencdr.stackset-deployment-plan/v1"
@@ -190,7 +190,7 @@ def client_request(scope, stack=None):
 
 
 def client_session(profile, scope, session):
-    session = session or boto3.Session(profile_name=profile, region_name=scope["region"])
+    session = session or open_session(profile_name=profile, region_name=scope["region"])
     identity = session.client("sts", config=CONFIG).get_caller_identity()
     caller = identity.get("Arn", "").split(":", 5)
     require(

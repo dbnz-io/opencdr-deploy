@@ -1,6 +1,7 @@
 import json
 from unittest.mock import Mock
 
+import boto3
 import pytest
 from botocore.exceptions import ClientError, EndpointConnectionError
 
@@ -63,7 +64,7 @@ def native(monkeypatch):
         ("iam", None): iam,
     }[(service, region_name)]
     factory = Mock(return_value=session)
-    monkeypatch.setattr(forwarding.boto3, "Session", factory)
+    monkeypatch.setattr(boto3, "Session", factory)
     sts.get_caller_identity.return_value = {
         "Account": ACCOUNT,
         "Arn": f"arn:aws:sts::{ACCOUNT}:assumed-role/deployment/test",
@@ -372,7 +373,7 @@ def test_regional_cli_continues_to_available_forwarder_after_blocked_source(
     denied_cfn.describe_stacks.side_effect = errors(
         "ValidationError", "DescribeStacks", denied_name
     )
-    client = forwarding.boto3.Session.return_value.client
+    client = boto3.Session.return_value.client
     original_client = client.side_effect
 
     def aws_client(service, region_name=None, **kwargs):

@@ -1123,7 +1123,7 @@ def test_organization_parent_lookup_reopens_verified_reader_after_login(monkeypa
         return SimpleNamespace(client=lambda *_a, **_kw: SimpleNamespace(list_parents=list_parents))
 
     monkeypatch.setattr(guide, "own_session", verified)
-    monkeypatch.setattr(regional_wizard, "_member_profile", lambda *_: "member")
+    monkeypatch.setattr(regional_wizard, "_member_profile", lambda *_, **_kw: "member")
     assert regional_wizard._profiles_and_parents(
         reader, org, [], HOME, reader, streamlined=True
     ) == ({member: "member"}, {member: unit})
@@ -1131,18 +1131,60 @@ def test_organization_parent_lookup_reopens_verified_reader_after_login(monkeypa
     assert fixture.events == [("login", (AWS, "sso", "login", "--profile", PROFILE))]
 
 
+@pytest.mark.parametrize("access", ["named-profiles", "shared-sso", "sso-over-named"])
 @pytest.mark.usefixtures("choices", "fleet")
-def test_fleet_to_two_core_members_needs_five_choices_before_review(
-    tmp_path, monkeypatch, request, capsys
+def test_fleet_to_two_core_members_reviews_account_access_together(
+    tmp_path, monkeypatch, request, capsys, access
 ):
     from opencdr_deploy import guided_scope
+
+    sso = access != "named-profiles"
+    has_profiles = access != "shared-sso"
 
     source, _, _, _ = request.getfixturevalue("fleet")
     binding = guide.reuse_fleet_target(source, PROFILE)
     registry = tmp_path / "registry.json"
     members = {"222222222222": "production", "333333333333": "research"}
     unit = "ou-abcd-12345678"
-    profiles = [PROFILE, *members.values()]
+    profiles = [PROFILE, *members.values()] if has_profiles else [PROFILE]
+    expected_members = members
+    reads = []
+    verified = {}
+    local = SimpleNamespace(
+        full_config={
+            "profiles": {
+                profile: {"sso_account_id": account} for account, profile in members.items()
+            }
+            if has_profiles
+            else {PROFILE: {}}
+        }
+    )
+    monkeypatch.setattr(wizard, "get_session", lambda: local)
+    if sso:
+        from opencdr_deploy import guided_member_sso, sso_access, sso_discovery
+
+        settings = {"sso_start_url": "https://team.awsapps.com/start", "sso_region": HOME}
+        sessions = {"team": settings}
+        local.full_config["sso_sessions"] = sessions
+        monkeypatch.setattr(sso_access, "get_session", lambda: local)
+        monkeypatch.setattr(sso_discovery, "sessions", lambda: sessions)
+        monkeypatch.setattr(guided_member_sso, "available_sessions", lambda: sessions)
+
+        def assigned_roles(name, accounts, *, expected):
+            assert name == "team" and expected == settings
+            reads.append(sorted(accounts))
+            return {account: ["CoreOperator"] for account in accounts}
+
+        monkeypatch.setattr(sso_discovery, "roles", assigned_roles)
+        expected_members = {
+            account: sso_access.profile_for("team", account, "CoreOperator") for account in members
+        }
+
+    monkeypatch.setattr(
+        wizard,
+        "selected_profile",
+        lambda *_: pytest.fail("No per-account profile prompt expected"),
+    )
     org = SimpleNamespace(
         describe_organization=lambda: {
             "Organization": {"Id": "o-abcdefghij", "MasterAccountId": "444444444444"}
@@ -1152,21 +1194,16 @@ def test_fleet_to_two_core_members_needs_five_choices_before_review(
     session = SimpleNamespace(region_name=HOME, client=lambda *_, **__: org)
     monkeypatch.setattr(guide, "inspect_local", lambda _: {"profiles": profiles})
     monkeypatch.setattr(regional_wizard, "_installed_fleet", lambda *_: binding)
-    monkeypatch.setattr(guide, "own_session", lambda *_: session)
+
+    def own_session(target):
+        if target["account_id"] in members:
+            verified[target["account_id"]] = target["profile"]
+        return session
+
+    monkeypatch.setattr(guide, "own_session", own_session)
     monkeypatch.setattr(regional_wizard, "aws_client", lambda *_: org)
     monkeypatch.setattr(guided_scope, "_delegated_read", lambda *_: True)
     monkeypatch.setattr(wizard, "org_units", lambda *_: ({unit: "Workloads"}, True))
-    monkeypatch.setattr(
-        wizard,
-        "get_session",
-        lambda: SimpleNamespace(
-            full_config={
-                "profiles": {
-                    profile: {"sso_account_id": account} for account, profile in members.items()
-                }
-            }
-        ),
-    )
 
     def discover(**kwargs):
         kwargs["display_names"].update(members)
@@ -1190,6 +1227,8 @@ def test_fleet_to_two_core_members_needs_five_choices_before_review(
             ("Deployment account", "1"),
             ("Regions to monitor", ""),
             ("Accounts to monitor", "1 2"),
+            *([("Member access", "3")] if access == "sso-over-named" else []),
+            *([("Find account access", "1")] if sso else []),
             ("Member access", "1"),
         ]
     )
@@ -1203,7 +1242,8 @@ def test_fleet_to_two_core_members_needs_five_choices_before_review(
         assert path == registry and args.guided
         _, parent = regional_install.open_parent(args)
         [row] = parent["cohorts"]
-        assert row["members"] == members
+        assert row["members"] == expected_members == verified
+        assert reads == ([sorted(members)] if sso else [])
         assert row["config"]["fleet"]["stack_id"] == binding["stack_id"]
         details = row["config"]["organization"]
         assert details["target_account_ids"] == sorted(members)

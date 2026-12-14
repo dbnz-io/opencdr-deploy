@@ -2,6 +2,8 @@
 
 ## 0.13.0 (unreleased)
 
+- Verify Core member accounts with one named AWS SSO session. Review assigned
+  roles together and resume with the approved access without creating profiles.
 - Separate retained storage from Fleet Manager and Core installations in
   `ocdr list`. Use aligned columns or compact rows for narrow terminals.
 - Connect compatible Fleet v0.2.0 installations to the Control Plane through

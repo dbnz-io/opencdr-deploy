@@ -5,11 +5,11 @@ import re
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
-import boto3
 from botocore.auth import SigV4Auth
 from botocore.awsrequest import AWSRequest
 
 from .fleet_api import FleetManagerError, endpoint, open_request, relative_path
+from .sso_access import open_session
 
 
 class CoreAPI:
@@ -33,7 +33,7 @@ class CoreAPI:
             "administrator",
         }:
             raise FleetManagerError("Invalid Core management access")
-        self.session = session or boto3.Session(
+        self.session = session or open_session(
             profile_name=config.get("aws_profile"), region_name=self.region
         )
 

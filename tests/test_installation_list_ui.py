@@ -107,3 +107,9 @@ def test_color_hierarchy_respects_no_color(render, monkeypatch):
     monkeypatch.setenv("NO_COLOR", "1")
     plain = render(FLEET, DATA)
     assert "\x1b" not in plain and FLEET.name in plain and DATA.name in plain
+
+
+def test_core_sso_inventory_shows_the_role_without_resolving_credentials(render):
+    alias = f"ocdr-sso-{CORE.account_id}-{'a' * 32}-{b'CoreAccess'.hex()}"
+    text = render(replace(CORE, profile=alias))
+    assert "SSO · CoreAccess" in text and alias not in text

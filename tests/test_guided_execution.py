@@ -292,6 +292,98 @@ def test_guided_organization_continues_other_members_and_separates_collection(
     assert "Core installation complete" not in out
 
 
+@pytest.fixture
+def approved_member(approved, tmp_path, monkeypatch):
+    from test_guided_install import MEMBER_ACCOUNT, organization
+
+    from opencdr_deploy import sso_access, sso_discovery
+
+    sessions = {"team": {"sso_start_url": "https://team.awsapps.com/start", "sso_region": REGION}}
+    sdk = Namespace(full_config={"profiles": {}, "sso_sessions": sessions})
+    monkeypatch.setattr(sso_discovery, "sessions", lambda: sessions)
+    monkeypatch.setattr(sso_access, "get_session", lambda: sdk)
+    profile = sso_access.profile_for("team", MEMBER_ACCOUNT, "CoreOperator")
+    other = sso_access.profile_for("team", MEMBER_ACCOUNT, "OtherRole")
+    saved = regional.write_plan(
+        tmp_path / "org.plan.json",
+        topology="regional",
+        requested=[REGION],
+        cohorts=[
+            {
+                "config": organization(tmp_path),
+                "region": REGION,
+                "members": {MEMBER_ACCOUNT: profile},
+            }
+        ],
+        forwarding=[],
+        excluded=[],
+    )
+    approved.plan, approved.plan_sha256 = Path(saved["plan"]), saved["plan_sha256"]
+    return approved, MEMBER_ACCOUNT, profile, other
+
+
+def test_same_account_role_swap_after_stackset_check_blocks_member_steps(
+    approved_member, monkeypatch
+):
+    approved, account, original, other = approved_member
+
+    def deploy(child, config):
+        # The regional receipt has already been checked. Simulate a change while AWS deploys.
+        binding = guide.companion(child.plan, "member", f"{account}.profile.json")
+        reference = guide.read_json(binding, private=True)
+        assert reference["profile"] == original
+        binding.write_bytes(guide.encode({**reference, "profile": other}))
+        receipt = guide.companion(child.plan, "core", "stackset-receipt.json")
+        guide.private_write(receipt, {"member": account})
+
+    monkeypatch.setattr(execution, "_deploy", deploy)
+    monkeypatch.setattr(execution, "_backfill", disallow_session)
+    monkeypatch.setattr(wizard, "completed_status", disallow_session)
+    monkeypatch.setattr(wizard, "members_step", disallow_session)
+    assert regional.run_parent(approved, None) == 1
+    (row,) = approved.install_summary["targets"]
+    assert row["deployment"] == "verified"
+    assert row["detection"] == row["fleet_registration"] == "unverified"
+
+
+@pytest.mark.parametrize("drift", ["role", "account", "pin", "permissions", "missing"])
+def test_reopened_regional_child_rechecks_member_binding(approved_member, drift):
+    approved, account, original, other = approved_member
+    _, plan = regional.open_parent(approved)
+    cohort = plan["cohorts"][0]
+    child, _ = regional.checked_cohort(approved, plan, cohort)
+    receipt = guide.companion(child.plan, "core", "stackset-receipt.json")
+    guide.private_write(receipt, {"member": account})
+    child, config = regional.receipt_for(approved, plan, cohort, create=False)
+    assert wizard.member_fields(child, config, account)["profile"] == original
+    binding = guide.companion(child.plan, "member", f"{account}.profile.json")
+    if drift == "permissions":
+        binding.chmod(0o644)
+    elif drift == "missing":
+        binding.unlink()
+    else:
+        changes = {
+            "role": {"profile": other},
+            "account": {"account_id": ACCOUNT},
+            "pin": {"plan_sha256": "0" * 64},
+        }
+        binding.write_bytes(guide.encode({**guide.read_json(binding), **changes[drift]}))
+    with pytest.raises(FleetManagerError):
+        wizard.member_fields(child, config, account)
+
+
+def test_standalone_child_cannot_override_reviewed_profile(approved):
+    _, plan = regional.open_parent(approved)
+    child, config = regional.checked_cohort(approved, plan, plan["cohorts"][0])
+    assert wizard.member_fields(child, config, ACCOUNT)["profile"] == "core"
+    guide.private_write(
+        guide.companion(child.plan, "member", f"{ACCOUNT}.profile.json"),
+        {"account_id": ACCOUNT, "plan_sha256": child.plan_sha256, "profile": "different-role"},
+    )
+    with pytest.raises(FleetManagerError, match="original regional plan"):
+        wizard.member_fields(child, config, ACCOUNT)
+
+
 def test_scope_drift_between_members_blocks_registration_before_any_approval(approved, monkeypatch):
     wrong = guide.companion(approved.plan, "member", f"{ACCOUNT}.registration.json")
     guide.private_write(

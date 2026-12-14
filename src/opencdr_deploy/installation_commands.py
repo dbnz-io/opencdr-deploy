@@ -6,7 +6,7 @@ import hashlib
 import sys
 from pathlib import Path
 
-from . import cli, retained_fleet
+from . import cli, retained_fleet, sso_access
 from . import guided_install as guide
 from . import guided_wizard as wizard
 from . import installation_inventory as inventory
@@ -64,7 +64,7 @@ def _summary(row):
     label = "Fleet data only" if row.source == "retained" else row.part.title()
     return (
         f"{label} · {row.account_id or 'account unknown'} · {row.region} · "
-        f"{row.profile or 'profile unknown'} · {row.stage} · {row.name}"
+        f"{sso_access.display_profile(row.profile) or 'profile unknown'} · {row.stage} · {row.name}"
     )
 
 

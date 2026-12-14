@@ -16,13 +16,7 @@ from hashlib import sha256
 from pathlib import Path
 
 import boto3
-from botocore.exceptions import (
-    BotoCoreError,
-    ClientError,
-    SSOTokenLoadError,
-    TokenRetrievalError,
-    UnauthorizedSSOTokenError,
-)
+from botocore.exceptions import BotoCoreError, ClientError
 from botocore.session import get_session
 
 from . import (
@@ -32,6 +26,8 @@ from . import (
     guided_organization,
     guided_registration,
     guided_releases,
+    regional_preflight,
+    sso_access,
     stackset_deploy,
     terminal_ui,
 )
@@ -650,21 +646,31 @@ def _sso_source_profile(profile):
 
 
 def _refresh_sso(profile, error):
-    if isinstance(error, ClientError):
-        expired = error.response.get("Error", {}).get("Code") in {
-            "ExpiredToken",
-            "ExpiredTokenException",
-        }
-    else:
-        expired = isinstance(error, (SSOTokenLoadError, UnauthorizedSSOTokenError)) or (
-            isinstance(error, TokenRetrievalError) and error.kwargs.get("provider") == "sso"
-        )
-    if not expired or not (source := _sso_source_profile(profile)):
+    if not regional_preflight.sign_in_expired(error):
         return False
+    if sso_access.is_managed(profile):
+        try:
+            name = sso_access.session_name(profile)
+        except (FleetManagerError, BotoCoreError):
+            return False
+        return login_sso_session(name)
+    if not (source := _sso_source_profile(profile)):
+        return False
+    return _login_sso("--profile", source, f"profile {profile}")
 
+
+def login_sso_session(name):
+    return _login_sso("--sso-session", name, "the selected accounts")
+
+
+def _login_sso(flag, source, retry):
+    label = f"profile {source}" if flag == "--profile" else f"session {source}"
     heading("AWS sign-in required")
-    print_wrapped(f"The AWS SSO session for profile {source} is missing or expired.")
-    arguments = ["sso", "login", "--profile", source]
+    if flag == "--sso-session":
+        print_wrapped(f"AWS SSO session {source} is missing or expired.")
+    else:
+        print_wrapped(f"The AWS SSO session for {label} is missing or expired.")
+    arguments = ["sso", "login", flag, source]
     aws = shutil.which("aws")
     if not aws:
         print_wrapped(
@@ -674,12 +680,15 @@ def _refresh_sso(profile, error):
         return False
     print_wrapped(
         f"The AWS CLI opens the sign-in flow. After you complete it, "
-        f"OpenCDR checks profile {profile} again in this terminal."
+        f"OpenCDR checks {retry} again in this terminal."
     )
-    if ask_yes_no(f"Open AWS sign-in for profile {source} now? Type yes") != "yes":
+    if ask_yes_no(f"Open AWS sign-in for {label} now? Type yes") != "yes":
         return False
     try:
-        result = subprocess.run([aws, *arguments], check=False)
+        options = {}
+        if flag == "--sso-session":
+            options["env"] = {**os.environ, "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS": "true"}
+        result = subprocess.run([aws, *arguments], check=False, **options)
     except OSError:
         print_wrapped("Could not start the AWS CLI. Check that AWS CLI v2 is available.")
         return False
@@ -1655,8 +1664,9 @@ def existing_pin(path):
 
 def member_fields(args, config, account):
     path = guide.companion(args.plan, "member", f"{account}.profile.json")
+    approved = getattr(args, "approved_member_profiles", None)
     if path.exists():
-        reference = guide.read_json(path)
+        reference = guide.read_json(path, private=True)
         guide.require(
             reference.get("plan_sha256") == args.plan_sha256
             and reference.get("account_id") == account
@@ -1667,7 +1677,13 @@ def member_fields(args, config, account):
     elif config["mode"] == "standalone":
         profile = config["core"]["profile"]
     else:
+        guide.require(approved is None, f"Restore the reviewed member profile for {account}.")
         return None
+    if approved is not None:
+        guide.require(
+            approved.get(account) == profile,
+            "The member profile differs from the original regional plan",
+        )
     fields = {
         "profile": profile,
         "target_account_id": account,

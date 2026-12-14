@@ -3,7 +3,7 @@
 from collections import Counter
 
 from . import guided_install as guide
-from . import terminal_ui
+from . import sso_access, terminal_ui
 
 
 def _line(text, *, warning=False):
@@ -13,7 +13,8 @@ def _line(text, *, warning=False):
 
 
 def _location(target):
-    parts = [target.get(key) for key in ("account_id", "region", "stage", "profile")]
+    parts = [target.get(key) for key in ("account_id", "region", "stage")]
+    parts.append(sso_access.display_profile(target.get("profile")))
     _line(" · ".join(item for item in parts if item))
 
 

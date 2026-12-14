@@ -19,6 +19,7 @@ from . import (
     fleet_installation,
     guided_registration,
     regional_install,
+    sso_access,
     terminal_ui,
 )
 from . import guided_install as guide
@@ -478,7 +479,7 @@ def _list_row(record):
         for value in (
             record.account_id or "unknown",
             record.region,
-            record.profile or "unknown",
+            sso_access.display_profile(record.profile) or "unknown",
             record.stage,
             _EVIDENCE[record.status],
         )

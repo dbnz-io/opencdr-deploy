@@ -5,11 +5,17 @@ from __future__ import annotations
 import re
 from datetime import UTC, datetime
 
-import boto3
 from botocore.config import Config
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import (
+    BotoCoreError,
+    ClientError,
+    SSOTokenLoadError,
+    TokenRetrievalError,
+    UnauthorizedSSOTokenError,
+)
 
 from .fleet_api import FleetManagerError
+from .sso_access import open_session
 
 SCHEMA = "opencdr.regional-preflight/v1"
 AWS_CONFIG = Config(
@@ -87,6 +93,18 @@ def _client(session, service, region):
     return session.client(service, region_name=region, config=AWS_CONFIG)
 
 
+def sign_in_expired(error):
+    """Recognize expired sign-in separately from a regional STS or permissions failure."""
+    if isinstance(error, ClientError):
+        return error.response.get("Error", {}).get("Code") in (
+            "ExpiredToken",
+            "ExpiredTokenException",
+        )
+    return isinstance(error, (SSOTokenLoadError, UnauthorizedSSOTokenError)) or (
+        isinstance(error, TokenRetrievalError) and error.kwargs.get("provider") == "sso"
+    )
+
+
 def _identity(profile, account_id, seed_region, fallback_regions=()):
     if (
         not _matches(PROFILE, profile)
@@ -99,8 +117,10 @@ def _identity(profile, account_id, seed_region, fallback_regions=()):
         "Check the selected profile, its sign-in and its seed Region."
     )
     try:
-        session = boto3.Session(profile_name=profile)
+        session = open_session(profile_name=profile)
     except (BotoCoreError, ClientError) as exc:
+        if sign_in_expired(exc):
+            raise
         raise FleetManagerError(message) from exc
     seeds = tuple(
         dict.fromkeys(
@@ -112,7 +132,9 @@ def _identity(profile, account_id, seed_region, fallback_regions=()):
     for active_seed in seeds:
         try:
             identity = _client(session, "sts", active_seed).get_caller_identity()
-        except (BotoCoreError, ClientError):
+        except (BotoCoreError, ClientError) as exc:
+            if sign_in_expired(exc):
+                raise
             continue
         break
     else:

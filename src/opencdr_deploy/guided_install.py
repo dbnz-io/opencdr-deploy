@@ -21,6 +21,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from . import artifacts, deployment_template, stackset_deploy
 from .fleet_api import FleetManagerError, aws_client, verify_account
+from .sso_access import open_session
 
 PLAN_SCHEMA = "opencdr.install-plan/v1"
 REVIEW_SCHEMA = "opencdr.install-review/v1"
@@ -487,7 +488,7 @@ def read_plan(path, expected):
 
 
 def own_session(target):
-    session = boto3.Session(profile_name=target["profile"], region_name=target["region"])
+    session = open_session(profile_name=target["profile"], region_name=target["region"])
     verify_account(session, target["account_id"])
     return session
 

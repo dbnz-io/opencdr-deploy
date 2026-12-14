@@ -123,8 +123,7 @@ def configure_provider(env, monkeypatch):
     env.s3.get_object.side_effect = get
     env.admin_cfn.list_stack_instances.return_value = {"Summaries": [env.instance]}
     monkeypatch.setattr(
-        upgrade.boto3,
-        "Session",
+        "boto3.Session",
         lambda profile_name, region_name: (
             env.session if profile_name == env.args.profile else env.admin
         ),

@@ -389,7 +389,7 @@ def test_guided_stackset_concurrency_is_reviewed_and_bounded(tmp_path, monkeypat
     }
     roles = {key: f"arn:aws:iam::{ADMIN}:role/{key}" for key in guide.FLEET_READ_ROLES}
     monkeypatch.setattr(guide, "fleet_verified", lambda *_: roles)
-    monkeypatch.setattr(deploy.boto3, "Session", lambda **_: aws.session)
+    monkeypatch.setattr("boto3.Session", lambda **_: aws.session)
     args = SimpleNamespace(part="core", plan=tmp_path / "plan.json", plan_sha256="a" * 64)
     result = guide.prepare(args, config)
     args.review_sha256 = result["review_sha256"]

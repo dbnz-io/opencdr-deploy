@@ -7,13 +7,13 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
 
-import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
 from . import detection_activation as activation
 from . import stackset_deploy as deploy
 from .artifacts import sha256
 from .fleet_api import FleetManagerError
+from .sso_access import open_session
 from .stackset_activation import (
     STACK_ID,
     MemberRuntime,
@@ -166,7 +166,7 @@ def _members(plan, admin_profile, admin_session, current, profiles, *, reviewing
             and detail.get("ParameterOverrides", []) == [],
             "Member instance no longer matches the prior exact StackSet deployment",
         )
-        session = boto3.Session(profile_name=profile, region_name=scope["region"])
+        session = open_session(profile_name=profile, region_name=scope["region"])
         actor = caller_identity(session, account, scope["region"])
         actor_id = principal(actor)
         require(
@@ -518,7 +518,7 @@ def backfill(args):
     require("member_barrier" in deployment.plan, "Use the original guarded update plan")
     scope = deployment.scope
     stack_id = deployment.member_arn(args.target_account_id, scope["region"])
-    session = boto3.Session(profile_name=args.member_profile, region_name=scope["region"])
+    session = open_session(profile_name=args.member_profile, region_name=scope["region"])
     context = verify_activation(
         refs=refs,
         directory=args.directory,

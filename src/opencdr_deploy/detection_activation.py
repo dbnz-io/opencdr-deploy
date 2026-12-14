@@ -13,11 +13,11 @@ import re
 from datetime import UTC, datetime
 from pathlib import Path
 
-import boto3
 from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
 from botocore.exceptions import ClientError
 
 from .fleet_api import FleetManagerError, aws_client, verify_account
+from .sso_access import open_session
 
 SCHEMA = "opencdr.detection-activation/1"
 DRAIN_SECONDS = 960  # Standard event functions only; managed/durable execution is excluded.
@@ -793,7 +793,7 @@ def configure_parser(actions):
 
 
 def run(args):
-    session = boto3.Session(profile_name=args.profile, region_name=args.region)
+    session = open_session(profile_name=args.profile, region_name=args.region)
     verify_account(session, args.account_id)
     result = plan(args, session) if args.activation_command == "plan" else apply(args, session)
     print(json.dumps(result, indent=2))
