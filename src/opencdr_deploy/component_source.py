@@ -62,8 +62,8 @@ _TAGS = {
             "371999f5217bebcc656f596ac614da845b289608",
             "e6d639f733145141612972f784af4ac0036ce687258a71eb4aa3280c5125caf5",
             warning=(
-                "Hosted Control Plane connection and StackSet operation reporting "
-                "require a newer Fleet release."
+                "Hosted Control Plane access uses a separate connection stack after observer "
+                "verification. StackSet operation reporting requires a newer Fleet release."
             ),
         ),
         "v0.1.1": _Tag("e139272ec2d789bf050049ec5ff661127aa3b7ac", blocked=_FLEET_BLOCK),

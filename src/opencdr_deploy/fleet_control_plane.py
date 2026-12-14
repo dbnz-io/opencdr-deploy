@@ -340,8 +340,22 @@ def _review(cfn, stack, scope, attempt, arn):
     return {"attempt": attempt, "change_set_arn": arn, "changes": changes}
 
 
+def _companion(args, config, session, cfn, stack, scope, template):
+    native_keys = {
+        "Parameters": {BOOTSTRAP, EXTERNAL},
+        "Conditions": {CONDITION},
+        "Resources": {ROLE, SECRET},
+        "Outputs": {OUTPUT},
+    }
+    if any(names & template.get(section, {}).keys() for section, names in native_keys.items()):
+        return None
+    from .fleet_workspace_companion import Companion
+
+    return Companion(args, config, session, cfn, stack, scope, template)
+
+
 def status(args, config):
-    _, cfn, stack, scope = _live(args, config)
+    session, cfn, stack, scope = _live(args, config)
     attempt = _attempt(args, scope)
     applied = _read(args, "apply-started")
     current = stack.get("StackStatus")
@@ -354,14 +368,23 @@ def status(args, config):
         return {"state": "blocked", "message": f"The Fleet stack is {current or 'unavailable'}."}
 
     template = _live_template(cfn, stack, scope)
+    companion = _companion(args, config, session, cfn, stack, scope, template)
+    if companion is not None:
+        return companion.status()
+    _require_observer_template(template, config["fleet"]["stage"])
     if OUTPUT in _outputs(stack):
-        _require_observer_template(template, config["fleet"]["stage"])
         return {"state": "ready-to-export"}
     if guide.PLATFORM_FIELDS & config["fleet"].keys():
         return {"state": "blocked", "message": "The planned Fleet workspace connection is absent."}
     if not _blank(stack):
-        return {"state": "blocked", "message": "The Fleet workspace configuration is incomplete."}
-    _require_observer_template(template, config["fleet"]["stage"])
+        return {
+            "state": "blocked",
+            "message": (
+                "The Fleet stack has workspace parameters but no verified connection secret. "
+                "Check the original workspace change in CloudFormation before retrying. "
+                "Console connection JSON becomes available after AWS verifies the role and secret."
+            ),
+        }
 
     if attempt is None:
         return {"state": "ready-to-configure"}
@@ -415,13 +438,16 @@ def prepare(args, config, workspace_input):
     )
     bootstrap, external = workspace["bootstrap_role_arn"], workspace["external_id"]
     session, cfn, stack, scope = _live(args, config)
+    guide.require(stack.get("StackStatus") in STABLE, "Verify the deployed Fleet first.")
+    template = _live_template(cfn, stack, scope)
+    companion = _companion(args, config, session, cfn, stack, scope, template)
+    if companion is not None:
+        return companion.prepare(bootstrap, external)
     guide.require(
-        stack.get("StackStatus") in STABLE
-        and not (guide.PLATFORM_FIELDS & config["fleet"].keys())
-        and _blank(stack),
+        not (guide.PLATFORM_FIELDS & config["fleet"].keys()) and _blank(stack),
         "Verify a deployed Fleet stack with an empty workspace connection before preparing.",
     )
-    _require_observer_template(_live_template(cfn, stack, scope), config["fleet"]["stage"])
+    _require_observer_template(template, config["fleet"]["stage"])
     require_unlocked(session, stack)
     previous = _attempt(args, scope)
     attempt = {
@@ -476,6 +502,10 @@ def apply(args, config, review_sha256):
     guide.require(guide.matches(guide.SHA, review_sha256), "Review the exact AWS workspace change.")
     saved = guide.read_json(_path(args, "review"), review_sha256, private=True)
     session, cfn, stack, scope = _live(args, config)
+    template = _live_template(cfn, stack, scope)
+    companion = _companion(args, config, session, cfn, stack, scope, template)
+    if companion is not None:
+        return companion.apply(saved, review_sha256)
     attempt = _attempt(args, scope)
     guide.require(
         attempt is not None and stack.get("StackStatus") in STABLE,
@@ -546,12 +576,16 @@ def _verify_live_role(session, stack, bundle, bootstrap):
 
 def verified_bundle(args, config):
     session, cfn, stack, scope = _live(args, config)
+    template = _live_template(cfn, stack, scope)
+    companion = _companion(args, config, session, cfn, stack, scope, template)
+    if companion is not None:
+        return companion.bundle()
     attempt = _attempt(args, scope)
     guide.require(
         stack.get("StackStatus") in STABLE and OUTPUT in _outputs(stack),
         "Verify the Fleet workspace connection in AWS before exporting it.",
     )
-    _require_observer_template(_live_template(cfn, stack, scope), config["fleet"]["stage"])
+    _require_observer_template(template, config["fleet"]["stage"])
     bundle = guide.fleet_connection_bundle(args, config)
     bootstrap = _parameter_rows(stack).get(BOOTSTRAP, {}).get("ParameterValue")
     guide.require(
@@ -655,6 +689,12 @@ def connect(plan_reference):
             current = status(args, config)
             step = current["state"]
             if step == "ready-to-configure" or current.get("retry_prepare"):
+                if current.get("companion_stack"):
+                    wizard.print_wrapped(
+                        f"Separate workspace stack · {current['companion_stack']}. "
+                        "It adds a read-only connection for this workspace. "
+                        "After AWS verifies it, you can display the saved private connection JSON."
+                    )
                 if current.get("retry_prepare"):
                     wizard.print_wrapped(
                         "Use the same workspace file to retry the original request."
@@ -682,8 +722,22 @@ def connect(plan_reference):
                     f"AWS will add a read-only role for {review['attempt']['bootstrap_role_arn']} "
                     "and store the connection in Secrets Manager."
                 )
+                companion_stack = current.get("companion_stack")
+                if companion_stack:
+                    wizard.print_wrapped(
+                        f"Separate CloudFormation workspace stack · {companion_stack}"
+                    )
+                    wizard.print_wrapped(
+                        "The role permits reads of Fleet status, agents and detections. "
+                        "The saved JSON connects this workspace to those read-only endpoints."
+                    )
                 wizard.confirm(
-                    review_path, pin, "Apply the Fleet workspace connection", show_review=False
+                    review_path,
+                    pin,
+                    f"Create workspace stack {companion_stack}"
+                    if companion_stack
+                    else "Apply the Fleet workspace connection",
+                    show_review=False,
                 )
                 apply(args, config, pin)
                 checks = 0
@@ -696,7 +750,10 @@ def connect(plan_reference):
                 checks += 1
             elif step == "ready-to-export":
                 path = export_connection(args, config, present=True)
-                return {"control_plane": "connection-file-saved", "connection": path}
+                result = {"control_plane": "connection-file-saved", "connection": path}
+                if current.get("companion_stack"):
+                    result["companion_stack"] = current["companion_stack"]
+                return result
             else:
                 print(current.get("message") or f"Control Plane connection status: {step}.")
                 if wizard.choose("Next step", ["Check status", "Do this later"]) == "Do this later":

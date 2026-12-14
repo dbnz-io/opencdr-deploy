@@ -35,6 +35,7 @@ def test_latest_selected_even_beside_a_patched_checkout(clean, monkeypatch, caps
     build.assert_called_once_with("fleet", TARGET, "v0.2.0", tag["commit"])
     rendered = " ".join(capsys.readouterr().out.split())
     assert "Latest" in rendered and "v0.2.0" in rendered and "Hosted Control Plane" in rendered
+    assert "separate connection stack" in rendered
 
 
 @pytest.mark.parametrize("reply,error", [("/back", wizard.Back), ("/exit", EOFError)])

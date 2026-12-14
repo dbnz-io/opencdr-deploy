@@ -167,8 +167,9 @@ Otherwise the installer checks stable GitHub releases for the component.
 Source builds use the repository build tools, Serverless credentials and
 the selected AWS profile. Core also uses Docker for Linux dependencies.
 Core v1.3.0 lacks guided detection activation and the IAM observer.
-Fleet v0.2.0 supports basic installation. For hosted Control Plane connection
-or StackSet operation reporting, use a compatible newer build.
+Fleet v0.2.0 supports the [separate workspace connection](#connect-a-workspace-later)
+when the installer verifies its IAM observer API. StackSet operation reporting
+requires a compatible newer build.
 
 ## Set up the deployment bucket
 
@@ -288,6 +289,28 @@ into that workspace or select **Show private JSON to copy now** in a private
 terminal. Choose **View Control Plane connection JSON** in **What next?** to
 verify the connection again and copy it. Never paste the local Core setup file
 `*.fleet.installation.json`.
+
+### Connecting Fleet v0.2.0
+
+This version has an observer API but lacks built-in workspace parameters.
+The installer checks the original Fleet stack, its template and its deployed
+API Gateway stage. For compatible installations, it offers a separate
+`opencdr-fleet-workspace-…` CloudFormation stack in the same account and
+Region. Review the workspace role, then approve the change set to create
+a read-only IAM role and a connection secret in AWS Secrets Manager.
+The existing Fleet stack stays in place. The private JSON becomes available
+after the installer verifies the new stack, role and secret.
+
+Keep the original plan and receipts. Run `ocdr install connect` again to
+check that connection. If a review or execution has an uncertain result,
+check the original operation in CloudFormation before proceeding. A role
+with access to the observer API still needs a successful connection check
+in your workspace.
+
+The workspace stack has its own lifecycle. When retiring the integration,
+disconnect it in the Control Plane and review the separate stack in
+CloudFormation for removal. Confirm its identity against the original
+connection review. `ocdr remove fleet` leaves this separate stack in place.
 
 ## Remove one installation
 

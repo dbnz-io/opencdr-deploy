@@ -2,6 +2,9 @@
 
 ## 0.13.0 (unreleased)
 
+- Connect compatible Fleet v0.2.0 installations to the Control Plane through
+  a separate reviewed workspace stack. Save and display the verified private
+  JSON without reinstalling Fleet.
 - Add **Check Fleet Manager status** to verify the original stack and the live
   Fleet observer API independently of workspace setup.
 - Check the correct Organizations service principal for StackSets. Wait for

@@ -637,3 +637,518 @@ def test_install_connect_copy_is_optional_and_bound_to_private_saved_bytes(
             link.export_connection(ctx.args, ctx.config)
     ctx.cfn.create_change_set.assert_not_called()
     ctx.cfn.execute_change_set.assert_not_called()
+
+
+LEGACY_DEPLOYMENT = "ApiGatewayDeployment1797281524588"
+LEGACY_DEPLOYMENT_ID = "live123"
+
+
+def legacy_observer_template():
+    resources = {
+        "ApiGatewayRestApi": {
+            "Type": "AWS::ApiGateway::RestApi",
+            "Properties": {
+                "EndpointConfiguration": {"Types": ["REGIONAL"]},
+                "Policy": "",
+            },
+        },
+        LEGACY_DEPLOYMENT: {
+            "Type": "AWS::ApiGateway::Deployment",
+            "Properties": {
+                "RestApiId": {"Ref": "ApiGatewayRestApi"},
+                "StageName": {"Ref": "Stage"},
+            },
+            "DependsOn": ["ApiGatewayMethodManagementObserverProxyVarAny"],
+        },
+        "ManagementObserverLambdaFunction": {
+            "Type": "AWS::Lambda::Function",
+            "Properties": {
+                "Handler": "opencdr_fleet.handlers.api",
+                "Environment": {"Variables": {"FLEET_MANAGEMENT_ACCESS": "observer"}},
+            },
+        },
+    }
+    parent = {"Fn::GetAtt": ["ApiGatewayRestApi", "RootResourceId"]}
+    for suffix, path in (
+        ("Management", "management"),
+        ("ManagementObserver", "observer"),
+        ("ManagementObserverProxyVar", "{proxy+}"),
+    ):
+        logical = "ApiGatewayResource" + suffix
+        resources[logical] = {
+            "Type": "AWS::ApiGateway::Resource",
+            "Properties": {
+                "RestApiId": {"Ref": "ApiGatewayRestApi"},
+                "ParentId": parent,
+                "PathPart": path,
+            },
+        }
+        parent = {"Ref": logical}
+    resources["ApiGatewayMethodManagementObserverProxyVarAny"] = {
+        "Type": "AWS::ApiGateway::Method",
+        "Properties": {
+            "ApiKeyRequired": False,
+            "AuthorizationType": "AWS_IAM",
+            "HttpMethod": "ANY",
+            "Integration": {
+                "IntegrationHttpMethod": "POST",
+                "Type": "AWS_PROXY",
+                "Uri": {
+                    "Fn::Join": [
+                        "",
+                        [
+                            "arn:",
+                            {"Ref": "AWS::Partition"},
+                            ":apigateway:",
+                            {"Ref": "AWS::Region"},
+                            ":lambda:path/2015-03-31/functions/",
+                            {"Fn::GetAtt": ["ManagementObserverLambdaFunction", "Arn"]},
+                            "/invocations",
+                        ],
+                    ],
+                },
+            },
+            "MethodResponses": [],
+            "RequestParameters": {},
+            "ResourceId": parent,
+            "RestApiId": {"Ref": "ApiGatewayRestApi"},
+        },
+    }
+    return {
+        "Parameters": {
+            "Stage": {"Type": "String"},
+            "ArtifactBucket": {"Type": "String"},
+        },
+        "Resources": resources,
+        "Outputs": {"FleetManagerApiUrl": {"Value": BUNDLE["endpoint"]}},
+    }
+
+
+@pytest.fixture
+def legacy(setup, monkeypatch):
+    ctx = setup
+    ctx.template = legacy_observer_template()
+    ctx.stack["Parameters"] = [
+        row for row in ctx.stack["Parameters"] if row["ParameterKey"] in ctx.template["Parameters"]
+    ]
+    review = guide.read_json(ctx.original_review, private=True)
+    review["template_sha256"] = deployment_template.digest(ctx.template)
+    ctx.original_review.write_bytes(guide.encode(review))
+    ctx.remote = {}
+    ctx.companion_template = {}
+    original_describe_resource = ctx.cfn.describe_stack_resource.side_effect
+    original_client = link.aws_client
+    api_id = urlsplit(BUNDLE["endpoint"]).hostname.split(".", 1)[0]
+    ctx.gateway = Mock()
+    ctx.gateway.get_rest_api.return_value = {
+        "id": api_id,
+        "endpointConfiguration": {"types": ["REGIONAL"]},
+    }
+    ctx.gateway.get_stage.return_value = {
+        "stageName": STAGE,
+        "deploymentId": LEGACY_DEPLOYMENT_ID,
+    }
+    ctx.gateway.get_deployment.return_value = {
+        "id": LEGACY_DEPLOYMENT_ID,
+        "apiSummary": {
+            "/management/observer/{proxy+}": {
+                "ANY": {"authorizationType": "AWS_IAM", "apiKeyRequired": False},
+            }
+        },
+    }
+    monkeypatch.setattr(
+        link,
+        "aws_client",
+        lambda session, service: (
+            ctx.gateway if service == "apigateway" else original_client(session, service)
+        ),
+    )
+
+    def create(**request):
+        stack_name = request["StackName"]
+        assert request["ChangeSetType"] == "CREATE"
+        assert stack_name not in {STACK_ID, ctx.stack["StackName"]}
+        result = ctx.create(**request)
+        stack_id = (
+            f"arn:aws:cloudformation:{REGION}:{FLEET_ACCOUNT}:stack/{stack_name}/new-observer"
+        )
+        ctx.change["StackId"] = result["StackId"] = stack_id
+        ctx.remote.update(
+            StackName=stack_name,
+            StackId=stack_id,
+            StackStatus="REVIEW_IN_PROGRESS",
+            CreationTime="2026-12-14T00:10Z",
+            Parameters=deepcopy(ctx.change["Parameters"]),
+            Outputs=[],
+        )
+        ctx.companion_template.update(json.loads(request["TemplateBody"]))
+        return result
+
+    def describe(StackName):
+        if StackName in {STACK_ID, ctx.stack["StackName"]}:
+            return {"Stacks": [ctx.stack]}
+        if ctx.remote and StackName in {ctx.remote["StackId"], ctx.remote["StackName"]}:
+            return {"Stacks": [ctx.remote]}
+        raise ClientError(
+            {
+                "Error": {
+                    "Code": "ValidationError",
+                    "Message": f"Stack with id {StackName} does not exist",
+                }
+            },
+            "DescribeStacks",
+        )
+
+    def describe_change(ChangeSetName, StackName=None, NextToken=None):
+        if not ctx.change or ChangeSetName not in (
+            ctx.change["ChangeSetId"],
+            ctx.change["ChangeSetName"],
+        ):
+            raise aws_error("ChangeSetNotFound", "DescribeChangeSet")
+        assert StackName is None or StackName in {
+            ctx.remote["StackId"],
+            ctx.remote["StackName"],
+        }
+        if NextToken:
+            assert NextToken == "second-page"
+            return {"Changes": ctx.change["Changes"][1:]}
+        return {
+            **ctx.change,
+            "Changes": ctx.change["Changes"][:1],
+            "NextToken": "second-page",
+        }
+
+    def get_template(*, StackName=None, ChangeSetName=None, **_):
+        if StackName == STACK_ID:
+            return {"TemplateBody": ctx.template}
+        assert ctx.remote
+        assert (
+            StackName in {ctx.remote["StackId"], ctx.remote["StackName"]}
+            or ChangeSetName == ctx.change["ChangeSetId"]
+        )
+        return {"TemplateBody": ctx.companion_template}
+
+    def describe_resource(StackName, LogicalResourceId):
+        if StackName == STACK_ID:
+            if LogicalResourceId == "ApiGatewayRestApi":
+                return original_describe_resource(StackName, LogicalResourceId)
+            assert LogicalResourceId == LEGACY_DEPLOYMENT
+            kind, ident = "AWS::ApiGateway::Deployment", LEGACY_DEPLOYMENT_ID
+        else:
+            assert StackName == ctx.remote["StackId"]
+            kind, ident = {
+                "PlatformConnectionInvokeRole": (
+                    "AWS::IAM::Role",
+                    BUNDLE["roleArn"].rsplit("/", 1)[-1],
+                ),
+                "PlatformConnectionSecret": ("AWS::SecretsManager::Secret", SECRET_ARN),
+            }[LogicalResourceId]
+        return {
+            "StackResourceDetail": {
+                "StackId": StackName,
+                "LogicalResourceId": LogicalResourceId,
+                "ResourceType": kind,
+                "PhysicalResourceId": ident,
+            }
+        }
+
+    def execute(**request):
+        assert request["StackName"] == ctx.remote["StackId"]
+        assert request["ChangeSetName"] == ctx.change["ChangeSetId"]
+        ctx.remote["StackStatus"] = "CREATE_IN_PROGRESS"
+        ctx.change["ExecutionStatus"] = "EXECUTE_IN_PROGRESS"
+
+    def complete():
+        ctx.remote["StackStatus"] = "CREATE_COMPLETE"
+        ctx.change["ExecutionStatus"] = "EXECUTE_COMPLETE"
+        ctx.remote["Outputs"] = [
+            {"OutputKey": "PlatformConnectionSecretArn", "OutputValue": SECRET_ARN},
+        ]
+
+    ctx.cfn.create_change_set.side_effect = create
+    ctx.cfn.describe_stacks.side_effect = describe
+    ctx.cfn.describe_change_set.side_effect = describe_change
+    ctx.cfn.get_template.side_effect = get_template
+    ctx.cfn.describe_stack_resource.side_effect = describe_resource
+    ctx.cfn.execute_change_set.side_effect = execute
+    ctx.complete = complete
+    return ctx
+
+
+def test_legacy_observer_connects_without_changing_original_fleet(legacy, tmp_path):
+    ctx = legacy
+    installation = Path(fleet_installation.export_local(ctx.args, ctx.config))
+    original_installation = installation.read_bytes()
+    original_review = ctx.original_review.read_bytes()
+    original_stack = deepcopy(ctx.stack)
+    original_template = deepcopy(ctx.template)
+    assert link.status(ctx.args, ctx.config)["state"] == "ready-to-configure"
+    ctx.cfn.create_change_set.assert_not_called()
+    assert not guide.companion(ctx.args.plan, "fleet", "connection.json").exists()
+
+    result = prepared(ctx)
+    request = ctx.cfn.create_change_set.call_args.kwargs
+    assert request["ChangeSetType"] == "CREATE"
+    assert "UsePreviousTemplate" not in request and "TemplateURL" not in request
+    assert request["ClientToken"] == request["ChangeSetName"]
+    name_pin = deployment_template.digest({"fleet_stack_id": STACK_ID})[:24]
+    assert request["StackName"] == ctx.remote["StackName"] == f"opencdr-fleet-workspace-{name_pin}"
+    ctx.gateway.get_rest_api.assert_called_with(
+        restApiId=urlsplit(BUNDLE["endpoint"]).hostname.split(".", 1)[0]
+    )
+    ctx.gateway.get_stage.assert_called_with(
+        restApiId=urlsplit(BUNDLE["endpoint"]).hostname.split(".", 1)[0],
+        stageName=STAGE,
+    )
+    ctx.gateway.get_deployment.assert_called_with(
+        restApiId=urlsplit(BUNDLE["endpoint"]).hostname.split(".", 1)[0],
+        deploymentId=LEGACY_DEPLOYMENT_ID,
+        embed=["apisummary"],
+    )
+    assert set(ctx.companion_template["Resources"]) == {
+        "PlatformConnectionInvokeRole",
+        "PlatformConnectionSecret",
+    }
+    role = ctx.companion_template["Resources"]["PlatformConnectionInvokeRole"]
+    policy = role["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
+    api = urlsplit(BUNDLE["endpoint"]).hostname.split(".", 1)[0]
+    prefix = (
+        f"arn:aws:execute-api:{REGION}:{FLEET_ACCOUNT}:{api}/{STAGE}/GET/management/observer/v1/"
+    )
+    assert policy == [
+        {
+            "Effect": "Allow",
+            "Action": "execute-api:Invoke",
+            "Resource": [
+                prefix + route for route in ("status", "agents", "detections", "detections/detail")
+            ],
+        }
+    ]
+    assert ctx.companion_template["Parameters"]["PlatformExternalId"]["NoEcho"] is True
+    assert EXTERNAL_ID not in request["TemplateBody"]
+    assert {row["ParameterKey"]: row["ParameterValue"] for row in request["Parameters"]} == {
+        "PlatformBootstrapRoleArn": BOOTSTRAP["bootstrap_role_arn"],
+        "PlatformExternalId": EXTERNAL_ID,
+    }
+    ctx.cfn.execute_change_set.assert_not_called()
+    ctx.secrets.get_secret_value.assert_not_called()
+
+    assert link.apply(ctx.args, ctx.config, result["review_sha256"])["state"] == "applying"
+    ctx.cfn.execute_change_set.assert_called_once_with(
+        StackName=ctx.remote["StackId"],
+        ChangeSetName=ctx.change["ChangeSetId"],
+        ClientRequestToken=request["ClientToken"],
+    )
+    assert link.status(ctx.args, ctx.config)["state"] == "applying"
+    assert not guide.companion(ctx.args.plan, "fleet", "connection.json").exists()
+    ctx.complete()
+
+    assert link.status(ctx.args, ctx.config)["state"] == "ready-to-export"
+    assert all(
+        EXTERNAL_ID not in record.read_text() for record in tmp_path.glob("*control-plane*.json")
+    )
+    exported = Path(link.export_connection(ctx.args, ctx.config))
+    assert guide.read_json(exported, private=True) == BUNDLE
+    assert exported.stat().st_mode & 0o777 == 0o600
+    ctx.secrets.get_secret_value.assert_called_with(SecretId=SECRET_ARN)
+    assert ctx.stack == original_stack
+    assert ctx.template == original_template
+    assert fleet_installation.export_local(ctx.args, ctx.config) == str(installation)
+    assert installation.read_bytes() == original_installation
+    assert ctx.original_review.read_bytes() == original_review
+    ctx.cfn.create_change_set.assert_called_once()
+    ctx.cfn.execute_change_set.assert_called_once()
+
+
+def test_legacy_connection_screen_copies_only_explicitly_verified_bundle(
+    legacy, monkeypatch, capsys
+):
+    ctx = legacy
+    review = prepared(ctx)
+    link.apply(ctx.args, ctx.config, review["review_sha256"])
+    ctx.complete()
+    monkeypatch.setattr(wizard, "terminal", lambda: None)
+    monkeypatch.setattr(wizard.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(wizard.sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(wizard, "choose", lambda *_: "show")
+
+    result = link.connect({"plan": str(ctx.args.plan), "plan_sha256": ctx.args.plan_sha256})
+
+    output = capsys.readouterr().out
+    assert result["control_plane"] == "connection-file-saved"
+    assert result["companion_stack"] in {ctx.remote["StackName"], ctx.remote["StackId"]}
+    assert EXTERNAL_ID not in json.dumps(result)
+    assert output.count(guide.encode(BUNDLE).decode()) == 1
+    assert "opencdr.fleet-installation/v1" not in output
+    ctx.cfn.create_change_set.assert_called_once()
+    ctx.cfn.execute_change_set.assert_called_once()
+
+
+@pytest.mark.parametrize("unsupported", ["route-absent", "open-route", "writable-handler"])
+def test_legacy_unsupported_observer_cannot_be_connected(legacy, unsupported):
+    ctx = legacy
+    method = "ApiGatewayMethodManagementObserverProxyVarAny"
+    resources = ctx.template["Resources"]
+    if unsupported == "route-absent":
+        del resources[method]
+    elif unsupported == "open-route":
+        resources[method]["Properties"]["AuthorizationType"] = "NONE"
+    else:
+        variables = resources["ManagementObserverLambdaFunction"]["Properties"]["Environment"][
+            "Variables"
+        ]
+        variables["FLEET_MANAGEMENT_ACCESS"] = "administrator"
+    review = guide.read_json(ctx.original_review, private=True)
+    review["template_sha256"] = deployment_template.digest(ctx.template)
+    ctx.original_review.write_bytes(guide.encode(review))
+    try:
+        result = link.status(ctx.args, ctx.config)
+    except FleetManagerError as error:
+        assert "observer" in str(error).lower()
+    else:
+        assert result["state"] == "blocked"
+        assert "observer" in result["message"].lower()
+    with pytest.raises(FleetManagerError):
+        link.prepare(ctx.args, ctx.config, ctx.workspace)
+    with pytest.raises(FleetManagerError):
+        link.export_connection(ctx.args, ctx.config)
+    ctx.cfn.create_change_set.assert_not_called()
+    ctx.cfn.execute_change_set.assert_not_called()
+    ctx.secrets.get_secret_value.assert_not_called()
+
+
+def test_legacy_preexisting_companion_cannot_be_adopted(legacy):
+    ctx = legacy
+    name_pin = deployment_template.digest({"fleet_stack_id": STACK_ID})[:24]
+    name = "opencdr-fleet-workspace-" + name_pin
+    ctx.remote.update(
+        StackName=name,
+        StackId=f"arn:aws:cloudformation:{REGION}:{FLEET_ACCOUNT}:stack/{name}/another-operation",
+        StackStatus="CREATE_COMPLETE",
+    )
+    with pytest.raises(FleetManagerError, match="already occupies"):
+        link.status(ctx.args, ctx.config)
+    with pytest.raises(FleetManagerError, match="already occupies"):
+        link.prepare(ctx.args, ctx.config, ctx.workspace)
+    ctx.cfn.create_change_set.assert_not_called()
+    ctx.cfn.execute_change_set.assert_not_called()
+    ctx.secrets.get_secret_value.assert_not_called()
+
+
+def test_legacy_failed_companion_review_cannot_be_applied(legacy):
+    ctx = legacy
+    assert link.prepare(ctx.args, ctx.config, ctx.workspace)["state"] == "preparing"
+    ctx.change.update(Status="FAILED", ExecutionStatus="UNAVAILABLE")
+    assert link.status(ctx.args, ctx.config)["state"] == "blocked"
+    assert not guide.companion(ctx.args.plan, "fleet", "connection.json").exists()
+    ctx.cfn.create_change_set.assert_called_once()
+    ctx.cfn.execute_change_set.assert_not_called()
+    ctx.secrets.get_secret_value.assert_not_called()
+
+
+def test_legacy_lost_create_receipt_reconciles_without_repeating_the_request(legacy):
+    ctx = legacy
+    create = ctx.cfn.create_change_set.side_effect
+
+    def lost_response(**request):
+        create(**request)
+        raise EndpointConnectionError(endpoint_url="https://fixture.invalid")
+
+    ctx.cfn.create_change_set.side_effect = lost_response
+    with pytest.raises(EndpointConnectionError):
+        link.prepare(ctx.args, ctx.config, ctx.workspace)
+    assert link.status(ctx.args, ctx.config)["state"] == "prepare-unconfirmed"
+    assert link.prepare(ctx.args, ctx.config, ctx.workspace)["state"] == "prepare-unconfirmed"
+    ctx.cfn.create_change_set.assert_called_once()
+    ctx.cfn.execute_change_set.assert_not_called()
+
+    review = ctx.ready()
+    assert review["state"] == "ready-to-apply"
+    assert link.status(ctx.args, ctx.config) == review
+    assert link.apply(ctx.args, ctx.config, review["review_sha256"])["state"] == "applying"
+    ctx.cfn.create_change_set.assert_called_once()
+    ctx.cfn.execute_change_set.assert_called_once()
+
+
+def test_legacy_lost_execute_receipt_reconciles_without_repeating_the_request(legacy):
+    ctx = legacy
+    review = prepared(ctx)
+    execute = ctx.cfn.execute_change_set.side_effect
+
+    def lost_response(**request):
+        execute(**request)
+        raise EndpointConnectionError(endpoint_url="https://fixture.invalid")
+
+    ctx.cfn.execute_change_set.side_effect = lost_response
+    with pytest.raises(EndpointConnectionError):
+        link.apply(ctx.args, ctx.config, review["review_sha256"])
+    assert link.status(ctx.args, ctx.config)["state"] == "applying"
+    with pytest.raises(FleetManagerError, match="already applied"):
+        link.apply(ctx.args, ctx.config, review["review_sha256"])
+    ctx.cfn.execute_change_set.assert_called_once()
+    ctx.secrets.get_secret_value.assert_not_called()
+
+    ctx.complete()
+    assert link.status(ctx.args, ctx.config)["state"] == "ready-to-export"
+    assert guide.read_json(link.export_connection(ctx.args, ctx.config), private=True) == BUNDLE
+    ctx.cfn.execute_change_set.assert_called_once()
+
+
+@pytest.mark.parametrize("drift", ["open-method", "shadow-route", "wrong-deployment"])
+def test_legacy_unverified_live_observer_cannot_be_connected(legacy, drift):
+    ctx = legacy
+    snapshot = ctx.gateway.get_deployment.return_value
+    if drift == "open-method":
+        snapshot["apiSummary"]["/management/observer/{proxy+}"]["ANY"]["authorizationType"] = "NONE"
+    elif drift == "shadow-route":
+        snapshot["apiSummary"]["/management/observer/v1/status"] = {
+            "GET": {"authorizationType": "NONE", "apiKeyRequired": False},
+        }
+    else:
+        ctx.gateway.get_stage.return_value["deploymentId"] = "foreign123"
+        snapshot["id"] = "foreign123"
+    try:
+        result = link.status(ctx.args, ctx.config)
+    except FleetManagerError as error:
+        assert "observer" in str(error).lower() or "deployment" in str(error).lower()
+    else:
+        assert result["state"] == "blocked"
+        assert "observer" in result["message"].lower()
+    with pytest.raises(FleetManagerError):
+        link.prepare(ctx.args, ctx.config, ctx.workspace)
+    ctx.cfn.create_change_set.assert_not_called()
+    ctx.cfn.execute_change_set.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "drift", ["stack", "extra-resource", "template", "live-route", "live-deployment"]
+)
+def test_legacy_companion_apply_fences_changed_review(legacy, drift):
+    ctx = legacy
+    result = prepared(ctx)
+    if drift == "stack":
+        ctx.change["StackId"] += "-wrong"
+    elif drift == "extra-resource":
+        ctx.change["Changes"].append(
+            {
+                "Type": "Resource",
+                "ResourceChange": {
+                    "Action": "Add",
+                    "LogicalResourceId": "Extra",
+                    "ResourceType": "AWS::IAM::Role",
+                },
+            }
+        )
+    elif drift == "template":
+        role = ctx.companion_template["Resources"]["PlatformConnectionInvokeRole"]
+        role["Properties"]["Path"] = "/unexpected/"
+    elif drift == "live-route":
+        summary = ctx.gateway.get_deployment.return_value["apiSummary"]
+        summary["/management/observer/{proxy+}"]["ANY"]["authorizationType"] = "NONE"
+    else:
+        ctx.gateway.get_stage.return_value["deploymentId"] = "changed123"
+        ctx.gateway.get_deployment.return_value["id"] = "changed123"
+    with pytest.raises(FleetManagerError):
+        link.apply(ctx.args, ctx.config, result["review_sha256"])
+    ctx.cfn.execute_change_set.assert_not_called()
+    ctx.secrets.get_secret_value.assert_not_called()

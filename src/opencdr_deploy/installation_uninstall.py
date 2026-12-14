@@ -286,6 +286,15 @@ def _summarize(plan):
         wizard.print_wrapped(
             "The Control Plane connection secret and observer access will be lost.", color="33"
         )
+    elif target["part"] == "fleet":
+        from .fleet_workspace_companion import companion_name
+
+        wizard.print_wrapped(
+            "If you connected the Control Plane through a separate workspace stack, "
+            "review it separately in CloudFormation. This uninstall leaves it in place.",
+            color="33",
+        )
+        wizard.print_wrapped(companion_name(target["stack_id"]))
     wizard.print_wrapped(
         "Stop external traffic and jobs. Disconnect integrations, reconcile outstanding "
         "work and back up data first. Logs and bucket policies marked for deletion will "

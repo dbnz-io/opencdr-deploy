@@ -256,6 +256,8 @@ def test_fleet_review_accepts_cloudformation_unused_export_response(setup):
     assert result.index("Checking AWS with read-only calls") < result.index("Review AWS uninstall")
     assert "Review only. No changes requested." in result
     env.cfn.list_imports.assert_called_once_with(ExportName="test-endpoint")
+    assert "This uninstall leaves it in place." in result
+    assert "opencdr-fleet-workspace-" + digest({"fleet_stack_id": env.stack_id})[:24] in result
     env.cfn.delete_stack.assert_not_called()
     assert not env.workers.writes and not env.journal("review").exists()
 
