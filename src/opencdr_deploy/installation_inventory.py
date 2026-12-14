@@ -14,7 +14,13 @@ from collections import defaultdict
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from . import detection_activation, fleet_installation, guided_registration, regional_install
+from . import (
+    detection_activation,
+    fleet_installation,
+    guided_registration,
+    regional_install,
+    terminal_ui,
+)
 from . import guided_install as guide
 from . import stackset_deploy as native
 from .fleet_api import endpoint
@@ -452,38 +458,118 @@ def inventory(registry_path: Path, *, include=None) -> list[Installation]:
     return sorted(result, key=lambda r: (r.part, r.account_id or "", r.region, r.stage, r.name))
 
 
-def print_list(records):
-    """Show only allowlisted identifiers and locally derived labels."""
-    print("Local installation records only. Current AWS state has not been checked.")
-    if not records:
-        print("No matching local records found.")
-        return
-    labels = {
-        "registry": "registry / saved",
-        "guided": "guided / deploy",
-        "stackset": "StackSet / member",
-        "reused": "reused / admin",
-        "retained": "Fleet data only",
-    }
-    width = max(40, shutil.get_terminal_size().columns)
-    rows = [("Service", "AWS account ID", "AWS Region", "AWS profile", "Stage")]
-    rows.extend(
-        (r.part.title(), r.account_id or "unknown", r.region, r.profile or "unknown", r.stage)
-        for r in records
+_EVIDENCE = {
+    "handoff recorded": "Fleet details saved",
+    "configured": "Locally configured",
+    "stack observed": "AWS stack observed",
+    "adopted": "Imported stack",
+    "deployment receipt": "Deployment recorded",
+    "activation recorded": "Activation recorded",
+    "existing reference": "Existing Fleet",
+    "retained data": "Fleet data only",
+    "conflicting stack IDs": "Stack ID conflict",
+    _ATTEMPT: "Unverified",
+}
+
+
+def _list_row(record):
+    return tuple(
+        terminal_ui.clean(value)
+        for value in (
+            record.account_id or "unknown",
+            record.region,
+            record.profile or "unknown",
+            record.stage,
+            _EVIDENCE[record.status],
+        )
     )
-    widths = [max(map(len, col)) for col in zip(*rows, strict=True)]
-    # Keep long profile names intact on a continuation line if the table won't fit.
-    compact = sum(widths) + 8 > width
-    for i, row in enumerate(rows):
+
+
+def _list_text(text, width, *, color="2", indent="  "):
+    line = textwrap.fill(
+        text, width, initial_indent=indent, subsequent_indent=indent, break_on_hyphens=False
+    )
+    print(terminal_ui.style(line, color))
+
+
+def _list_reference(record, width):
+    name = terminal_ui.clean(record.name)
+    source = {
+        "registry": "Saved name",
+        "guided": "Guided install",
+        "stackset": "StackSet",
+        "reused": "Reused Fleet",
+        "retained": "",
+    }[record.source]
+    detail = "  ·  " + source if source else ""
+    if record.status == _ATTEMPT:
+        detail += "  ·  apply attempted"
+    # On narrow screens give the reference its own line to keep it copyable.
+    if len(name) + 8 > width:
+        _list_text("Ref" + detail, width)
+        _list_text(name, width)
+    else:
+        _list_text(f"Ref {name}{detail}", width, indent="    ")
+
+
+def _list_section(title, records, width, *, retained=False):
+    count = len(records)
+    label = f"{title}  ·  {count} {'record' if count == 1 else 'records'}"
+    rule = "─" * max(0, width - len(label) - 4)
+    print()
+    heading = terminal_ui.style(label, "2" if retained else "1;36")
+    print("  " + heading + (terminal_ui.style("  " + rule, "2") if rule else ""))
+    if retained:
+        _list_text("Storage kept after Fleet removal. Excluded from installation counts.", width)
+        print()
+
+    labels = ("AWS account", "Region", "AWS profile", "Stage", "Local evidence")
+    rows = [_list_row(record) for record in records]
+    widths = [max(map(len, col)) for col in zip(labels, *rows, strict=True)]
+    compact = sum(widths) + 2 * len(widths) > width
+
+    def line(fields):
+        cells = (field.ljust(size) for field, size in zip(fields, widths, strict=True))
+        return "  " + "  ".join(cells).rstrip()
+
+    if not compact:
+        print(terminal_ui.style(line(labels), "2"))
+    for i, (record, row) in enumerate(zip(records, rows, strict=True)):
+        warning = record.status in {_ATTEMPT, "conflicting stack IDs"}
+        color = "2" if retained else "33" if warning else "1"
         if compact:
-            line = "  ".join(row)
+            if i:
+                print()
+            for key, value in zip(labels, row, strict=True):
+                prefix = f"  {key:<14}  "
+                if len(prefix) + len(value) <= width:
+                    print(terminal_ui.style(prefix, "2") + terminal_ui.style(value, color))
+                else:
+                    _list_text(key, width)
+                    _list_text(value, width, color=color, indent="    ")
         else:
-            line = "  ".join(value.ljust(size) for value, size in zip(row, widths, strict=True))
-        print(textwrap.fill(line.rstrip(), width, subsequent_indent="    ", break_on_hyphens=False))
-        if i:
-            record = records[i - 1]
-            label = labels[record.source]
-            if record.source == "stackset" and not record.profile:
-                label = "StackSet"
-            detail = f"  Ref {record.name}  {label}  {record.status}"
-            print(textwrap.fill(detail, width, subsequent_indent="    ", break_on_hyphens=False))
+            print(terminal_ui.style(line(row), color))
+        _list_reference(record, width)
+
+
+def print_list(records):
+    """Separate installation records from storage kept after a Fleet removal."""
+    width = max(30, min(110, shutil.get_terminal_size().columns))
+    print(terminal_ui.style("\n  OpenCDR  ·  Local inventory", "1"))
+    _list_text("Current AWS state has not been checked.", width)
+    if not records:
+        print()
+        _list_text("No matching local records found.", width, color="1")
+        return
+
+    groups = defaultdict(list)
+    for row in records:
+        groups["retained" if row.source == "retained" else row.part].append(row)
+    if not groups["fleet"] and not groups["core"]:
+        print("\n  No installation records.")
+    for part, title in (("fleet", "Fleet Manager"), ("core", "OpenCDR Core")):
+        if groups[part]:
+            _list_section(title, groups[part], width)
+    if groups["retained"]:
+        _list_section("Retained data", groups["retained"], width, retained=True)
+    print()

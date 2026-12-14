@@ -2,6 +2,8 @@
 
 ## 0.13.0 (unreleased)
 
+- Separate retained storage from Fleet Manager and Core installations in
+  `ocdr list`. Use aligned columns or compact rows for narrow terminals.
 - Connect compatible Fleet v0.2.0 installations to the Control Plane through
   a separate reviewed workspace stack. Save and display the verified private
   JSON without reinstalling Fleet.

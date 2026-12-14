@@ -317,7 +317,9 @@ connection review. `ocdr remove fleet` leaves this separate stack in place.
 Run `ocdr list all`, `ocdr list fleet` or `ocdr list core` to inspect local
 registry entries and guided installer records. Entries include the profile
 used, AWS account, Region, stage and a local reference. Check the evidence
-label before assuming deployment completed.
+label before assuming deployment completed. **Retained data** lists storage
+kept after Fleet removal separately. It does not count toward the Fleet Manager
+total. Listing records makes no AWS calls.
 
 - `ocdr remove fleet` and `ocdr remove core` let you choose one record.
   Add `--dry-run` to inspect the selection without applying changes.
