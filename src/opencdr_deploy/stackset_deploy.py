@@ -21,6 +21,9 @@ from .storage_bindings import METADATA_KEY
 
 SCHEMA = "opencdr.stackset-deployment-plan/v1"
 PREFIX = "opencdr-stacksets/"
+# Organizations reports the member integration for both trusted access and delegation.
+# The administrator service-linked role has a different trust principal.
+STACKSETS_SERVICE_PRINCIPAL = "member.org.stacksets.cloudformation.amazonaws.com"
 PLAN_TTL = timedelta(hours=24)
 MAX_ACCOUNTS = 50
 ACCOUNT = r"[0-9]{12}"
@@ -232,17 +235,14 @@ def verify_organization(client, scope):
     )
     principals = pages(client.list_aws_service_access_for_organization, "EnabledServicePrincipals")
     require(
-        any(
-            item.get("ServicePrincipal") == "stacksets.cloudformation.amazonaws.com"
-            for item in principals
-        ),
+        any(item.get("ServicePrincipal") == STACKSETS_SERVICE_PRINCIPAL for item in principals),
         "AWS Organizations trusted access for StackSets is disabled",
     )
     if scope["call_as"] == "delegated-admin":
         delegates = pages(
             client.list_delegated_administrators,
             "DelegatedAdministrators",
-            ServicePrincipal="member.org.stacksets.cloudformation.amazonaws.com",
+            ServicePrincipal=STACKSETS_SERVICE_PRINCIPAL,
         )
         require(
             any(

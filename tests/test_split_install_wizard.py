@@ -485,7 +485,7 @@ def test_fleet_finish_offers_delegation_and_command_resumes_same_fleet(tmp_path,
 
     def choose(label, options):
         assert label == "What next?"
-        assert list(options) == ["connect", "delegate", "core", "exit"]
+        assert list(options) == ["connect", "delegate", "core", "status", "exit"]
         return "exit" if calls else "delegate"
 
     monkeypatch.setattr(guided_wizard, "choose", choose)

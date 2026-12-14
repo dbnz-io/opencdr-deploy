@@ -25,6 +25,14 @@ It then checks whether Fleet can administer StackSets. For multiple accounts,
 choose **Set up StackSets delegation for multiple accounts** if access is
 missing. A single-account installation can skip this step.
 
+Choose **Check Fleet Manager status** under **What next?** for a fresh
+read-only check. The installer verifies the original CloudFormation stack,
+its template and its API endpoint. It then calls the Fleet observer status
+route and verifies the account, Region and environment. If the stack is
+verified but the API check fails, check the profile's permission to invoke
+`GET /management/observer/v1/status`. This check works before connecting
+the Control Plane, delegating StackSets access or installing any Core agents.
+
 ### Deployment storage in a new Region
 
 After you authorize installation, OpenCDR verifies or sets up the package
@@ -69,9 +77,11 @@ Review the missing changes. Enabling trusted access lets CloudFormation use
 Organizations. Registering the Fleet account as a delegated administrator
 gives it [StackSets authority across the Organization](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/stacksets-orgs-delegated-admin.html).
 The Core target list is separate. Type `details` to see the full review
-and `yes` only if authorized. If AWS is still processing a change, run
-`ocdr install delegate` again to check the original operation. If Fleet
-runs in the management account, it needs no delegation. Check trusted
+and `yes` only if authorized. While confirmation is pending, the installer
+shows elapsed time and checks AWS every five seconds, then every 30 seconds
+after five minutes. Press Ctrl+C to pause and use `ocdr install delegate`
+to resume. Checks never resubmit an accepted change. If Fleet runs in
+the management account, it needs no delegation. Check trusted
 access for that account before using it directly.
 
 Choose **Install OpenCDR Core** to use this Fleet or **Finish for now**.
@@ -125,10 +135,13 @@ partial, only the verified accounts shown can be selected.
 
 The installer can suggest local SSO and role profiles that match the selected
 accounts. It verifies accepted suggestions with AWS and asks you to choose
-where a match is missing or ambiguous. StackSets handles deployment.
-Member profiles are used for preflight, backfill and activation checks.
-Review the profiles and coverage
-before proceeding. The plan applies to the selected accounts only. Future
+where a match is missing or ambiguous. AWS StackSets deploys with the
+administrator profile. The guided installer also uses a
+[member profile](stacksets-implementation-guidelines.md#member-account-roles)
+in each target account to check access, verify the deployed code, backfill
+events and activate the detection feed. Choosing `skip` excludes that
+account from the deployment. Review the profiles and coverage before
+proceeding. The plan applies to the selected accounts only. Future
 enrollment requires separate review in Fleet Manager.
 
 ## Choose a version
@@ -272,7 +285,9 @@ this output** shows two values, type `/paste` to enter
 `PlatformBootstrapRoleArn` and `PlatformExternalId` privately. Review the
 requested AWS changes. After verification, import `*.fleet.connection.json`
 into that workspace or select **Show private JSON to copy now** in a private
-terminal. Never paste the local Core setup file `*.fleet.installation.json`.
+terminal. Choose **View Control Plane connection JSON** in **What next?** to
+verify the connection again and copy it. Never paste the local Core setup file
+`*.fleet.installation.json`.
 
 ## Remove one installation
 

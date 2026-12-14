@@ -31,16 +31,24 @@ def _installation(args, target, stack_id, url):
     }
 
 
-def _verified_installation(args, config):
+def verified_stack(args, config):
+    """Verify the reviewed physical deployment and its API, independent of local exports."""
     target = _target(args, config)
     review = guide.read_review(args, "fleet", config)
     cfn, stack, verified = guide.verify_stack(review, target)
     stack_id = review["stack_id"]
     if stack.get("StackId") == stack_id and stack.get("StackStatus") == "UPDATE_ROLLBACK_COMPLETE":
         raise guided_fleet_reuse.FleetRollbackError(guided_fleet_reuse.rollback_message(target))
+    state = stack.get("StackStatus")
+    if (
+        not verified
+        and guide.matches(r"[A-Z_]{1,64}", state)
+        and state not in {"CREATE_COMPLETE", "UPDATE_COMPLETE"}
+    ):
+        raise guide.FleetManagerError(f"The original Fleet Manager stack is {state}.")
     guide.require(
         verified and stack.get("StackId") == stack_id,
-        "Verify the original Fleet Manager deployment before exporting its configuration.",
+        "Verify the original Fleet Manager stack and template against the saved review.",
     )
     urls = [
         item.get("OutputValue")
@@ -59,7 +67,11 @@ def _verified_installation(args, config):
         urlsplit(url).hostname.split(".", 1)[0] == api_id,
         "The Fleet Manager endpoint is outside the original AWS stack.",
     )
-    return _installation(args, target, stack_id, url)
+    return _installation(args, target, stack_id, url), state
+
+
+def _verified_installation(args, config):
+    return verified_stack(args, config)[0]
 
 
 def _write_exact(path, value):

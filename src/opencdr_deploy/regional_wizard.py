@@ -464,9 +464,16 @@ def _profiles_and_parents(core, org, profiles, seed, reader, *, streamlined=Fals
 
     hints = {}
     if streamlined:
+        wizard.heading("Core verification and activation")
         wizard.print_wrapped(
-            "StackSets deploys Core across the selected accounts. OpenCDR needs member "
-            "access to check each account, backfill events and verify activation."
+            "StackSets deploys Core using the administrator profile. For each selected account, "
+            "ocdr uses a member profile to check access, verify the deployed code, backfill "
+            "events and activate detections."
+        )
+        wizard.print_wrapped(
+            "Use an existing SSO or role profile for each account. "
+            "Skipping an account excludes it from this deployment.",
+            color="33",
         )
         pending = [a for a in parent_by_account if not wizard.saved_answer(f"member-profile/{a}")]
         hints = _profile_hints(pending, profiles) if pending else {}

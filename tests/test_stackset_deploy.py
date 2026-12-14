@@ -116,7 +116,7 @@ class Provider:
         }
         self.org.list_aws_service_access_for_organization.return_value = {
             "EnabledServicePrincipals": [
-                {"ServicePrincipal": "stacksets.cloudformation.amazonaws.com"}
+                {"ServicePrincipal": "member.org.stacksets.cloudformation.amazonaws.com"}
             ],
         }
         self.org.describe_account.return_value = {"Account": {"Id": ACCOUNT, "State": "ACTIVE"}}
@@ -607,6 +607,39 @@ def test_rejects_unproven_preflight_without_any_write(tmp_path, boundary):
     )
     with pytest.raises(FleetManagerError):
         deploy.plan(args_for(build), provider.session)
+    provider.s3.put_object.assert_not_called()
+    provider.cfn.create_stack_set.assert_not_called()
+
+
+def test_delegated_plan_verifies_member_integration_and_active_caller(tmp_path):
+    provider = Provider()
+    management = "222222222222"
+    provider.org.describe_organization.return_value["Organization"]["MasterAccountId"] = management
+    args = args_for(
+        release(tmp_path / "initial"), management_account_id=management, call_as="delegated-admin"
+    )
+    delegate = {"Id": ADMIN, "State": "ACTIVE"}
+    provider.org.list_delegated_administrators.return_value = {
+        "DelegatedAdministrators": [delegate]
+    }
+    assert deploy.plan(args, provider.session)["organizational_parents"] == {ACCOUNT: OU}
+    provider.org.list_delegated_administrators.assert_called_once_with(
+        ServicePrincipal="member.org.stacksets.cloudformation.amazonaws.com"
+    )
+    delegate["State"] = "SUSPENDED"
+    with pytest.raises(FleetManagerError, match="active StackSets delegated administrator"):
+        deploy.plan(args, provider.session)
+    provider.s3.put_object.assert_not_called()
+    provider.cfn.create_stack_set.assert_not_called()
+
+
+def test_admin_role_principal_alone_does_not_prove_stacksets_trust(tmp_path):
+    provider = Provider()
+    provider.org.list_aws_service_access_for_organization.return_value = {
+        "EnabledServicePrincipals": [{"ServicePrincipal": "stacksets.cloudformation.amazonaws.com"}]
+    }
+    with pytest.raises(FleetManagerError, match="trusted access"):
+        deploy.plan(args_for(release(tmp_path / "initial")), provider.session)
     provider.s3.put_object.assert_not_called()
     provider.cfn.create_stack_set.assert_not_called()
 

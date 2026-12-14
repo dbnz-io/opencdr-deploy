@@ -119,6 +119,28 @@ def start(registry_path, *, resume_saved=False):
             return {"setup": "paused", "plan": draft.plan}
 
 
+def _export_connection(args, config):
+    from . import fleet_control_plane
+
+    export = (
+        fleet_installation.export_hosted
+        if "platform_connection_file" in config["fleet"]
+        else fleet_control_plane.export_connection
+    )
+    return export(args, config, present=True)
+
+
+def view_connection(reference):
+    """Offer the private JSON again only after verifying the same deployment in AWS."""
+    args = plan_args(reference)
+    try:
+        _export_connection(args, guide.read_plan(args.plan, args.plan_sha256))
+    except regional_install.REGIONAL_FAILURES as error:
+        wizard.print_wrapped("Control Plane JSON could not be verified.", color="33")
+        wizard.print_wrapped(wizard._setup_error(error))
+        wizard.print_wrapped("Run ocdr install connect to check the original connection.")
+
+
 def _complete(args, config, result):
     result["setup"] = "complete"
     result["fleet_configuration"] = fleet_installation.export_local(args, config)
@@ -136,15 +158,10 @@ def _complete(args, config, result):
     state = result.setdefault("control_plane", "setup-skipped")
     hosted = "platform_connection_file" in target
     if hosted or state in {"ready-to-export", "file-ready-to-import"}:
-        from . import fleet_control_plane
-
-        export = (
-            fleet_installation.export_hosted if hosted else fleet_control_plane.export_connection
-        )
         result["control_plane"] = "export-pending"
         while True:
             try:
-                result["connection"] = export(args, config, present=True)
+                result["connection"] = _export_connection(args, config)
             except regional_install.REGIONAL_FAILURES as error:
                 wizard.heading("Fleet deployed · Control Plane export needs attention")
                 wizard.print_wrapped(wizard._setup_error(error), color="33")
@@ -174,6 +191,59 @@ def _complete(args, config, result):
 
     result["delegation"] = fleet_delegation.readiness(target)
     return result
+
+
+def check_status(reference):
+    """Recheck the original deployment and its read-only API without changing setup."""
+    from .fleet_api import FleetAPI
+
+    wizard.heading("Fleet Manager status")
+    args = plan_args(reference)
+    try:
+        config = guide.read_plan(args.plan, args.plan_sha256)
+        guide.require(config.get("mode") == "fleet", "Choose a Fleet Manager installation.")
+        target = config["fleet"]
+        wizard.print_wrapped(
+            f"AWS account {target['account_id']} · {target['region']} · {target['stage']} · "
+            f"profile {target['profile']}"
+        )
+        wizard.print_wrapped("Checking CloudFormation and the Fleet API with read-only calls.")
+        installation, stack_status = fleet_installation.verified_stack(args, config)
+    except regional_install.REGIONAL_FAILURES as error:
+        wizard.print_wrapped("Fleet Manager installation could not be verified.", color="33")
+        wizard.print_wrapped(wizard._setup_error(error))
+        wizard.print_wrapped(
+            "Check the original stack in CloudFormation and the saved AWS profile, then retry."
+        )
+        return
+
+    wizard.print_wrapped(
+        f"✓ CloudFormation · {stack_status}. Original stack, template and API endpoint verified.",
+        color="32",
+    )
+    fleet = installation["fleet"]
+    try:
+        api = FleetAPI(
+            {**fleet, "security_account_id": fleet["account_id"], "access": "observer"},
+            guide.own_session(fleet),
+        )
+        status = api.verify()
+    except regional_install.REGIONAL_FAILURES as error:
+        wizard.print_wrapped("Fleet is deployed. The Fleet API check was inconclusive.", color="33")
+        wizard.print_wrapped(wizard._setup_error(error))
+        wizard.print_wrapped(
+            "Check the Fleet profile and execute-api:Invoke for "
+            "GET /management/observer/v1/status, then retry."
+        )
+        return
+
+    version = status.get("version")
+    suffix = f" · version {version}" if guide.matches(r"\d+\.\d+\.\d+", version) else ""
+    wizard.print_wrapped(f"✓ Fleet API · deployment identity verified{suffix}.", color="32")
+    wizard.print_wrapped("✓ Fleet Manager is installed and responding.", color="1;32")
+    wizard.print_wrapped(
+        "The Control Plane connection, StackSets delegation and Core agents are separate checks."
+    )
 
 
 def _preparation_guidance(reason):

@@ -63,7 +63,7 @@ def configure_provider(env, monkeypatch):
     env.org.list_aws_service_access_for_organization.return_value = {
         "EnabledServicePrincipals": [
             {
-                "ServicePrincipal": "stacksets.cloudformation.amazonaws.com",
+                "ServicePrincipal": "member.org.stacksets.cloudformation.amazonaws.com",
             }
         ]
     }

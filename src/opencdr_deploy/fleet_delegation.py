@@ -1,5 +1,8 @@
 """Offer reviewed Organization access for a verified Fleet, independently of Core."""
 
+import time
+from functools import partial
+
 from . import fleet_installation, fleet_wizard, guided_scope, regional_install
 from . import guided_install as guide
 from . import guided_wizard as ui
@@ -43,6 +46,45 @@ def readiness(target):
     return state
 
 
+def _waiting_for(result):
+    if result.get("trust") == "pending":
+        return "CloudFormation and Organizations to agree on StackSets trusted access"
+    if result.get("trust") != "enabled":
+        return "CloudFormation to confirm StackSets trusted access"
+    if result.get("delegate") != "registered":
+        return "Organizations to confirm Fleet registration"
+    return "Fleet to verify its delegated StackSets access"
+
+
+def _wait(result, check):
+    """Check only AWS reads while propagation is pending. Never retry a write here."""
+    started = time.monotonic()
+    last_update = None
+    while result["state"] == "pending":
+        elapsed = int(time.monotonic() - started)
+        interval = 5 if elapsed < 300 else 30
+        stage = (_waiting_for(result), interval)
+        if last_update is None:
+            ui.heading("Verifying StackSets access")
+            ui.print_wrapped("Press Ctrl+C to pause. Resume with ocdr install delegate.")
+        if last_update is None or last_update[0] != stage or elapsed - last_update[1] >= 30:
+            ui.print_wrapped(
+                f"{elapsed // 60:02}:{elapsed % 60:02} elapsed · Waiting for {stage[0]}. "
+                f"Checking every {interval} seconds.",
+                color="36",
+            )
+            last_update = (stage, elapsed)
+        time.sleep(interval)
+        checked = check()
+        if result.get("attempts") and checked["state"] in {"prepared", "pending", "ready"}:
+            guide.require(
+                checked.get("attempts") == result["attempts"],
+                "The saved StackSets operation changed while waiting. Check the original review.",
+            )
+        result = checked
+    return result
+
+
 def _report(result):
     state = result["state"]
     if state == "ready":
@@ -52,7 +94,6 @@ def _report(result):
     else:
         ui.print_wrapped(
             {
-                "pending": "AWS is applying the change. Check again shortly.",
                 "denied": "Check access for the management and Fleet profiles.",
                 "stale": "Review expired or AWS state changed. Check the original plan.",
                 "unknown": "AWS outcome unconfirmed. Check the original operation.",
@@ -70,7 +111,9 @@ def _review(args, fleet, scope):
     wrapper = guide.companion(args.plan, "fleet", "stackset-admin-review.json")
     if not native.exists():
         guide.require(not wrapper.exists(), "Restore the original StackSets review file.")
-        result = bootstrap.plan_stackset_admin(output=native, **scope)
+        # Planning reads AWS and writes a local review only once the reads agree.
+        prepare = partial(bootstrap.plan_stackset_admin, output=native, **scope)
+        result = _wait(prepare(), prepare)
         if not result.get("plan_sha256") or result["state"] == "ready":
             return _report(result)
         native_pin = result["plan_sha256"]
@@ -100,7 +143,8 @@ def _review(args, fleet, scope):
         "management_profile": scope["management_profile"],
         "fleet_profile": fleet["profile"],
     }
-    current = bootstrap.observe_stackset_admin(**operation)
+    observe = partial(bootstrap.observe_stackset_admin, **operation)
+    current = _wait(observe(), observe)
     if current["state"] != "prepared":
         return _report(current)
     ui.heading("Review Organization access")
@@ -109,19 +153,48 @@ def _review(args, fleet, scope):
         "It does not install Core or enroll future accounts.",
         color="33",
     )
-    if current.get("attempts"):
-        ui.print_wrapped("AWS has confirmed the earlier step. Only the remaining change will run.")
+    if current.get("trust") == "enabled":
+        ui.print_wrapped("Trusted access is enabled. Only Fleet registration needs approval.")
+    else:
+        ui.print_wrapped("Enable StackSets trusted access for the Organization.")
+    if current.get("delegate") != "registered":
+        ui.print_wrapped(
+            f"Register Fleet account {fleet['account_id']} as delegated administrator."
+        )
     ui.confirm(
         wrapper,
         review_pin,
         "Approve the reviewed StackSets access for this Fleet",
         native_path=native,
     )
-    guide.require(
-        _verified(args) == fleet and guide.read_json(wrapper, review_pin, private=True) == binding,
-        "Fleet changed during review. No delegation was requested.",
-    )
-    return _report(bootstrap.apply_stackset_admin(**operation))
+
+    def apply_review():
+        guide.require(
+            _verified(args) == fleet
+            and guide.read_json(wrapper, review_pin, private=True) == binding,
+            "Fleet changed during review. No further delegation changes requested.",
+        )
+        return _wait(bootstrap.apply_stackset_admin(**operation), observe)
+
+    result = apply_review()
+    if result["state"] == "prepared":
+        # Activation took time. Only the second operation from this same approval
+        # may remain. The native journal rechecks the plan and fences each write.
+        attempts = result.get("attempts", [])
+        guide.require(
+            [step["id"] for step in document["steps"]] == [bootstrap.ACTIVATE, bootstrap.REGISTER]
+            and len(attempts) == 1
+            and attempts[0]["step"] == bootstrap.ACTIVATE
+            and attempts[0]["receipt"] == "accepted"
+            and result.get("trust") == "enabled"
+            and result.get("delegate") == "missing",
+            "StackSets access changed. Review the original operation before continuing.",
+        )
+        ui.print_wrapped(
+            "✓ Trusted access verified. Registering the approved Fleet account.", color="32"
+        )
+        result = apply_review()
+    return _report(result)
 
 
 def run(reference, registry_path):
@@ -159,6 +232,10 @@ def run(reference, registry_path):
 def start(reference, registry_path):
     try:
         return run(reference, registry_path)
+    except KeyboardInterrupt:
+        ui.print_wrapped("Paused. AWS changes already requested may still finish.")
+        ui.print_wrapped("Run ocdr install delegate to check the same Fleet and continue.")
+        return {"state": "paused"}
     except ui.Back:
         return {"state": "paused"}
     except regional_install.REGIONAL_FAILURES as error:

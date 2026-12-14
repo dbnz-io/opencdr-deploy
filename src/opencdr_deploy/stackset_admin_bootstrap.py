@@ -19,8 +19,9 @@ PLAN_SCHEMA = "opencdr.stackset-admin-bootstrap-plan/v1"
 STATE_SCHEMA = "opencdr.stackset-admin-bootstrap-state/v1"
 ACTIVATE = "activate_trusted_access"
 REGISTER = "register_delegated_administrator"
-TRUST_PRINCIPAL = "stacksets.cloudformation.amazonaws.com"
-DELEGATE_PRINCIPAL = "member.org.stacksets.cloudformation.amazonaws.com"
+TRUST_PRINCIPAL = deploy.STACKSETS_SERVICE_PRINCIPAL
+DELEGATE_PRINCIPAL = TRUST_PRINCIPAL
+LEGACY_TRUST_PRINCIPAL = "stacksets.cloudformation.amazonaws.com"
 PLAN_TTL = timedelta(hours=24)
 LIMIT = 5
 SCOPE_FIELDS = {
@@ -233,7 +234,15 @@ class _Aws:
         except ClientError as error:
             if _access_error(error):
                 return "denied"
-            if deploy.error_code(error) in ("InvalidOperation", "InvalidOperationException"):
+            code = deploy.error_code(error)
+            message = error.response.get("Error", {}).get("Message", "")
+            if code in ("InvalidOperation", "InvalidOperationException") or (
+                code == "ValidationError"
+                and isinstance(message, str)
+                and message.strip().rstrip(".").lower()
+                == "account used is not a delegated administrator"
+            ):
+                # Organizations already confirmed this account's exact registration.
                 return "pending"
             return "unknown"
         except BotoCoreError:
@@ -266,7 +275,14 @@ def _status(scope, snapshot, steps, attempts=(), pin=None, blocked=None):
         if state != "ready":
             blockers.append("delegated_profile_" + profile)
     elif trust == "pending":
-        state, blockers = "pending", ["trusted_access_propagating"]
+        activation = next((attempt for attempt in attempts if attempt["step"] == ACTIVATE), None)
+        if activation is None:
+            state, blockers = "pending", ["trusted_access_readback_mismatch"]
+        elif activation["receipt"] == "accepted":
+            state, blockers = "pending", ["trusted_access_propagating"]
+        else:
+            state = "denied" if activation["receipt"] == "denied" else "unknown"
+            blockers.append(ACTIVATE + "_outcome_unconfirmed")
     elif delegate == "missing" and snapshot["delegate_count"] >= LIMIT:
         state, blockers = "denied", ["delegated_administrator_limit_reached"]
     else:
@@ -466,9 +482,14 @@ def _load(plan, pin, management_profile, fleet_profile):
         "Invalid bootstrap review or local custody path",
     )
     scope = _scope(**value["scope"])
+    expected_steps = _steps(scope, value["baseline"])
+    legacy_steps = [
+        {**step, "service_principal": LEGACY_TRUST_PRINCIPAL} if step["id"] == ACTIVATE else step
+        for step in expected_steps
+    ]
     deploy.require(
         (management_profile, fleet_profile) == (scope["management_profile"], scope["fleet_profile"])
-        and value["steps"] == _steps(scope, value["baseline"]),
+        and value["steps"] in (expected_steps, legacy_steps),
         "Reviewed bootstrap operations or profiles changed",
     )
     try:
@@ -482,7 +503,7 @@ def _load(plan, pin, management_profile, fleet_profile):
         )
     except (TypeError, ValueError):
         raise FleetManagerError("Invalid bootstrap review lifetime") from None
-    return path, value, expires
+    return path, value, expires, value["steps"] != expected_steps
 
 
 def _journal_paths(path, key):
@@ -535,7 +556,7 @@ def _changed_baseline(review, snapshot, attempts):
 
 
 def _run(plan, pin, management_profile, fleet_profile, management_session, fleet_session, *, apply):
-    path, value, expires = _load(plan, pin, management_profile, fleet_profile)
+    path, value, expires, legacy_review = _load(plan, pin, management_profile, fleet_profile)
     scope, steps = value["scope"], value["steps"]
     try:
         aws = _Aws(scope, management_session, fleet_session)
@@ -562,6 +583,16 @@ def _run(plan, pin, management_profile, fleet_profile, management_session, fleet
             )
         if status["state"] != "prepared":
             return status
+        if legacy_review:
+            # Keep the original attempt readable, but require a current review for any new write.
+            return _status(
+                scope,
+                snapshot,
+                steps,
+                attempts,
+                pin,
+                _Blocked("stale", "reviewed_trusted_access_principal_changed"),
+            )
         if _now() >= expires:
             return _status(
                 scope, snapshot, steps, attempts, pin, _Blocked("stale", "review_expired")

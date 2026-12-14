@@ -137,7 +137,7 @@ class Aws:
         if name == "list_aws_service_access_for_organization":
             if self.pages.get("trust"):
                 return self.pages["trust"][params.get("NextToken")]
-            service = {"ServicePrincipal": bootstrap.TRUST_PRINCIPAL}
+            service = {"ServicePrincipal": "member.org.stacksets.cloudformation.amazonaws.com"}
             return {"EnabledServicePrincipals": [service] if self.org_trusted else []}
         if name == "list_delegated_administrators":
             assert params["ServicePrincipal"] == bootstrap.DELEGATE_PRINCIPAL
@@ -207,7 +207,7 @@ def test_fresh_plan_executes_and_verifies_exact_two_writes_once(tmp_path):
     assert plan["state"] == "prepared"
     activate, register = plan["steps"]
     assert activate["api"] == "cloudformation:ActivateOrganizationsAccess"
-    assert activate["service_principal"] == "stacksets.cloudformation.amazonaws.com"
+    assert activate["service_principal"] == "member.org.stacksets.cloudformation.amazonaws.com"
     assert "organizations:EnableAWSServiceAccess" in activate["required_management_permissions"]
     assert "iam:CreateServiceLinkedRole" in activate["required_management_permissions"]
     assert register["api"] == "organizations:RegisterDelegatedAdministrator"
@@ -249,7 +249,9 @@ def test_propagation_does_not_repeat_writes_or_confirm_profile_too_soon(tmp_path
     assert first["attempts"][0]["receipt"] == "accepted"
     assert aws.writes == ["activate_organizations_access"]
     aws.trusted = True
-    assert bootstrap.observe_stackset_admin(**run)["trust"] == "pending"
+    readback = bootstrap.observe_stackset_admin(**run)
+    assert readback["trust"] == "pending"
+    assert readback["blockers"] == ["trusted_access_propagating"]
     assert bootstrap.apply_stackset_admin(**run)["state"] == "pending"
     assert len(aws.writes) == 1
     aws.org_trusted = True
@@ -358,7 +360,10 @@ def test_pending_trust_and_quota_do_not_produce_write_review(tmp_path):
     aws = Aws()
     aws.trusted = True
     request = aws.request(tmp_path)
-    assert bootstrap.plan_stackset_admin(**request)["state"] == "pending"
+    report = bootstrap.plan_stackset_admin(**request)
+    assert report["state"] == "pending"
+    assert report["blockers"] == ["trusted_access_readback_mismatch"]
+    assert report["attempts"] == []
     assert not request["output"].exists()
     aws.org_trusted = True
     aws.extra_admins = [{"Id": f"44444444444{index}"} for index in range(5)]
@@ -367,6 +372,84 @@ def test_pending_trust_and_quota_do_not_produce_write_review(tmp_path):
     assert report["blockers"] == ["delegated_administrator_limit_reached"]
     assert "plan_sha256" not in report and not request["output"].exists()
     assert aws.writes == []
+
+
+def test_management_role_principal_alone_does_not_confirm_trusted_access(tmp_path):
+    aws = Aws(trusted=True)
+    aws.pages["trust"] = {
+        None: {
+            "EnabledServicePrincipals": [
+                {"ServicePrincipal": "stacksets.cloudformation.amazonaws.com"},
+            ]
+        }
+    }
+    request = aws.request(tmp_path)
+    report = bootstrap.plan_stackset_admin(**request)
+    assert report["state"] == "pending"
+    assert report["blockers"] == ["trusted_access_readback_mismatch"]
+    assert not request["output"].exists()
+    assert not aws.writes
+
+
+@pytest.mark.parametrize("state", ["denied", "unknown"])
+def test_trust_mismatch_does_not_mask_failed_activation_receipt(tmp_path, state):
+    aws = Aws()
+    aws.activate_error = (
+        denied("ActivateOrganizationsAccess")
+        if state == "denied"
+        else EndpointConnectionError(endpoint_url="https://example.invalid")
+    )
+    _, run = aws.reviewed(tmp_path)
+    assert bootstrap.apply_stackset_admin(**run)["state"] == state
+    aws.trusted = True
+    result = bootstrap.observe_stackset_admin(**run)
+    assert result["state"] == state
+    assert result["blockers"] == [bootstrap.ACTIVATE + "_outcome_unconfirmed"]
+    assert bootstrap.apply_stackset_admin(**run)["state"] == state
+    assert aws.writes == ["activate_organizations_access"]
+
+
+@pytest.mark.parametrize("attempted", [False, True])
+def test_legacy_activation_review_cannot_authorize_new_writes(tmp_path, monkeypatch, attempted):
+    aws = Aws()
+    aws.trust_delayed = True
+    with monkeypatch.context() as old:
+        old.setattr(bootstrap, "TRUST_PRINCIPAL", "stacksets.cloudformation.amazonaws.com")
+        _, run = aws.reviewed(tmp_path)
+        if attempted:
+            assert bootstrap.apply_stackset_admin(**run)["state"] == "pending"
+
+    if attempted:
+        aws.trusted = aws.org_trusted = True
+    observed = bootstrap.observe_stackset_admin(**run)
+    assert observed["state"] == "stale"
+    assert observed["blockers"] == ["reviewed_trusted_access_principal_changed"]
+    assert [row["receipt"] for row in observed["attempts"]] == (["accepted"] if attempted else [])
+    applied = bootstrap.apply_stackset_admin(**run)
+    assert applied["state"] == "stale"
+    assert applied["attempts"] == observed["attempts"]
+    assert aws.writes == (["activate_organizations_access"] if attempted else [])
+
+
+@pytest.mark.parametrize(
+    ("message", "state"),
+    [
+        ("Account used is not a delegated administrator", "pending"),
+        ("Unrelated AWS validation failure", "unknown"),
+    ],
+)
+def test_delegated_profile_readback_after_confirmed_registration(tmp_path, message, state):
+    aws = Aws(trusted=True)
+    _, run = aws.reviewed(tmp_path)
+    aws.delegate_read = ClientError(
+        {"Error": {"Code": "ValidationError", "Message": message}}, "DescribeOrganizationsAccess"
+    )
+    result = bootstrap.apply_stackset_admin(**run)
+    assert result["state"] == state
+    assert result["delegate"] == "registered"
+    assert bootstrap.observe_stackset_admin(**run)["state"] == state
+    assert bootstrap.apply_stackset_admin(**run)["state"] == state
+    assert aws.writes == ["register_delegated_administrator"]
 
 
 def test_pagination_and_unconfirmed_attempt_fence(tmp_path):

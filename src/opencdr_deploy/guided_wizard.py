@@ -1550,7 +1550,7 @@ def start(registry_path, requested_enrollment_mode=None, *, phase=None):
 
 
 def offer_core(registry_path, result, requested_enrollment_mode=None):
-    from . import regional_wizard
+    from . import fleet_wizard, regional_wizard
 
     if not result.get("deployment_verified"):
         return result
@@ -1560,15 +1560,24 @@ def offer_core(registry_path, result, requested_enrollment_mode=None):
         options = {}
         if "connection" not in result:
             options["connect"] = "Connect to Control Plane"
+        elif core is None:
+            options["view"] = "View Control Plane connection JSON"
         if core is None and result.get("delegation") not in {"ready", "not-required"}:
             options["delegate"] = "Set up StackSets delegation for multiple accounts"
         if core is None:
             options["core"] = "Install OpenCDR Core"
         if not options:
             break
+        options["status"] = "Check Fleet Manager status"
         options["exit"] = "Finish for now"
         try:
             step = choose("What next?", options)
+            if step == "view":
+                fleet_wizard.view_connection(plan)
+                continue
+            if step == "status":
+                fleet_wizard.check_status(plan)
+                continue
             if step == "exit":
                 break
             if step == "delegate":

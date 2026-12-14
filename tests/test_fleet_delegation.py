@@ -91,7 +91,16 @@ def setup(tmp_path, monkeypatch):
             return rig.confirm()
         return "yes"
 
+    def sleep(seconds):
+        rig.elapsed += seconds
+        rig.waits.append(seconds)
+        assert len(rig.waits) <= 65, "Delegation did not stop polling"
+        rig.tick()
+
     rig = SimpleNamespace(
+        waits=[],
+        elapsed=0,
+        tick=lambda: pytest.fail("Unexpected wait"),
         aws=aws,
         fleet=fleet,
         approvals=approvals,
@@ -100,6 +109,10 @@ def setup(tmp_path, monkeypatch):
         plan=plan,
         reference=reference,
         run=lambda: fleet_delegation.run(reference, registry),
+        start=lambda: fleet_delegation.start(reference, registry),
+    )
+    monkeypatch.setattr(
+        fleet_delegation, "time", SimpleNamespace(monotonic=lambda: rig.elapsed, sleep=sleep)
     )
     monkeypatch.setattr(fleet_delegation, "_verified", verified)
     monkeypatch.setattr(guide, "inspect_local", lambda _: {"profiles": ["member", "management"]})
@@ -148,21 +161,106 @@ def test_declining_exact_review_performs_no_write(setup):
     assert setup.approvals == [[]] and not setup.aws.writes
 
 
-def test_delayed_trust_then_delegation_resumes_each_original_step_once(setup):
+def test_delayed_trust_and_registration_finish_in_one_review(setup, capsys):
     aws = setup.aws
     aws.trust_delayed = aws.delegation_delayed = True
-    assert setup.run()["state"] == "pending"
-    assert aws.writes == [ACTIVATE]
-    aws.trusted = True
-    assert setup.run()["state"] == "pending"
-    assert aws.writes == [ACTIVATE]
-    aws.org_trusted = True
-    assert setup.run()["state"] == "pending"
-    assert aws.writes == [ACTIVATE, REGISTER]
-    assert setup.run()["state"] == "pending"
-    aws.delegated = True
+
+    def advance():
+        tick = len(setup.waits)
+        assert setup.approvals == [[]]
+        assert aws.writes == ([ACTIVATE] if tick <= 2 else [ACTIVATE, REGISTER])
+        if tick == 1:
+            aws.trusted = True
+        elif tick == 2:
+            aws.org_trusted = True
+        elif tick == 3:
+            aws.delegated = True
+            aws.delegate_read = "DISABLED"
+        elif tick == 4:
+            aws.delegate_read = "ENABLED"
+
+    setup.tick = advance
     assert setup.run()["state"] == "ready"
-    assert aws.writes == [ACTIVATE, REGISTER]
+    assert setup.waits == [5] * 4
+    assert aws.writes == [ACTIVATE, REGISTER] and setup.approvals == [[]]
+    output = " ".join(capsys.readouterr().out.split())
+    assert "Ctrl+C to pause" in output and "ocdr install delegate" in output
+    assert "Organizations to confirm Fleet registration" in output
+    assert "Fleet to verify its delegated StackSets access" in output
+    assert "StackSets delegation verified" in output
+
+
+def test_initial_conflicting_trust_reads_wait_before_reviewing_registration(setup, capsys):
+    aws = setup.aws
+    aws.trusted = True
+
+    def agree():
+        assert not setup.approvals and not aws.writes
+        assert not guide.companion(setup.plan, "fleet", "stackset-admin.json").exists()
+        aws.org_trusted = True
+
+    setup.tick = agree
+    assert setup.run()["state"] == "ready"
+    assert setup.waits == [5]
+    assert setup.approvals == [[]] and aws.writes == [REGISTER]
+    output = " ".join(capsys.readouterr().out.split())
+    assert "CloudFormation and Organizations to agree" in output
+    assert "Only Fleet registration needs approval" in output
+    assert "AWS is applying" not in output
+
+
+def test_interrupt_then_resume_observes_the_original_accepted_registration(setup, capsys):
+    aws = setup.aws
+    aws.trusted = aws.org_trusted = True
+    aws.delegation_delayed = True
+
+    def pause():
+        assert aws.writes == [REGISTER]
+        raise KeyboardInterrupt
+
+    setup.tick = pause
+    assert setup.start()["state"] == "paused"
+    assert "Run ocdr install delegate" in capsys.readouterr().out
+    setup.tick = lambda: setattr(aws, "delegated", True)
+    assert setup.run()["state"] == "ready"
+    assert setup.waits == [5, 5]
+    assert setup.approvals == [[]] and aws.writes == [REGISTER]
+
+
+@pytest.mark.parametrize("changed", ["principal", "stack"])
+def test_drift_while_waiting_for_trust_blocks_registration(setup, changed):
+    aws = setup.aws
+    aws.trust_delayed = True
+
+    def drift():
+        aws.trusted = aws.org_trusted = True
+        if changed == "principal":
+            aws.profile_role = "AnotherRole"
+        else:
+            setup.fleet["stack_id"] = STACK.replace("11111111-", "99999999-")
+
+    setup.tick = drift
+    if changed == "principal":
+        assert setup.run()["state"] == "stale"
+    else:
+        with pytest.raises(FleetManagerError, match="Fleet changed during review"):
+            setup.run()
+    assert setup.waits == [5]
+    assert setup.approvals == [[]] and aws.writes == [ACTIVATE]
+
+
+def test_wait_slows_down_after_five_minutes_and_keeps_checking(setup, capsys):
+    pending = {"state": "pending", "trust": "enabled", "delegate": "missing"}
+
+    def check():
+        return {"state": "ready"} if setup.elapsed == 330 else pending
+
+    setup.tick = lambda: None
+    assert fleet_delegation._wait(pending, check)["state"] == "ready"
+    assert setup.waits == [5] * 60 + [30]
+    output = " ".join(capsys.readouterr().out.split())
+    assert "00:30 elapsed" in output and "05:00 elapsed" in output
+    assert "Checking every 30 seconds" in output
 
 
 @pytest.mark.parametrize("denied_write", [True, False])
@@ -244,8 +342,7 @@ def test_live_fleet_readback_pending_after_registration_never_means_ready(setup)
     aws = setup.aws
     aws.trusted = aws.org_trusted = aws.delegated = True
     aws.delegate_read = "DISABLED"
-    assert setup.run()["state"] == "pending"
-    assert not setup.approvals and not aws.writes
-    aws.delegate_read = "ENABLED"
+    setup.tick = lambda: setattr(aws, "delegate_read", "ENABLED")
     assert setup.run()["state"] == "ready"
+    assert setup.waits == [5]
     assert not setup.approvals and not aws.writes

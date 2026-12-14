@@ -206,3 +206,130 @@ def test_tampered_handoff_cannot_select_fleet(installed, monkeypatch, field):
     with pytest.raises(FleetManagerError, match="differs from the Fleet installation plan"):
         fleet_installation.reuse(args, config)
     observe.assert_not_called()
+
+
+def test_live_status_from_menu_checks_original_fleet_each_time(installed, monkeypatch, capsys):
+    from botocore.credentials import Credentials
+    from test_guided_fleet_reuse import Response
+
+    from opencdr_deploy import guided_wizard
+
+    args, config, cfn, _, secrets = installed(hosted=True)
+    session = guide.own_session(config["fleet"])
+    session.get_credentials.return_value = Credentials("AKIATESTONLY", "fixture-only")
+    responses = iter([200, 403, 200])
+
+    def get(request, **_):
+        assert request.get_method() == "GET"
+        assert request.full_url == URL + "/management/observer/v1/status"
+        assert request.get_header("Authorization").startswith("AWS4-HMAC-SHA256")
+        return Response(
+            next(responses),
+            {
+                "product": "OpenCDR Fleet Manager",
+                "version": "0.2.0",
+                "fleet_contract_version": "1.0.0",
+                "deployment": {"account_id": FLEET_ACCOUNT, "home_region": REGION, "stage": STAGE},
+                "ignored": EXTERNAL_ID,
+            },
+        )
+
+    monkeypatch.setattr("opencdr_deploy.fleet_api.open_request", get)
+    checks = iter(["Check Fleet Manager status"] * 3 + ["Finish for now"])
+    monkeypatch.setenv("OCDR_SIMPLE_TERMINAL", "1")
+    monkeypatch.setattr("builtins.input", lambda _: next(checks))
+    result = {"plan": str(args.plan), "plan_sha256": args.plan_sha256, "deployment_verified": True}
+    original = dict(result)
+    assert guided_wizard.offer_core(args.plan.parent / "registry.json", result) == original
+    assert next(checks, None) is None and next(responses, None) is None
+    assert cfn.describe_stacks.call_count == 3
+    assert all(
+        call.kwargs == {"StackName": STACK_ID} for call in cfn.describe_stacks.call_args_list
+    )
+    output = " ".join(capsys.readouterr().out.split())
+    assert output.count("Fleet Manager is installed and responding") == 2
+    assert output.count("CREATE_COMPLETE") == 3 and "version 0.2.0" in output
+    assert "The Fleet API check was inconclusive" in output and "execute-api:Invoke" in output
+    assert FLEET_ACCOUNT in output and REGION in output and STAGE in output
+    assert config["fleet"]["profile"] in output and EXTERNAL_ID not in output
+    assert not fleet_installation.local_path(args).exists()
+    secrets.get_secret_value.assert_not_called()
+    cfn.create_change_set.assert_not_called()
+    cfn.execute_change_set.assert_not_called()
+    cfn.list_stack_sets.assert_not_called()
+
+
+@pytest.mark.parametrize("fault", ["replaced", "rollback", "template", "endpoint", "identity"])
+def test_status_never_confirms_an_unverified_fleet(installed, fault, monkeypatch, capsys):
+    from opencdr_deploy import fleet_wizard
+
+    args, _, cfn, stack, secrets = installed()
+    request = Mock(
+        return_value=(
+            200,
+            {
+                "product": "OpenCDR Fleet Manager",
+                "fleet_contract_version": "1.0.0",
+                "deployment": {
+                    "account_id": FLEET_ACCOUNT,
+                    "home_region": REGION,
+                    "stage": "other",
+                },
+            },
+        )
+    )
+    monkeypatch.setattr("opencdr_deploy.fleet_api.FleetAPI.request", request)
+    if fault == "replaced":
+        stack["StackId"] = STACK_ID + "-new"
+    elif fault == "rollback":
+        stack["StackStatus"] = "ROLLBACK_COMPLETE"
+    elif fault == "template":
+        cfn.get_template.return_value["TemplateBody"]["Description"] = "changed"
+    elif fault == "endpoint":
+        stack["Outputs"][0]["OutputValue"] = URL.replace(API_ID, "otherapi12")
+
+    fleet_wizard.check_status({"plan": str(args.plan), "plan_sha256": args.plan_sha256})
+    output = " ".join(capsys.readouterr().out.split())
+    assert "installed and responding" not in output
+    if fault == "identity":
+        request.assert_called_once_with("GET", "/v1/status")
+        assert "Fleet identity or contract" in output and "Fleet is deployed" in output
+    else:
+        request.assert_not_called()
+        assert "installation could not be verified" in output
+        if fault == "rollback":
+            assert "ROLLBACK_COMPLETE" in output
+    secrets.get_secret_value.assert_not_called()
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_saved_connection_can_be_shown_again_only_after_verification(
+    installed, monkeypatch, capsys, changed
+):
+    from opencdr_deploy import guided_wizard
+
+    args, config, _, stack, _ = installed(hosted=True)
+    path = fleet_installation.export_hosted(args, config)
+    if changed:
+        stack["StackId"] = STACK_ID + "-replaced"
+    answers = ["View Control Plane connection JSON"]
+    if not changed:
+        answers.append("Show private JSON to copy now")
+    answers.append("Finish for now")
+    monkeypatch.setattr(guided_wizard.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(guided_wizard.sys.stdout, "isatty", lambda: True)
+    monkeypatch.setenv("OCDR_SIMPLE_TERMINAL", "1")
+    monkeypatch.setattr("builtins.input", lambda _: answers.pop(0))
+    result = {
+        "plan": str(args.plan),
+        "plan_sha256": args.plan_sha256,
+        "deployment_verified": True,
+        "connection": path,
+    }
+    guided_wizard.offer_core(args.plan.parent / "registry.json", result)
+    output = capsys.readouterr().out
+    assert not answers
+    assert ("JSON could not be verified" in output) is changed
+    assert output.count(EXTERNAL_ID) == (0 if changed else 1)
+    assert "opencdr.fleet-installation/v1" not in output
+    assert EXTERNAL_ID not in json.dumps(result)

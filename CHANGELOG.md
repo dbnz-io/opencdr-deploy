@@ -2,6 +2,10 @@
 
 ## 0.13.0 (unreleased)
 
+- Add **Check Fleet Manager status** to verify the original stack and the live
+  Fleet observer API independently of workspace setup.
+- Check the correct Organizations service principal for StackSets. Wait for
+  AWS to confirm delegation automatically, with progress and safe resume.
 - Offer stable GitHub versions in guided setup. Verify the selected tag, Git
   commit, source tree and package. Building a patched checkout is an explicit choice.
 - Build Core with hardened storage and reject incompatible saved StackSet

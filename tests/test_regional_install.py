@@ -1132,7 +1132,9 @@ def test_organization_parent_lookup_reopens_verified_reader_after_login(monkeypa
 
 
 @pytest.mark.usefixtures("choices", "fleet")
-def test_fleet_to_two_core_members_needs_five_choices_before_review(tmp_path, monkeypatch, request):
+def test_fleet_to_two_core_members_needs_five_choices_before_review(
+    tmp_path, monkeypatch, request, capsys
+):
     from opencdr_deploy import guided_scope
 
     source, _, _, _ = request.getfixturevalue("fleet")
@@ -1220,3 +1222,7 @@ def test_fleet_to_two_core_members_needs_five_choices_before_review(tmp_path, mo
     )
     assert next(answers, None) is None and result["setup"] == "paused"
     assert Draft.saved_plan(registry)["plan"] == result["plan"]
+    output = " ".join(capsys.readouterr().out.split())
+    assert "StackSets deploys Core using the administrator profile" in output
+    assert "activate detections" in output
+    assert "Skipping an account excludes it from this deployment" in output
