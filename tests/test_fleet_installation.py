@@ -102,7 +102,11 @@ def installed(tmp_path, monkeypatch, pinned_release):
             "ARN": SECRET_ARN,
             "SecretString": json.dumps(BUNDLE),
         }
-        monkeypatch.setattr(guide, "own_session", Mock(return_value=object()))
+        session = Mock()
+        session.client.return_value = cfn
+        cfn.list_stack_sets.return_value = {"Summaries": []}
+        cfn.describe_organizations_access.return_value = {"Status": "ENABLED"}
+        monkeypatch.setattr(guide, "own_session", Mock(return_value=session))
         services = {"cloudformation": cfn, "secretsmanager": secrets}
         monkeypatch.setattr(guide, "aws_client", lambda _, name: services[name])
         return args, config, cfn, stack, secrets

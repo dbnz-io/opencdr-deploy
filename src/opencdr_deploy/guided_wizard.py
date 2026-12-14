@@ -11,6 +11,7 @@ import textwrap
 from argparse import Namespace
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 
@@ -32,6 +33,7 @@ from . import (
     guided_registration,
     guided_releases,
     stackset_deploy,
+    terminal_ui,
 )
 from . import guided_install as guide
 from .enrollment_discovery import discover_enrollment_candidates
@@ -41,7 +43,8 @@ from .stackset_deploy import CONFIG
 _draft = ContextVar("install_draft", default=None)
 _section = ContextVar("install_section", default="setup")
 _history = ContextVar("install_history", default=None)
-_read_consents = ContextVar("install_read_consents", default=None)
+_profile_consents = ContextVar("install_profile_consents", default=None)
+_storage_target = ContextVar("install_storage_target", default=None)
 FLEET_STAGE_PROMPT = "Stage name for the Fleet Manager installation (one word)"
 CORE_STAGE_PROMPT = "Stage name for the OpenCDR Core installation (one word)"
 
@@ -55,11 +58,13 @@ def recording(draft):
     history = []
     token = _draft.set(draft)
     history_token = _history.set(history)
-    consent_token = _read_consents.set(set())
+    consent_token = _profile_consents.set({})
+    storage_token = _storage_target.set(None)
     try:
         yield history
     finally:
-        _read_consents.reset(consent_token)
+        _storage_target.reset(storage_token)
+        _profile_consents.reset(consent_token)
         _history.reset(history_token)
         _draft.reset(token)
 
@@ -157,13 +162,23 @@ def ask_yes_no(label, default="no"):
 
 
 def _style(text, code):
-    if sys.stdout.isatty() and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb":
-        return f"\033[{code}m{text}\033[0m"
-    return text
+    return terminal_ui.style(text, code)
 
 
 def heading(title):
-    print(f"\n{_style('==>', '1;34')} {_style(title, '1')}")
+    separator = "─" if sys.stdout.encoding and "utf" in sys.stdout.encoding.lower() else "-"
+    width = max(24, min(shutil.get_terminal_size().columns - 1, 72))
+    print("\n" + _style(separator * width, "34"))
+    print(f"{_style('==>', '1;34')} {_style(title, '1')}")
+
+
+def _menu_read(label, titles, *, multiple=False):
+    value = terminal_ui.menu(label, titles, multiple=multiple)
+    if value.casefold() == "/back":
+        raise Back
+    if value.casefold() == "/exit":
+        raise EOFError
+    return value
 
 
 def print_wrapped(text, *, indent="  ", continuation=None, color=None):
@@ -186,13 +201,20 @@ def print_choices(labels):
         print_wrapped(label, indent=prefix, continuation=" " * len(prefix))
 
 
-def choose(label, values):
+def choose(label, values, default=None):
     keys = list(values)
     titles = list(values.values()) if isinstance(values, dict) else keys
     labels = dict(zip(titles, keys, strict=True))
-    print_choices(titles)
+    rich = terminal_ui.interactive()
+    if not rich:
+        print_choices(titles)
     while True:
-        value = ask(label)
+        if rich:
+            value = _menu_read(label, titles)
+        else:
+            value = ask(label, default) if default else ask(label)
+        if rich and value.isdecimal() and len(value) <= 6 and 1 <= int(value) <= len(keys):
+            print_wrapped(terminal_ui.clean(titles[int(value) - 1]), color="36")
         if value in values:
             return value
         if value in labels:
@@ -232,11 +254,39 @@ def display(value):
     print(json.dumps(value, indent=2))
 
 
+def profile_account_hints(profiles):
+    """Read local target hints only. Verify each accepted match with AWS before use."""
+    try:
+        local = get_session().full_config.get("profiles", {})
+    except (BotoCoreError, OSError, ValueError):
+        return {}
+    matches = {}
+    for profile in profiles:
+        if not guide.matches(guide.PROFILE, profile):
+            continue
+        row = local.get(profile, {})
+        role = row.get("role_arn")
+        if role:
+            if not guide.matches(guide.ROLE, role):
+                continue
+            account = role.split(":")[4]
+        else:
+            account = row.get("sso_account_id")
+        if guide.matches(stackset_deploy.ACCOUNT, account):
+            matches[profile] = account
+    return matches
+
+
 def selected_profile(profiles):
     heading("AWS profile")
-    print_choices(profiles)
+    rich = profiles and terminal_ui.interactive()
+    if not profiles:
+        print_wrapped("No named AWS profiles found. Configure AWS access or type a profile name.")
+    elif not rich:
+        print_choices(profiles)
     while True:
-        selection = ask("Enter a profile name or number")
+        label = "Enter a profile name or number"
+        selection = _menu_read(label, profiles) if rich else ask(label)
         if (
             selection.isascii()
             and selection.isdecimal()
@@ -249,10 +299,10 @@ def selected_profile(profiles):
         print("Enter a valid AWS profile name.")
 
 
-def _verify_release(part, directory, pin):
+def _verify_release(part, directory, pin, *, stackset=False):
     directory = str(setup_path(directory).resolve())
     try:
-        manifest, _ = artifacts.load_release(directory, pin)
+        manifest, template = artifacts.load_release(directory, pin)
     except (AttributeError, KeyError, TypeError):
         raise FleetManagerError(
             "The release manifest or template has an unsupported structure"
@@ -261,18 +311,95 @@ def _verify_release(part, directory, pin):
         manifest["product"] == guide.PRODUCTS[part],
         "Release product does not match the selected component",
     )
+    if part == "core":
+        resources = template.get("Resources")
+        feed = resources.get("DetectionFeedTable") if isinstance(resources, dict) else None
+        guide.require(
+            isinstance(feed, dict) and feed.get("Type") == "AWS::DynamoDB::Table",
+            "This Core package lacks detection activation. Choose a compatible Core release.",
+        )
+        if stackset:
+            stackset_deploy.require_core_retention(template)
     return directory, pin, manifest["version"]
 
 
-def _local_release(part, target, component):
+def _supports_core(directory):
+    # The public legacy checkout has the same product name but lacks these resources.
+    import re
+
+    path = directory / "serverless.yml"
+    try:
+        if path.is_symlink() or path.stat().st_size > 2_000_000:
+            return False
+        spec = path.read_bytes()
+        return all(
+            re.search(rb"(?m)^ +" + key + rb":[ \t]*(?:#.*)?$", spec)
+            for key in (b"DetectionFeedTable", b"managementObserver")
+        )
+    except OSError:
+        return False
+
+
+def _nearby_repository(part):
+    """Look only in known project locations. The operator must approve a build."""
+    product = guide.PRODUCTS[part]
+    names = [product, "opencdr-internal"] if part == "core" else [product]
+    here = Path.cwd()
+    roots = [here]
+    if here.name in ("opencdr-deploy", *names):
+        roots.insert(0, here.parent)
+    checkout = Path(__file__).resolve().parents[2]
+    if checkout.name == "opencdr-deploy" and (checkout / ".git").exists():
+        roots.append(checkout.parent)
+    for root in dict.fromkeys(roots):
+        for name in names:
+            directory = root / name
+            if (
+                not directory.is_symlink()
+                and directory.as_posix().isprintable()
+                and (directory / ".git").exists()
+                and (directory / "serverless.yml").is_file()
+                and (directory / "pyproject.toml").is_file()
+                and (part != "core" or _supports_core(directory))
+            ):
+                return str(directory)
+    return None
+
+
+def _download_build(part, target, component):
+    from . import component_source
+
+    commit = component_source.source_pin(part)
+    print_wrapped(f"{component} · github.com/dbnz-io/{guide.PRODUCTS[part]} · {commit}")
+    print_wrapped(
+        "The installer can fetch and verify this exact source revision, then build it "
+        "using Git, Node.js, npm, Python 3.12+ and Serverless. The build runs code and "
+        "can read the selected AWS account. Use /back for other sources."
+    )
+    if ask_yes_no("Download and build this pinned source? Type yes") != "yes":
+        raise Back
+    return component_source.build(part, target)
+
+
+def _local_release(part, target, component, *, found=None):
     from . import local_release
 
+    suggested = found is not None
     while True:
         try:
-            repository = ask(f"{component} repository directory", saved_answer("repository"))
+            suggestion = saved_answer("repository") or _nearby_repository(part)
+            repository = found or ask(f"{component} repository directory", suggestion)
+            found = None
         except Back:
             forget_answer("repository")
             raise
+        guide.require(bool(repository), f"Enter the folder for {guide.PRODUCTS[part]}")
+        if part == "core":
+            guide.require(
+                _supports_core(Path(repository).expanduser()),
+                "This checkout lacks guided detection activation or IAM observer support. "
+                "Choose a compatible Core checkout.",
+            )
         source = local_release.inspect_repository(part, repository)
         _save_choice("repository", source["repository"])
         print(f"Build {component} from Git commit {source['commit']} in {source['repository']}.")
@@ -282,10 +409,15 @@ def _local_release(part, target, component):
             print("Additional source files in this build")
             for name in additions:
                 print(f"  {name}")
-        print("Packaging runs the repository build tools and may read the verified AWS account.")
+        print_wrapped(
+            "Building runs code from this checkout and may read your selected AWS account. "
+            "Continue only if you trust this source."
+        )
         try:
             approved = ask_yes_no("Build this local source? Type yes")
         except Back:
+            if suggested:
+                raise
             print(f"Back to the {component} repository directory.")
             continue
         guide.require(approved == "yes", "Local source build was declined")
@@ -344,34 +476,41 @@ def _release_context(part, target):
     return sha256(json.dumps([part, target, inputs], sort_keys=True).encode()).hexdigest()
 
 
-def release(part, target=None):
-    from . import official_releases
+def release(part, target=None, *, stackset=False):
+    from . import component_source, official_releases, release_choices
 
     component = "Core" if part == "core" else "Fleet Manager"
+    verify = partial(_verify_release, stackset=True) if stackset else _verify_release
     cached_path, cached_pin = saved_answer("release-path"), saved_answer("release-pin")
     context = saved_answer("release-context")
+    manual = False
     if cached_path and cached_pin and context in {None, _release_context(part, target)}:
         try:
-            directory, pin, version = _verify_release(part, cached_path, cached_pin)
-        except (FleetManagerError, OSError, ValueError):
+            directory, pin, version = verify(part, cached_path, cached_pin)
+        except (FleetManagerError, OSError, ValueError) as problem:
+            manual = True
             print(f"The saved {component} artifact could not be verified. Select its source again.")
+            if stackset and isinstance(problem, FleetManagerError):
+                print_wrapped(str(problem), color="33")
         else:
             if context is None:
                 # Older drafts stored the verified portable release without its setup inputs.
                 if saved_answer("release-source") == "Use a reviewed release directory":
                     save_answer("artifact-pin", pin)
                 save_answer("release-context", _release_context(part, target))
-            for key in _release_inputs():
-                if saved_answer(key) is not None:
-                    _checkpoint(draft_key(key))
-            print(f"Using verified {component} {version} from {directory}.")
+            if saved_answer("release-auto") != "yes":
+                for key in _release_inputs():
+                    if saved_answer(key) is not None:
+                        _checkpoint(draft_key(key))
+            print_wrapped(f"Verified saved {component} package · {version}", color="32")
             return directory, pin
 
     product = guide.PRODUCTS[part]
     try:
         approved = guided_releases.reviewed_release(part, product)
-    except (FleetManagerError, OSError, ValueError):
+    except (FleetManagerError, OSError, ValueError, TypeError, AttributeError, KeyError):
         approved = None
+        manual = True
         print(f"The approved {component} catalogue is unavailable or could not be verified.")
     try:
         entry = official_releases.catalogue().get(part)
@@ -379,35 +518,80 @@ def release(part, target=None):
         entry = None
         print(f"The pinned official {component} catalogue could not be verified.")
 
-    heading(f"{component} release source")
     options = {}
+    tags = component_source.tagged_releases(part) if target is not None else {}
+    for tag in tags:
+        options[tag] = lambda tag=tag: release_choices.build(part, target, tag)
+    remote = f"Download and build pinned {component} source"
+    public_source = target is not None and component_source.source_pin(part)
+    if public_source:
+        options[remote] = lambda: _download_build(part, target, component)
+    local = "Build from a local source repository"
     if target is not None:
-        options["Build from a local source repository"] = lambda: _local_release(
-            part, target, component
-        )
+        options[local] = lambda: _local_release(part, target, component)
+    preferred = None
+    official = f"Download the pinned official {component} release"
     if approved:
-        options[f"Use approved {component} {approved[2]} from the signed catalogue"] = lambda: (
-            approved
-        )
+        preferred = f"Use approved {component} {approved[2]} from the signed catalogue"
+        options[preferred] = lambda: approved
     if entry:
-        options[f"Download the pinned official {component} release"] = lambda: (
-            official_releases.fetch_component(part, entry)
-        )
+        preferred = preferred or official
+        options[official] = lambda: official_releases.fetch_component(part, entry)
     options["Use a reviewed release directory"] = lambda: _artifact_release(part, component)
 
     def select():
-        choice = choose(f"{component} release source", [*options, "Back", "Save and exit"])
+        heading(f"{component} package")
+        if manual:
+            print_wrapped("Choose a trusted package source to continue.")
+        if target is not None:
+            choice = release_choices.pick(part, component, options)
+        else:
+            choice = choose(f"{component} release source", [*options, "Back", "Save and exit"])
         if choice == "Save and exit":
             raise EOFError
         if choice == "Back":
             raise Back
         return choice
 
-    source = None
+    previous = saved_answer("release-source")
+    # An incomplete tag selection or an automatically suggested local checkout
+    # never authorizes executing code after a pause. Verified artifacts resume above.
+    if previous in tags or (previous == local and saved_answer("release-auto") == "yes"):
+        forget_answer("release-source")
+        forget_answer("release-auto")
+        previous = None
+    source = previous if previous in options and not manual else None
+    automatic = saved_answer("release-auto") == "yes"
+    if not previous and not manual and preferred:
+        source = preferred
+        automatic = True
+    if source and automatic:
+        save_answer("release-source", source)
+        save_answer("release-auto", "yes")
+    elif source:
+        _checkpoint(draft_key("release-source"))
     while True:
-        source = source or saved("release-source", select, lambda value: value in options)
+        if source is None:
+            source = select()
+            forget_answer("release-auto")
+            _save_choice("release-source", source)
+        if entry and source == official:
+            print_wrapped(f"Checking the official {component} package and downloading if needed…")
         try:
             directory, pin, version = options[source]()
+            if part == "core" or source in tags:
+                directory, pin, version = verify(part, directory, pin)
+            if source in tags:
+                guide.require(
+                    version == source[1:], "The package version differs from the selected tag."
+                )
+        except Back:
+            if source != remote:
+                raise
+            forget_answer("release-auto")
+            forget_answer("release-source")
+            source = None
+            continue
         except (FleetManagerError, BotoCoreError, ClientError, OSError, ValueError) as problem:
             print(_setup_error(problem))
             action = choose(
@@ -426,7 +610,7 @@ def release(part, target=None):
         save_answer("release-path", directory)
         save_answer("release-pin", pin)
         save_answer("release-context", _release_context(part, target))
-        print(f"Verified {component} {version} from {directory}.")
+        print_wrapped(f"Verified {component} package · {version}", color="32")
         return directory, pin
 
 
@@ -505,13 +689,55 @@ def _refresh_sso(profile, error):
     return True
 
 
-def identity_input(profile, *, required=False, expected=None):
-    consents = _read_consents.get()
-    binding = (profile, expected)
+def deployment_storage_notice():
+    print_wrapped(
+        "For each deployment Region, OpenCDR automatically reuses a verified S3 bucket "
+        "or creates a private, encrypted bucket in the deployment profile's account."
+    )
+    print_wrapped(
+        "For StackSets, OpenCDR also updates a verified legacy OpenCDR bucket policy if needed."
+    )
+    print_wrapped(
+        "New buckets are versioned and kept after uninstall. S3 storage and requests "
+        "may incur charges. You review Fleet and Core deployments separately."
+    )
+
+
+def storage_setup_authorized(profile, account):
+    """Only the currently verified deployment profile may set up storage in this run."""
+    return _draft.get() is not None and _storage_target.get() == (profile, account)
+
+
+def remember_verified_profile(profile, account, *, deployment_storage):
+    key = f"verified-account/{profile}"
+    guide.require(
+        saved_answer(key) in {None, account},
+        "This AWS profile now points to a different account. "
+        "Restore the original profile or start over with the new account.",
+    )
+    save_answer(key, account)
+    if deployment_storage and _draft.get() is not None:
+        _storage_target.set((profile, account))
+
+
+def identity_input(
+    profile, *, required=False, expected=None, scope="Fleet", deployment_storage=False
+):
+    consents = _profile_consents.get()
+    binding = (profile, expected, deployment_storage)
+    if deployment_storage:
+        _storage_target.set(None)
     if consents is None or binding not in consents:
-        heading("AWS permission check")
-        print("OpenCDR checks AWS identity, Regions, and installation access with read-only calls.")
-        if ask_yes_no(f"Allow AWS checks using profile {profile}? Type yes") != "yes":
+        if deployment_storage:
+            heading("AWS access and deployment storage")
+            print_wrapped("OpenCDR checks your AWS identity, Regions and installation access.")
+            deployment_storage_notice()
+            prompt = f"Allow AWS checks and automatic S3 setup using profile {profile}? Type yes"
+        else:
+            heading("AWS permission check")
+            print_wrapped("OpenCDR checks AWS identity and access with read-only calls.")
+            prompt = f"Allow AWS checks using profile {profile}? Type yes"
+        if ask_yes_no(prompt) != "yes":
             guide.require(not required, "The selected profile needs AWS identity verification")
             return None, None
     while True:
@@ -530,20 +756,25 @@ def identity_input(profile, *, required=False, expected=None):
             print(f"AWS could not verify {profile}. Check access before retrying this profile.")
         else:
             if expected is None or account == expected:
-                key = f"verified-account/{profile}"
-                previous = saved_answer(key)
-                guide.require(
-                    previous in {None, account},
-                    "This AWS profile now points to a different account. "
-                    "Restore the original profile or start over with the new account.",
-                )
-                save_answer(key, account)
                 if consents is not None:
-                    consents.add(binding)
+                    guide.require(
+                        consents.get(binding, account) == account,
+                        "This profile changed accounts. Restart setup to verify the new account.",
+                    )
+                remember_verified_profile(profile, account, deployment_storage=deployment_storage)
+                if consents is not None:
+                    consents[binding] = account
+                    consents[profile, expected, False] = account
                 print(f"AWS verified account {account} for {profile}.")
                 return session, account
+            if scope == "Management access":
+                raise FleetManagerError(
+                    f"{profile} is signed in to member account {account}. "
+                    f"Choose a profile for management account {expected}. "
+                    "Member accounts are selected separately for Core."
+                )
             print(
-                f"Profile {profile} resolved to account {account}. Fleet is scoped to {expected}."
+                f"Profile {profile} resolved to account {account}. {scope} is scoped to {expected}."
             )
         guide.require(
             ask_yes_no(f"Retry AWS identity verification with {profile}? Type yes") == "yes",
@@ -556,23 +787,39 @@ def artifact_bucket_choice(account, region):
 
 
 def _artifact_bucket_input(profile, session, account, region, *, stackset):
+    """Recheck saved names and provide required deployment storage without another prompt."""
     from . import guided_bucket_setup
 
-    label = (
-        f"Existing, approved Core artifact bucket owned by AWS account {account}"
-        if stackset
-        else "Existing, approved artifact bucket for this account"
-    )
-    key = sha256(f"artifact-bucket/{account}/{region}".encode()).hexdigest()
     draft = _draft.get()
+    key = sha256(f"artifact-bucket/{account}/{region}".encode()).hexdigest()
+    default = artifacts._artifact_bucket_name(account, region)
+    if session is None:
+        # Offline planning has no consent for AWS checks or creation.
+        print_wrapped(f"Offline plan · deployment bucket {default} is unverified.")
+        return default
 
-    def valid(name):
-        return guide.matches(guide.BUCKET, name)
+    pending = draft is not None and key in draft.answers
+    choice = artifact_bucket_choice(account, region)
+    previous = saved_answer(choice)
+    if previous and not pending:
+        # Older drafts accepted arbitrary names after checking only the syntax.
+        if guide.matches(guide.BUCKET, previous):
+            try:
+                guided_releases.verify_artifact_bucket(
+                    session, previous, account, region, stackset=stackset
+                )
+            except (BotoCoreError, ClientError, FleetManagerError, ValueError):
+                pass
+            else:
+                print_wrapped(f"Verified artifact bucket {previous} in {region}.", color="32")
+                return previous
+        forget_answer(choice)
+        print_wrapped(
+            "The saved bucket could not be verified. Checking OpenCDR deployment storage.",
+            color="33",
+        )
 
-    def pending():
-        return draft is not None and key in draft.answers
-
-    def verified_default():
+    if not pending:
         bucket = guided_releases.verified_default_artifact_bucket(
             session, account, region, stackset=stackset
         )
@@ -581,49 +828,51 @@ def _artifact_bucket_input(profile, session, account, region, *, stackset):
                 f"Verified artifact bucket {bucket} in account {account}, Region {region}.",
                 color="32",
             )
-        return bucket
+            return bucket
 
-    def read():
-        bucket = None if pending() else verified_default()
-        prompt = label
-        if not bucket:
-            heading("S3 bucket for deployment packages")
-            print_wrapped(
-                "Use an approved bucket in this account and Region, or set up the default bucket "
-                "here. Fleet and Core use it to upload the Lambda package."
-            )
-            if pending():
-                print_wrapped("A bucket operation is saved. Press Enter to check its progress.")
-            else:
-                print_wrapped("Press Enter to review setting up the default bucket.")
-            print_wrapped("Type an existing bucket name, or enter /exit to save and leave.")
-            prompt = f"AWS account {account} artifact bucket (Enter for guided setup)"
-        while True:
-            answer = ask(prompt, bucket)
-            if valid(answer):
-                return answer
-            if answer:
-                print_wrapped("Enter the approved S3 bucket name.", color="33")
-                continue
-            if not pending() and (bucket := verified_default()):
-                return bucket
-            try:
-                bucket = guided_bucket_setup.run(
-                    profile, account, region, stackset=stackset, draft=draft, key=key
-                )
-            except Back:
-                print_wrapped("Back to the artifact bucket choice. Bucket progress is saved.")
-                continue
-            except (BotoCoreError, ClientError, FleetManagerError) as error:
-                print_wrapped(_setup_error(error), color="33")
-                print_wrapped("Press Enter to check again, type an existing bucket name, or /exit.")
-                continue
-            if bucket:
-                if draft is not None:
-                    draft.forget(key)
-                return bucket
-
-    return saved(artifact_bucket_choice(account, region), read, valid)
+    heading("Deployment storage")
+    print_wrapped(f"Account {account} · Region {region} · profile {profile}")
+    print_wrapped(
+        "OpenCDR stores deployment packages in S3 in this Region. "
+        "Storage and requests can incur charges."
+    )
+    if pending:
+        print_wrapped("Checking the original CloudFormation operation.")
+    try:
+        bucket = guided_bucket_setup.run(
+            profile, account, region, stackset=stackset, draft=draft, key=key
+        )
+    except ClientError as error:
+        if error.operation_name not in {
+            "CreateChangeSet",
+            "DescribeChangeSet",
+            "DescribeStacks",
+            "ExecuteChangeSet",
+            "GetTemplate",
+            "ListChangeSets",
+        }:
+            raise
+        if guided_bucket_setup.access_denied(error):
+            raise FleetManagerError(
+                f"AWS denied cloudformation:{error.operation_name} for profile {profile}. "
+                f"Check permissions for opencdr-artifacts-{region} in account {account} "
+                f"and Region {region}, then resume the saved installation."
+            ) from None
+        raise FleetManagerError(
+            f"CloudFormation could not complete {error.operation_name} for "
+            f"opencdr-artifacts-{region}. Check the stack and its change sets "
+            "in the selected account before resuming the saved installation."
+        ) from None
+    guide.require(
+        bucket == default,
+        f"Deployment storage is still unconfirmed. Check opencdr-artifacts-{region} in "
+        "CloudFormation and resume the saved installation to check the same operation.",
+    )
+    if draft is not None:
+        draft.forget(key)
+        if pending and previous:
+            forget_answer(choice)
+    return bucket
 
 
 def deployment_stage(part, *, key=None, stackset=False):
@@ -746,6 +995,8 @@ def deployment_input(
     target = deployment_target(
         part, profile, session, account, stackset=stackset, region=region, stage=stage
     )
+    if stackset and reviewed_release is None:
+        reviewed_release = release(part, guide.part_scope(target), stackset=True)
     config = complete_deployment_target(
         part, target, reviewed_release=reviewed_release, selected_principals=selected_principals
     )
@@ -754,7 +1005,7 @@ def deployment_input(
 
 def target_input(part, profiles):
     profile = selected_profile(profiles)
-    session, account = identity_input(profile)
+    session, account = identity_input(profile, deployment_storage=True)
     return deployment_input(part, profile, session, account)
 
 
@@ -763,6 +1014,8 @@ def stackset_input(fleet, fleet_session, profiles):
     account = fleet["account_id"]
     verified = fleet_session is not None
     reuse = "Reuse verified Fleet profile" if verified else "Verify and reuse Fleet profile"
+    if verified:
+        deployment_storage_notice()
     print(f"1. {reuse} {profile} (AWS account {account})")
     print("2. Select a different StackSet administrator profile")
     selection = ask("StackSet administrator profile (enter 1 or 2)", "1" if verified else None)
@@ -775,11 +1028,16 @@ def stackset_input(fleet, fleet_session, profiles):
             alternate != profile, "Choose a separate profile or select the Fleet profile option"
         )
         profile = alternate
-        session, account = identity_input(profile, required=True)
+        session, account = identity_input(profile, required=True, deployment_storage=True)
     elif verified:
         session = fleet_session
+        if _draft.get() is not None:
+            guide.verify_account(session, account)
+            remember_verified_profile(profile, account, deployment_storage=True)
     else:
-        session, account = identity_input(profile, required=True, expected=account)
+        session, account = identity_input(
+            profile, required=True, expected=account, deployment_storage=True
+        )
     return deployment_input("core", profile, session, account, stackset=True)
 
 
@@ -805,7 +1063,12 @@ def org_units(client):
 
 def _organization_identity(client):
     org = client.describe_organization().get("Organization", {})
-    return org.get("Id"), org.get("ManagementAccountId") or org.get("MasterAccountId")
+    account = org.get("ManagementAccountId") or org.get("MasterAccountId")
+    guide.require(
+        not org.get("MasterAccountId") or org["MasterAccountId"] == account,
+        "AWS returned conflicting Organization management accounts.",
+    )
+    return org.get("Id"), account
 
 
 def _organization_scope(core, session, fleet):
@@ -892,6 +1155,11 @@ def _organization_inventory(core, session, admin, fleet, org_id, management):
 
 
 def _select_org_targets(key, prompt, options, pattern, *, complete=False, excluded=()):
+    options = {
+        ident: name
+        for ident, name in options.items()
+        if ident not in excluded and guide.matches(pattern, ident)
+    }
     by_number = {str(index): ident for index, ident in enumerate(options, 1)}
     default = next(iter(options)) if complete and len(options) == 1 else None
 
@@ -903,7 +1171,11 @@ def _select_org_targets(key, prompt, options, pattern, *, complete=False, exclud
             and all(ident not in excluded and guide.matches(pattern, ident) for ident in values)
         )
 
-    if not valid(saved_answer(key) or ""):
+    menu = options and terminal_ui.interactive()
+    titles = [
+        f"{ident}   {terminal_ui.clean(name)}" if name else ident for ident, name in options.items()
+    ]
+    if not menu and not valid(saved_answer(key) or ""):
         if options:
             print_choices(
                 [f"{name} ({ident})" if name else ident for ident, name in options.items()]
@@ -915,7 +1187,23 @@ def _select_org_targets(key, prompt, options, pattern, *, complete=False, exclud
             print_wrapped("Press Enter to use the single discovered choice.")
 
     def read():
-        value = ask(prompt, default)
+        if options:
+            group = (
+                "listed eligible accounts" if pattern == stackset_deploy.ACCOUNT else "listed OUs"
+            )
+            if menu:
+                print_wrapped(f"+ Select all {group}    - Clear selection")
+            else:
+                print_wrapped(f"Enter all to select all {group}.")
+            if len(options) > stackset_deploy.MAX_ACCOUNTS:
+                print_wrapped(
+                    f"Choose up to {stackset_deploy.MAX_ACCOUNTS} per plan. "
+                    "Additional targets need a separate plan."
+                )
+        value = _menu_read(prompt, titles, multiple=True) if menu else ask(prompt, default)
+        if options and value.casefold() in {"all", "all-eligible"}:
+            # Save exact IDs so resuming a draft cannot include newly discovered accounts.
+            return " ".join(options)
         return " ".join(by_number.get(item, item) for item in value.replace(",", " ").split())
 
     return saved(
@@ -926,7 +1214,11 @@ def _select_org_targets(key, prompt, options, pattern, *, complete=False, exclud
     ).split()
 
 
-def org_input(core, session, mode, profiles, *, fleet=None):
+def org_input(core, session, mode, profiles, *, fleet=None, streamlined=False):
+    if streamlined:
+        from .guided_scope import select_organization
+
+        return select_organization(core, session, mode, profiles, fleet)
     heading("AWS Organization")
     org_id, management = _organization_scope(core, session, fleet)
     call_as = "self" if core["account_id"] == management else "delegated-admin"
@@ -1139,72 +1431,206 @@ def display_organization_roles(config):
     print(f"Core artifact bucket: {core['artifact_bucket']} · AWS account {core['account_id']}")
 
 
+def _welcome(registry_path):
+    from .wizard_draft import Draft
+
+    heading(f"OpenCDR installation (ocdr {__version__})")
+    print_wrapped(
+        "Fleet Manager manages Core agents. OpenCDR Core runs detections in your AWS accounts."
+    )
+    print_wrapped(
+        "For multiple accounts, start with Fleet Manager. For one independent account, choose Core."
+    )
+    choices = {"fleet": "Fleet Manager installation", "core": "OpenCDR Core installation"}
+    for part, name in (("fleet", "Fleet Manager"), ("core", "OpenCDR Core")):
+        try:
+            if Draft.has_progress(registry_path, fleet=part == "fleet"):
+                choices[f"resume-{part}"] = f"Resume {name}"
+        except FleetManagerError as error:
+            print_wrapped(_setup_error(error), color="33")
+    choices["exit"] = "Exit"
+    return choose("Choose an installation", choices)
+
+
+def _connect(reference):
+    from . import fleet_control_plane
+
+    return fleet_control_plane.connect(reference)
+
+
+def _used_fleet(result, reference):
+    """Only suggest a workspace connection for the Fleet in this Core plan."""
+    from . import fleet_installation, fleet_wizard, regional_install
+
+    if not reference or not result.get("plan") or not result.get("targets"):
+        return False
+    try:
+        _, parent = regional_install.open_parent(fleet_wizard.plan_args(result))
+        local = guide.read_json(
+            fleet_installation.local_path(fleet_wizard.plan_args(reference)), private=True
+        )
+        fleet = local["fleet"]
+        return (
+            local["plan_sha256"] == reference["plan_sha256"]
+            and bool(parent["cohorts"])
+            and all(
+                row["config"].get("fleet", {}).get("stack_id") == fleet["stack_id"]
+                for row in parent["cohorts"]
+            )
+        )
+    except (*regional_install.REGIONAL_FAILURES, KeyError, TypeError):
+        return False
+
+
+def _after_core(result, registry_path=None, *, fleet_reference=None):
+    if result.get("setup") not in {"complete", "partial"}:
+        return result
+    from . import fleet_wizard, regional_install
+    from .guided_collection import offer_collection
+
+    reference = fleet_reference
+    if registry_path and result.get("setup") == "complete":
+        try:
+            reference = fleet_wizard.last_installation(registry_path)
+        except regional_install.REGIONAL_FAILURES:
+            reference = None
+    installed = reference if _used_fleet(result, reference) else None
+    offer_collection(result, installed)
+    if registry_path and installed:
+        print_wrapped(
+            "Optional · run ocdr install connect to connect this Fleet to the Control Plane."
+        )
+    return result
+
+
 def start(registry_path, requested_enrollment_mode=None, *, phase=None):
     from . import fleet_wizard, regional_wizard
 
     terminal()
-    if phase is None:
-        heading(f"OpenCDR installation (ocdr {__version__})")
-        print_wrapped(
-            "Fleet Manager manages Core agents. OpenCDR Core runs detections in your AWS accounts."
-        )
-        try:
-            phase = choose(
-                "Choose an installation",
-                {
-                    "fleet": "Fleet Manager installation",
-                    "core": "OpenCDR Core installation",
-                    "exit": "Exit",
-                },
+    try:
+        if phase in {"connect", "delegate"}:
+            reference = fleet_wizard.last_installation(registry_path)
+            guide.require(
+                reference, "Install and verify Fleet Manager with ocdr install fleet first."
             )
-        except (Back, EOFError, KeyboardInterrupt):
-            phase = "exit"
-    if phase == "exit":
+            if phase == "delegate":
+                from . import fleet_delegation
+
+                status = fleet_delegation.start(reference, registry_path)
+                ready = status["state"] in {"ready", "not-required"}
+                return {"setup": "complete" if ready else "partial", "delegation": status["state"]}
+            return _connect(reference)
+        while True:
+            choice = phase or _welcome(registry_path)
+            if choice == "exit":
+                return {"setup": "exited"}
+            resume = choice.startswith("resume-")
+            if choice in {"core", "resume-core"}:
+                result = regional_wizard.start(
+                    registry_path, requested_enrollment_mode, core_only=True, resume_saved=resume
+                )
+                if result.get("setup") == "fleet":
+                    phase = "fleet"
+                    continue
+                if result.get("setup") != "back":
+                    return _after_core(result, registry_path)
+            else:
+                guide.require(
+                    choice in {"fleet", "resume-fleet"},
+                    "Choose Fleet Manager or Core installation.",
+                )
+                result = fleet_wizard.start(registry_path, resume_saved=resume)
+                if result.get("setup") != "back":
+                    result = offer_core(registry_path, result, requested_enrollment_mode)
+                    if result.get("setup") != "back":
+                        return result
+            phase = None
+    except (Back, EOFError, KeyboardInterrupt):
         return {"setup": "exited"}
-    guide.require(phase in {"fleet", "core"}, "Choose Fleet Manager or Core installation.")
-    if phase == "core":
-        return regional_wizard.start(registry_path, requested_enrollment_mode, core_only=True)
-    result = fleet_wizard.start(registry_path)
-    return offer_core(registry_path, result, requested_enrollment_mode)
 
 
 def offer_core(registry_path, result, requested_enrollment_mode=None):
     from . import regional_wizard
 
-    if result.get("deployment_verified"):
-        print_wrapped("You can continue in this terminal or run ocdr install core later.")
+    if not result.get("deployment_verified"):
+        return result
+    plan = {key: result[key] for key in ("plan", "plan_sha256")}
+    core = None
+    while True:
+        options = {}
+        if "connection" not in result:
+            options["connect"] = "Connect to Control Plane"
+        if core is None and result.get("delegation") not in {"ready", "not-required"}:
+            options["delegate"] = "Set up StackSets delegation for multiple accounts"
+        if core is None:
+            options["core"] = "Install OpenCDR Core"
+        if not options:
+            break
+        options["exit"] = "Finish for now"
         try:
-            step = choose("What next?", ["Continue to Core installation", "Finish for now"])
-        except (Back, EOFError, KeyboardInterrupt):
-            return result
-        if step == "Continue to Core installation":
-            plan = {key: result[key] for key in ("plan", "plan_sha256")}
-            return {
-                "fleet": result,
-                "core": regional_wizard.start(
-                    registry_path, requested_enrollment_mode, core_only=True, fleet_plan=plan
-                ),
-            }
-    return result
+            step = choose("What next?", options)
+            if step == "exit":
+                break
+            if step == "delegate":
+                from . import fleet_delegation
+
+                result["delegation"] = fleet_delegation.start(plan, registry_path)["state"]
+                continue
+            if step == "connect":
+                result.update(_connect(plan))
+                continue
+            selected = regional_wizard.start(
+                registry_path, requested_enrollment_mode, core_only=True, fleet_plan=plan
+            )
+            if selected.get("setup") in {"back", "fleet"}:
+                continue
+            core = _after_core(selected, fleet_reference=plan)
+            if core.get("setup") != "complete" or not _used_fleet(core, plan):
+                break
+        except Back:
+            return {"setup": "back"}
+        except (EOFError, KeyboardInterrupt):
+            break
+    if core is None:
+        print_wrapped("Run ocdr install core whenever you’re ready to install agents.")
+        return result
+    return {"fleet": result, "core": core, "setup": core.get("setup")}
 
 
-def confirm(path, pin, action, *, digest=None, show_review=True):
+def confirm(path, pin, action, *, digest=None, show_review=True, native_path=None):
+    from . import guided_review
+
     def pinned():
         if digest is None:
-            return guide.read_json(path, pin)
-        document = guide.read_json(path)
-        guide.require(digest(document) == pin, "The reviewed document changed")
-        return document
+            document = guide.read_json(path, pin)
+        else:
+            document = guide.read_json(path)
+            guide.require(digest(document) == pin, "The reviewed document changed")
+        native = None
+        if native_path is not None:
+            expected = document.get("native_plan_sha256")
+            guide.require(guide.matches(guide.SHA, expected), "Missing native review digest")
+            native = guide.read_json(native_path, expected)
+        return document, native
 
-    document = pinned()
+    document, native = pinned()
+    print_wrapped(action, color="1;36")
     if show_review:
-        display(document)
-    print(f"{action}. Review SHA-256: {pin}")
-    guide.require(
-        ask_yes_no("Confirm this exact action? Type yes") == "yes",
-        "No approval recorded for this step",
-    )
-    pinned()
+        guided_review.summarize(document, native)
+    print_wrapped("Type details for the full review. Press Enter to pause without approving.")
+    while True:
+        reply = ask("Confirm this exact action? Type yes", "no").casefold()
+        if reply == "details":
+            print_wrapped(f"Review SHA-256 · {pin}")
+            display(document)
+            if native is not None:
+                display(native)
+        elif reply in {"yes", "no"}:
+            guide.require(reply == "yes", "No approval recorded for this step")
+            pinned()
+            return
+        else:
+            print_wrapped("Type yes, no, details, /back or /exit.", color="33")
 
 
 def step_args(args, **fields):
@@ -1292,7 +1718,6 @@ def completed_status(args, config, account, member):
     if not activated.exists():
         return "apply activation"
     readback = guided_members.activation_readback(step_args(args, **member), config)
-    display(readback)
     guide.require(readback["active"], "Core activation cannot currently be verified")
     if "fleet" not in config:
         return None
@@ -1307,7 +1732,6 @@ def completed_status(args, config, account, member):
         ),
         config,
     )
-    display(result)
     if result["state"] == "absent":
         return "register Core"
     if result["state"] == "registration-unconfirmed":
@@ -1463,9 +1887,13 @@ def infrastructure_step(args, config, step):
         return guided_organization.prepare(args, config)
     if step == "apply original AWS Trust and delegation":
         native, review = guided_organization.refs(args)
-        display(guide.read_json(native))
         pin = existing_pin(review)
-        confirm(review, pin, "Apply the exact reviewed AWS trusted access or delegation")
+        confirm(
+            review,
+            pin,
+            "Apply the exact reviewed AWS trusted access or delegation",
+            native_path=native,
+        )
         return guided_organization.apply(step_args(args, review_sha256=pin), config)
     command, part = step.lower().split()
     if command == "prepare":
@@ -1473,11 +1901,18 @@ def infrastructure_step(args, config, step):
             confirm(args.plan, args.plan_sha256, f"Prepare {part} artifacts and change set")
         return guide.prepare(step_args(args, part=part), config)
     review = guide.companion(args.plan, part, "review.json")
+    native = None
     if part == "core" and config["mode"] == "organization":
         display_organization_roles(config)
-        display(guide.read_json(guide.companion(args.plan, part, "stackset.json")))
+        native = guide.companion(args.plan, part, "stackset.json")
+    else:
+        from . import guided_review
+
+        plan = guide.read_json(args.plan, args.plan_sha256)
+        guided_review._permissions(plan)
+        guided_review._roles(config[part].get("principal_arns", []))
     pin = existing_pin(review)
-    confirm(review, pin, f"Apply {part} infrastructure")
+    confirm(review, pin, f"Apply {part} infrastructure", native_path=native)
     return guide.apply(step_args(args, part=part, review_sha256=pin), config)
 
 
@@ -1494,13 +1929,24 @@ def members_step(args, config, step, context):
         return {"account": account, "administrator_profile": profile}
     member = context["member"]
     if step == "advance native Core backfill":
-        confirm(
-            args.plan,
-            args.plan_sha256,
-            f"Advance one bounded retained-source backfill batch for {account}",
-            show_review=False,
+        job = context.get("approved_job")
+        if not job:
+            confirm(
+                args.plan,
+                args.plan_sha256,
+                f"Advance one bounded retained-source backfill batch for {account}",
+                show_review=False,
+            )
+        return guided_members.backfill(
+            step_args(
+                args,
+                **member,
+                apply=True,
+                approved_job=job,
+                approved_revision=context.get("approved_revision"),
+            ),
+            config,
         )
-        return guided_members.backfill(step_args(args, **member, apply=True), config)
     activation = guide.companion(args.plan, "member", f"{account}.activation.json")
     if step == "prepare activation":
         return guide.activation_plan(
@@ -1508,7 +1954,7 @@ def members_step(args, config, step, context):
                 args,
                 **member,
                 backfill_id=context["backfill_id"],
-                reason=ask("Reason for reviewed Core runtime activation"),
+                reason=f"Activate Core for the reviewed installation in account {account}",
                 output=activation,
             ),
             config,

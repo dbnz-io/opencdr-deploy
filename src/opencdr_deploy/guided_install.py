@@ -434,6 +434,10 @@ def plan(config, output):
         ),
     }
     if config["mode"] == "fleet":
+        # The plan digest determines the CREATE change-set name. A fresh attempt
+        # must have its own identity even with identical release and target inputs.
+        # Resuming reads the original pinned bytes, including pre-attempt-ID plans.
+        reviewed["attempt_id"] = uuid.uuid4().hex
         effects = reviewed["effects"]
         effects.pop("core_trust")
         effects.pop("organizations")
@@ -682,6 +686,16 @@ def native_args(args, config, record):
     )
 
 
+class FleetTableConflict(FleetManagerError):
+    def __init__(self, tables):
+        self.tables = tables
+        super().__init__(
+            "Fleet Manager cannot create tables that already exist: "
+            + ", ".join(tables)
+            + ". Review the existing storage or choose a different environment."
+        )
+
+
 def prepare(args, config):
     part = args.part
     target = selected_target(config, part)
@@ -705,6 +719,7 @@ def prepare(args, config):
         native = stackset_deploy.plan(
             argparse.Namespace(
                 **scope_arguments(config, roles.values()),
+                parallel_create=True,
                 profile=target["profile"],
                 directory=Path(target["release_directory"]),
                 sha256=target["release_sha256"],
@@ -731,6 +746,12 @@ def prepare(args, config):
             manifest["product"] == PRODUCTS[part],
             "Pinned release does not match the selected installation",
         )
+        if part == "fleet":
+            from . import fleet_table_check
+
+            tables = fleet_table_check.conflicts(session, target, template)
+            if tables:
+                raise FleetTableConflict(tables)
         polling = (
             False
             if part == "fleet" and "DetectionPollingEnabled" in template["Parameters"]
@@ -1050,7 +1071,7 @@ def registration_evidence(args, config, account, member, fleet_api):
 
 
 def status(args, config):
-    from . import guided_registration
+    from . import guided_fleet_reuse, guided_registration
 
     @cache
     def fleet_api():
@@ -1068,6 +1089,8 @@ def status(args, config):
         if part == "fleet" and is_reused_fleet(config):
             try:
                 fleet_verified(args, config)
+            except guided_fleet_reuse.FleetRollbackError:
+                result.update(state="UPDATE_ROLLBACK_COMPLETE", deployment_verified=False)
             except (FleetManagerError, OSError, BotoCoreError, ClientError):
                 result.update(state="reuse-unconfirmed", deployment_verified=False)
             else:
@@ -1091,6 +1114,10 @@ def status(args, config):
             result["state"] = "preparation-unconfirmed" if claim.exists() else "not-prepared"
             if claim.exists():
                 result["preparation_record"] = str(claim)
+                if part == "fleet":
+                    from . import fleet_preparation
+
+                    result.update(fleet_preparation.inspect(args, config, claim))
             continue
         try:
             record = read_review(args, part, config)
@@ -1127,6 +1154,16 @@ def status(args, config):
                 ):
                     state = "apply-unconfirmed"
                 result.update(state=state, deployment_verified=verified)
+                if (
+                    config["mode"] == "fleet"
+                    and verified
+                    and "platform_connection_file" not in target
+                ):
+                    from . import fleet_control_plane
+
+                    result["control_plane"] = fleet_control_plane.handoff_status(
+                        args, config, stack=remote
+                    )
                 if part == "core" and verified:
                     with suppress(FleetManagerError, OSError):
                         result.update(
@@ -1154,7 +1191,11 @@ def status(args, config):
                     endpoint = core_endpoint(remote, target)
                     if endpoint:
                         result["control_plane"] = core_connection_status(endpoint, target)
-        except (FleetManagerError, OSError, BotoCoreError, ClientError):
+        except (FleetManagerError, OSError, BotoCoreError, ClientError) as error:
+            if getattr(args, "interactive_fleet", False) and isinstance(
+                error, (BotoCoreError, ClientError)
+            ):
+                raise
             result.update(state="unconfirmed", deployment_verified=False)
             if part == "core" and config["mode"] == "organization":
                 result["local_apply_recorded"] = companion(
@@ -1282,7 +1323,13 @@ def connection(args, config):
         require(config["mode"] == "standalone", "This plan has no standalone Core connection")
         return core_connection(args, config)
 
-    private_write(args.output, fleet_connection_bundle(args, config))
+    if config["mode"] == "fleet" and "platform_connection_file" not in config["fleet"]:
+        from . import fleet_control_plane
+
+        bundle = fleet_control_plane.verified_bundle(args, config)
+    else:
+        bundle = fleet_connection_bundle(args, config)
+    private_write(args.output, bundle)
     return {
         "connection": str(args.output),
         "scope_verified": True,
@@ -1656,16 +1703,20 @@ def configure(commands):
     from . import regional_install
 
     install = commands.add_parser(
-        "install", help="install Fleet Manager and OpenCDR Core in guided phases"
+        "install",
+        help="install Fleet Manager and OpenCDR Core in guided phases",
+        description=(
+            "Run ocdr install to open the wizard or resume saved progress. For multiple accounts, "
+            "start with Fleet Manager. For a single independent account, choose OpenCDR Core."
+        ),
     )
     install.add_argument(
         "--enrollment-mode",
         choices=ENROLLMENT_MODES,
         help="prefill Console's desired future Organization enrollment mode",
     )
-    actions = install.add_subparsers(dest="install_command")
-    regional_install.configure(actions)
-    actions.add_parser("fleet", help="install Fleet Manager and save its connection JSON")
+    actions = install.add_subparsers(dest="install_command", metavar="COMMAND")
+    actions.add_parser("fleet", help="install Fleet Manager and save its private configuration")
     core = actions.add_parser("core", help="install Core independently or with an existing Fleet")
     core.add_argument(
         "--enrollment-mode",
@@ -1673,6 +1724,18 @@ def configure(commands):
         choices=ENROLLMENT_MODES,
         help="prefill Console's desired future Organization enrollment mode",
     )
+    actions.add_parser(
+        "connect", help="connect verified Fleet Manager to your Control Plane workspace"
+    )
+    actions.add_parser(
+        "delegate",
+        help="check or set up StackSets delegation for your saved Fleet Manager",
+        description=(
+            "Verify your saved Fleet Manager and its StackSets access. If access is missing, "
+            "choose an Organizations management profile and review the changes before approval."
+        ),
+    )
+    regional_install.configure(actions)
     actions.add_parser(
         "inspect", help="list local tools, profiles and known deployments without calling AWS"
     )
@@ -1825,7 +1888,7 @@ def run(args, registry_path):
         return regional_install.run(args, registry_path)
     if command in {"resume", "status"} and regional_install.is_plan(args.plan, args.plan_sha256):
         return regional_install.run_parent(args, registry_path)
-    if command in (None, "fleet", "core"):
+    if command in (None, "fleet", "core", "connect", "delegate"):
         from .guided_wizard import start
 
         try:
@@ -1919,6 +1982,10 @@ def run(args, registry_path):
             "stackset-receipt": stackset_receipt,
         }
         result = operations[command](args, config)
+    if command in (None, "fleet", "core", "connect", "delegate") or (
+        command == "resume" and config["mode"] == "fleet"
+    ):
+        return int(result.get("setup") == "partial")
     print(json.dumps(result, indent=2))
     if command == "discover-enrollment":
         return int(result["state"] == "unavailable")

@@ -1,4 +1,4 @@
-"""Review, apply, and observe the artifact bucket from the installation wizard."""
+"""Verify, provision and resume required package storage within the authorized install."""
 
 import json
 import re
@@ -6,7 +6,7 @@ import time
 import uuid
 from argparse import Namespace
 
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 from . import artifacts, guided_releases
 from . import guided_install as guide
@@ -31,6 +31,10 @@ RESOURCE_TYPES = {
     "ArtifactBucket": "AWS::S3::Bucket",
     "ArtifactBucketPolicy": "AWS::S3::BucketPolicy",
 }
+
+
+def access_denied(error):
+    return error.response.get("Error", {}).get("Code") in {"AccessDenied", "AccessDeniedException"}
 
 
 def _arn(target, resource, name, identifier):
@@ -60,11 +64,20 @@ def _review_status(cfn, target, operation):
         change = cfn.describe_change_set(ChangeSetName=reference, StackName=target.stack)
     except ClientError as error:
         detail = error.response.get("Error", {})
-        if detail.get("Code") in {"ChangeSetNotFound", "ChangeSetNotFoundException"} or (
-            detail.get("Code") == "ValidationError"
-            and detail.get("Message") == f"Stack with id {target.stack} does not exist"
-        ):
+        if detail.get("Code") in {"ChangeSetNotFound", "ChangeSetNotFoundException"}:
             return {}
+        # DescribeChangeSet uses brackets for a missing stack in a new Region.
+        # DescribeStacks uses "with id". Neither permits a partial name match.
+        if error.operation_name == "DescribeChangeSet" and detail.get("Code") == "ValidationError":
+            if detail.get("Message") in (
+                f"Stack with id {target.stack} does not exist",
+                f"Stack [{target.stack}] does not exist",
+            ):
+                return {}
+            raise guide.FleetManagerError(
+                f"CloudFormation could not verify the bucket change set for {target.stack}. "
+                "Check that stack in the selected account and Region before retrying."
+            ) from None
         raise
     guide.require(
         _arn(target, "changeSet", operation["name"], change.get("ChangeSetId"))
@@ -154,8 +167,32 @@ def _wait(observe, status_key, pending, label):
         previous = status
         if attempt < 44:
             time.sleep(3)
-    wizard.print_wrapped("AWS is still working. Press Enter to check again, or /exit to save.")
+    wizard.print_wrapped("AWS is still working on deployment storage.")
     return observed
+
+
+def _ready_or_missing(session, target, stackset):
+    """A failed lookup is not enough evidence to create a bucket."""
+    try:
+        guided_releases.verify_artifact_bucket(
+            session, target.bucket, target.account_id, target.region, stackset=stackset
+        )
+    except ClientError as error:
+        if error.operation_name == "HeadBucket" and error.response.get("Error", {}).get("Code") in {
+            "404",
+            "NoSuchBucket",
+            "NotFound",
+        }:
+            return False
+    except (BotoCoreError, guide.FleetManagerError, ValueError):
+        pass
+    else:
+        return True
+    raise guide.FleetManagerError(
+        f"Could not verify the deployment bucket {target.bucket}. "
+        f"Check account {target.account_id}, Region {target.region}, and s3:ListBucket access "
+        f"for profile {target.profile} before resuming."
+    ) from None
 
 
 def _verified_bucket(session, target, stackset):
@@ -194,7 +231,7 @@ def _wait_for_bucket(cfn, session, target, stack_id, stackset):
     guide.require(
         stack.get("verified_bucket") == target.bucket,
         "The bucket is not ready for this profile. "
-        "Check the AWS status above or use an approved bucket.",
+        "Check the stack status and this profile's S3 permissions before resuming.",
     )
     wizard.print_wrapped(f"Verified {target.bucket}. Continuing installation setup.", color="32")
     return target.bucket
@@ -214,6 +251,10 @@ def _review(cfn, target, operation, change, expected_template):
         not change.get("NextToken")
         and not change.get("Parameters")
         and not change.get("Capabilities")
+        and not change.get("RoleARN")
+        and not stack.get("RoleARN")
+        and not change.get("NotificationARNs")
+        and not change.get("Tags")
         and template_body(cfn, ChangeSetName=identifier) == expected_template,
         "The AWS change set differs from the expected OpenCDR bucket template",
     )
@@ -255,46 +296,55 @@ def _apply(cfn, session, target, draft, key, operation, change, template, stacks
             == "upgrade",
             "The bucket policy changed after preparation. Check the live bucket before continuing.",
         )
-    wizard.heading("Review the AWS bucket changes")
+    wizard.heading("Verified deployment storage changes")
     wizard.print_wrapped(f"Change set {change['ChangeSetName']} · AWS account {target.account_id}")
     for name, (action, resource) in changes.items():
         wizard.print_wrapped(f"{action} {resource} ({name})")
-    if wizard.ask_yes_no("Apply these bucket changes? Type yes") != "yes":
-        wizard.print_wrapped("The prepared review is saved. Press Enter to revisit it or /exit.")
-        return None
     fresh = _review_status(cfn, target, operation)
     guide.require(
         fresh.get("ChangeSetId") == change["ChangeSetId"]
         and fresh.get("Status") == "CREATE_COMPLETE"
         and fresh.get("ExecutionStatus") == "AVAILABLE"
         and _review(cfn, target, operation, fresh, template) == changes,
-        "The AWS bucket review changed while you were approving it",
+        "The AWS bucket review changed before it could be applied",
     )
     if operation["upgrade"]:
         guide.require(
             artifacts.bootstrap_upgrade_status(session, target.account_id, target.region)
             == "upgrade",
-            "The bucket policy changed while you were approving the change set",
+            "The bucket policy changed before the change set could be applied",
         )
     record = _bind_operation(
         draft, key, target, operation, fresh["ChangeSetId"], fresh["StackId"], applying=True
     )
     target.change_set_arn = record["arn"]
     wizard.heading("Applying the AWS bucket changes")
-    artifacts.execute_change(
-        target,
-        session,
-        create_only=not operation["upgrade"],
-        request_token=operation["name"].removeprefix("opencdr-bootstrap-"),
-    )
+    try:
+        artifacts.execute_change(
+            target,
+            session,
+            create_only=not operation["upgrade"],
+            request_token=operation["name"].removeprefix("opencdr-bootstrap-"),
+        )
+    except ClientError as error:
+        if access_denied(error):
+            # AWS explicitly refused the pre-execution read or ExecuteChangeSet.
+            # Keep the exact prepared change set for a later authorized resume.
+            # Any uncertain acknowledgment keeps the read-only recovery marker.
+            draft.remember(key, json.dumps(operation))
+        raise
     return _wait_for_bucket(
         cfn, session, target, record["stack_id"], stackset or operation["upgrade"]
     )
 
 
 def run(profile, account, region, *, stackset, draft, key):
-    """Return a verified default bucket, or let the wizard ask for another action."""
+    """Use only the authorized install scope and its original storage operation."""
     guide.require(draft is not None, "Run the guided installer to track the bucket operation")
+    guide.require(
+        wizard.storage_setup_authorized(profile, account),
+        "Resume the installation with deployment storage enabled for this profile and account.",
+    )
     target = Namespace(
         profile=profile,
         account_id=account,
@@ -310,6 +360,12 @@ def run(profile, account, region, *, stackset, draft, key):
     operation = _operation(raw, template_digest) if raw else None
     stack = _stack(cfn, target, operation["stack_id"] if operation else None)
     status = stack.get("StackStatus")
+    if operation and operation["applying"]:
+        # An earlier execution may have lost its acknowledgment, even if AWS
+        # still reports the change set as AVAILABLE. Never execute it again.
+        return _wait_for_bucket(
+            cfn, session, target, operation["stack_id"], stackset or operation["upgrade"]
+        )
     if status in PENDING_STACK:
         wizard.heading("Waiting for the AWS bucket stack")
         verify_stackset = stackset or bool(operation and operation["upgrade"])
@@ -332,7 +388,7 @@ def run(profile, account, region, *, stackset, draft, key):
         if existing:
             wizard.print_wrapped("Found an existing AWS bucket change set. Checking its contents.")
         else:
-            wizard.heading("Set up the deployment bucket")
+            wizard.heading("Configuring required deployment storage")
             wizard.print_wrapped(
                 f"{target.bucket} · account {account} · Region {region} · profile {profile}"
             )
@@ -340,12 +396,7 @@ def run(profile, account, region, *, stackset, draft, key):
                 "The bucket is private, encrypted, versioned, and retained. "
                 "S3 storage and requests can incur charges."
             )
-            wizard.print_wrapped(
-                "Preparation creates a CloudFormation review for storage only. "
-                "You approve the bucket changes separately from Fleet and Core deployment."
-            )
-            if wizard.ask_yes_no("Prepare the bucket change set? Type yes") != "yes":
-                return None
+            wizard.print_wrapped("This step only configures storage for deployment packages.")
         operation = {
             "name": existing or "opencdr-bootstrap-" + uuid.uuid4().hex,
             "upgrade": upgrade,
@@ -358,17 +409,25 @@ def run(profile, account, region, *, stackset, draft, key):
 
     change = _review_status(cfn, target, operation)
     verify_stackset = stackset or operation["upgrade"]
-    if not change and operation["applying"]:
-        return _wait_for_bucket(cfn, session, target, operation["stack_id"], verify_stackset)
     if not change and operation["arn"]:
         wizard.print_wrapped(
-            "AWS has not returned the prepared change set. Press Enter to check it again.",
+            "AWS has not returned the prepared change set. Resume setup to check it again.",
             color="33",
         )
         return None
     if not change:
-        if raw and wizard.ask_yes_no("Retry preparation of the same change set? Type yes") != "yes":
-            return None
+        guide.require(
+            not stack or operation["upgrade"],
+            "The bucket stack exists, but its original change set could not be verified. "
+            "Check CloudFormation before continuing.",
+        )
+        if not stack and not operation["upgrade"] and _ready_or_missing(session, target, stackset):
+            wizard.print_wrapped(
+                f"Verified {target.bucket}. Continuing installation setup.", color="32"
+            )
+            return target.bucket
+        if raw:
+            wizard.print_wrapped("Resuming preparation with the original request token.")
         wizard.heading("Preparing the AWS bucket change set")
         target.upgrade_existing = operation["upgrade"]
         result = artifacts.prepare_bootstrap(
@@ -400,6 +459,6 @@ def run(profile, account, region, *, stackset, draft, key):
     guide.require(
         change.get("Status") == "CREATE_COMPLETE" and change.get("ExecutionStatus") == "AVAILABLE",
         "AWS could not prepare or apply the bucket change set. "
-        "Check its status or use another bucket.",
+        f"Check {target.stack} in {region} before resuming the installation.",
     )
     return _apply(cfn, session, target, draft, key, operation, change, template, stackset)

@@ -273,6 +273,21 @@ def verify_organization(client, scope):
     return parents
 
 
+def require_core_retention(template):
+    """Enforce the same storage contract during selection and deployment."""
+    resources = template["Resources"]
+    retain_generated_bucket(template)
+    data_resources = {"AWS::DynamoDB::Table", "AWS::DynamoDB::GlobalTable", "AWS::S3::Bucket"}
+    require(
+        all(
+            item.get("DeletionPolicy") == item.get("UpdateReplacePolicy") == "Retain"
+            for item in resources.values()
+            if item.get("Type") in data_resources
+        ),
+        "StackSets require retention for every persistent Core resource; use a hardened release",
+    )
+
+
 def source_template(directory, release_hash, scope):
     manifest, template = load_release(directory, release_hash)
     require(manifest["product"] == "opencdr", "StackSets deploy a reviewed OpenCDR Core release")
@@ -293,17 +308,8 @@ def source_template(directory, release_hash, scope):
         "Service-managed StackSets require a template without transforms",
     )
     require(METADATA_KEY not in template.get("Metadata", {}), "Recovered storage is not greenfield")
+    require_core_retention(template)
     resources = template["Resources"]
-    retain_generated_bucket(template)
-    data_resources = {"AWS::DynamoDB::Table", "AWS::DynamoDB::GlobalTable", "AWS::S3::Bucket"}
-    require(
-        all(
-            item.get("DeletionPolicy") == item.get("UpdateReplacePolicy") == "Retain"
-            for item in resources.values()
-            if item.get("Type") in data_resources
-        ),
-        "StackSets require retention for every persistent Core resource; use a hardened release",
-    )
     require(
         all(
             item.get("Type") not in {"AWS::CloudFormation::Stack", "AWS::CloudFormation::Macro"}
@@ -566,6 +572,15 @@ def operation_state(cfn, scope, current, plan):
         and status in TERMINAL + IN_PROGRESS,
         "AWS operation identity or state does not match the reviewed deployment",
     )
+    if "operation_preferences" in plan:
+        actual = operation.get("OperationPreferences")
+        expected = plan["operation_preferences"]
+        require(
+            isinstance(actual, dict)
+            and actual.get("RegionOrder") in (None, [], [scope["region"]])
+            and {k: v for k, v in actual.items() if k != "RegionOrder"} == expected,
+            "AWS did not confirm the original reviewed StackSet concurrency settings",
+        )
     return status
 
 
@@ -759,7 +774,7 @@ def read_plan(path, expected, *, applying=False):
     value = json.loads(raw, object_pairs_hook=unique_fields)
     require(
         isinstance(value, dict)
-        and set(value).difference({"member_barrier"})
+        and set(value).difference({"member_barrier", "operation_preferences"})
         == {
             "schema",
             "created_at",
@@ -778,6 +793,15 @@ def read_plan(path, expected, *, applying=False):
     )
     scope = scope_from(value["scope"])
     require(scope == value["scope"], "Reviewed AWS scope is not in its canonical form")
+    if "operation_preferences" in value:
+        # The entire policy is pinned in the native plan. Do not infer parallel
+        # execution from the target count of a previously approved serial plan.
+        require(
+            value["operation"] == "create"
+            and len(scope["target_account_id"]) > 1
+            and digest(value["operation_preferences"]) == digest(_parallel_preferences(scope)),
+            "Invalid reviewed StackSet concurrency settings",
+        )
     require(
         isinstance(value["artifact"], dict)
         and matches(HASH, value["artifact"].get("manifest_sha256"))
@@ -859,7 +883,17 @@ def parameters_from(deployed, artifact):
     ]
 
 
-def deployment_targets(scope):
+def _parallel_preferences(scope):
+    # Strict mode with zero failure tolerance caps effective concurrency at
+    # one. Soft mode stops scheduling on failure but queued accounts can finish.
+    return {
+        **PREFERENCES,
+        "ConcurrencyMode": "SOFT_FAILURE_TOLERANCE",
+        "MaxConcurrentCount": len(scope["target_account_id"]),
+    }
+
+
+def deployment_targets(scope, *, preferences=None):
     return {
         "DeploymentTargets": {
             "Accounts": scope["target_account_id"],
@@ -867,7 +901,7 @@ def deployment_targets(scope):
             "AccountFilterType": "INTERSECTION",
         },
         "Regions": [scope["region"]],
-        "OperationPreferences": PREFERENCES,
+        "OperationPreferences": dict(PREFERENCES if preferences is None else preferences),
     }
 
 
@@ -919,6 +953,12 @@ def plan(args, session=None, *, member_profiles=None):
         "organizational_parents": parents,
         "baseline": baseline,
     }
+    if (
+        getattr(args, "parallel_create", False) is True
+        and result["operation"] == "create"
+        and len(scope["target_account_id"]) > 1
+    ):
+        result["operation_preferences"] = _parallel_preferences(scope)
     if member_profiles is not None:
         from .stackset_upgrade import prepare_barrier
 
@@ -1028,7 +1068,7 @@ def submit(
                 }
         result = cfn.create_stack_instances(
             **client_request(scope, current["StackSetARN"]),
-            **deployment_targets(scope),
+            **deployment_targets(scope, preferences=reviewed.get("operation_preferences")),
             OperationId=op,
         )
     else:

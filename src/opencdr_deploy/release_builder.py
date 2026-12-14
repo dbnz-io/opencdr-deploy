@@ -63,8 +63,10 @@ def export_release(
             return "${Stage}" if substitution else {"Ref": "Stage"}
         return changed if substitution or changed == value else {"Fn::Sub": changed}
 
-    # Keep logical IDs stable across upgrades; transform values only.
-    template = portable(template)
+    # Parameter definitions contain literal defaults and constraints, including regexes.
+    template = {
+        key: value if key == "Parameters" else portable(value) for key, value in template.items()
+    }
     detection_feed = product == "opencdr" and any(
         "DETECTION_FEED_RETENTION_DAYS"
         in resource.get("Properties", {}).get("Environment", {}).get("Variables", {})

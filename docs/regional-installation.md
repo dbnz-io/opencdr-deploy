@@ -1,28 +1,102 @@
 # Regional installation and AWS preflight
 
-Start with `ocdr install` in a terminal and choose **Fleet Manager installation**
-or **OpenCDR Core installation**. Fleet Manager manages and registers Core
-agents. Core runs detections in the AWS accounts and Regions you select.
+Run `ocdr install` in a terminal with access to your named AWS profiles.
+For multiple AWS accounts, start with **Fleet Manager installation**. For one
+independent account, go straight to **OpenCDR Core installation**. Fleet
+Manager manages Core agents. Core runs detections in the accounts and Regions
+you select.
+
+Use the arrow keys and Enter to choose an option. At a multiple-selection
+prompt, use **+** to select all, **-** to clear, Space to toggle one item
+and Enter to continue. Type `/back` to change
+a setup answer or `/exit` to pause. To use simple numbered prompts, run
+`OCDR_SIMPLE_TERMINAL=1 ocdr install`. Use `NO_COLOR=1` to turn off color.
 
 ## Install Fleet Manager
 
-Use `ocdr install fleet` to configure Fleet, review its change set, apply it
-and verify the deployed stack. The stage becomes part of the
-`opencdr-fleet-manager-{stage}` AWS stack name. The installer saves a private Fleet
-configuration JSON for later Core setup. To get a Control Plane connection
-JSON as well, supply that workspace's private Fleet bootstrap file during
-setup. The installer shows the file paths after verifying Fleet. Choose
-**Continue to Core installation** or **Finish for now**.
+Use `ocdr install fleet` to start directly. Select the AWS profile and Region
+for Fleet Manager. The environment defaults to `prod`. Type `/stage` at the
+Region prompt to change it. The environment becomes part of the AWS stack
+name, `opencdr-fleet-manager-{stage}`.
+
+Review the proposed changes and approve deployment. The installer checks AWS
+automatically and saves a private Fleet configuration file after verification.
+It then checks whether Fleet can administer StackSets. For multiple accounts,
+choose **Set up StackSets delegation for multiple accounts** if access is
+missing. A single-account installation can skip this step.
+
+### Deployment storage in a new Region
+
+After you authorize installation, OpenCDR verifies or sets up the package
+bucket automatically in the deployment account and Region. If AWS reports an
+error, keep the saved setup. Resolve the indicated permission or stack issue,
+then resume to check the original operation.
+
+### Reinstall Fleet after removal
+
+To start fresh in the **same account, Region and environment**, first back up
+the data and stop other writers, deployments and integrations. Then run
+`ocdr remove fleet --dry-run`. Choose the installation or its **Fleet data
+only** entry and review permanent deletion. Check every listed resource.
+Repeat without `--dry-run` if you want to proceed.
+
+If a previous install failed before creating resources, the installer can
+also clear its empty CloudFormation review. It checks the original plan,
+the failed change set, the exact stack ID and an empty resource list. A
+deployed or unrecognized replacement blocks cleanup.
+
+After verified deletion, run `ocdr install fleet`. Choose **Start over** if
+an earlier attempt is saved. Select the original Region and environment.
+The new attempt gets its own plan and change-set name.
+
+If you **keep data**, the retained DynamoDB table names can block a fresh
+install. The installer checks the names with `dynamodb:DescribeTable` before
+uploading packages. Keep the original receipts and review storage recovery
+before reusing that data. The recovery command does not cover a full Fleet
+with Case and Library storage. Choose another environment to start separately.
+
+### Set up access for multiple accounts
+
+Run `ocdr install delegate` to check the saved Fleet again without reinstalling.
+Use the profile for the **Organizations management account** shown by the
+installer. The installer suggests matching role or SSO profiles and checks
+the account with AWS. If you selected a member by mistake, choose the
+management profile at the next prompt. Use `/exit` if you need to configure it.
+To check a profile independently, run
+`aws sts get-caller-identity --profile PROFILE --query Account --output text`.
+
+Review the missing changes. Enabling trusted access lets CloudFormation use
+Organizations. Registering the Fleet account as a delegated administrator
+gives it [StackSets authority across the Organization](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/stacksets-orgs-delegated-admin.html).
+The Core target list is separate. Type `details` to see the full review
+and `yes` only if authorized. If AWS is still processing a change, run
+`ocdr install delegate` again to check the original operation. If Fleet
+runs in the management account, it needs no delegation. Check trusted
+access for that account before using it directly.
+
+Choose **Install OpenCDR Core** to use this Fleet or **Finish for now**.
+The workspace connection is separate from StackSets access.
 
 ## Install Core
 
-Use `ocdr install core` to continue later. Choose **Use Fleet from this
-installer** to verify and reuse the original Fleet, or select another
-existing Fleet. Single-account Core also supports independent installation.
-The installer verifies your named AWS profile, discovers its AWS Regions
-and asks which Regions you want to monitor.
-Type Region codes such as `us-east-1`. At a Region prompt, enter `list` to see
-the available Regions.
+Core builds from source use the hardened storage profile. Tables and buckets
+remain after removal and can incur charges. For Organizations, the installer
+checks that the package retains every table and bucket before setup proceeds,
+including when you resume a saved installation.
+
+Use `ocdr install core` to continue later. Choose your account scope and
+verify the saved Fleet by account, Region and environment. If you already
+manage a different Fleet, select the existing Fleet option and choose a saved
+connection or enter its endpoint, account, Region and stage. Use an AWS
+profile authorized to register agents. The installer verifies the Fleet
+stack and its IAM roles for reading Core.
+
+Choose the Regions to monitor from the list AWS returns for your profile.
+You can type Region codes such as `us-east-1,eu-west-1`, enter `list` to see
+available Regions or enter `all-enabled` to select all enabled Regions for
+this profile. Type `/stage` here to change the default Core environment.
+One Region uses a single regional deployment. For more Regions, choose
+one of two layouts.
 
 - **Forward to a home Core.** Choose a Core home Region. For Organization setup,
   each selected account has its own home Core. A reviewed EventBridge stack in
@@ -35,47 +109,63 @@ the available Regions.
   When the same account has multiple Core deployments, their stages are distinct
   to avoid reusing account-wide resource names.
 
-Choose **Reuse an existing Fleet Manager** and use a saved Fleet connection or
-enter its endpoint, account, Region and stage. Select the AWS profile authorized
-to manage its registrations. The installer verifies the Fleet, its physical
-stack and the IAM roles it uses to read Core. Each new Core is verified and
-activated before its reviewed registration. One verified Fleet can be shared
-across the regional Core plans.
-
 ## Choose Organization targets
 
 For the multi-account Core deployment, the StackSet uses the selected AWS
 organizational units (OUs) and the accounts you choose within them. The
 installer offers OUs and eligible accounts discovered using the selected
 management, Core, or Fleet profile with verified access to the same
-Organization. When AWS returns a complete list with one choice, press Enter
-to use it. For other choices, enter the numbers shown or paste the IDs from
-**AWS Organizations → AWS accounts**.
+Organization. When AWS returns a complete inventory, select accounts directly.
+The wizard derives their immediate OUs. For an incomplete hierarchy choose
+which direct OUs to inspect. Space selects a row and Enter confirms the list.
+Press **+** for all listed eligible accounts, or enter `all` in simple mode.
+Simple mode also accepts numbers or IDs separated by spaces. The management
+account is excluded. Review up to 50 accounts per plan. If the inventory is
+partial, only the verified accounts shown can be selected.
+
+The installer can suggest local SSO and role profiles that match the selected
+accounts. It verifies accepted suggestions with AWS and asks you to choose
+where a match is missing or ambiguous. StackSets handles deployment.
+Member profiles are used for preflight, backfill and activation checks.
+Review the profiles and coverage
+before proceeding. The plan applies to the selected accounts only. Future
+enrollment requires separate review in Fleet Manager.
+
+## Choose a version
+
+A saved installation resumes with its verified package. A signed catalogue
+or an official package pinned in the CLI can supply a prebuilt release.
+Otherwise the installer checks stable GitHub releases for the component.
+
+- **Latest release** is selected by default when compatible. Press Enter to
+  download and build it. **Choose another version** lists earlier releases.
+  Without GitHub discovery, the list comes from the installed CLI.
+- A tag by itself cannot authorize running code. OpenCDR verifies the exact
+  commit, build input checksum, project version and portable package.
+  Unreviewed or incompatible versions show the reason they cannot be used.
+- **Build a local patch** allows a modified checkout. Review the directory,
+  commit and included working-tree changes before confirming. Discovery of
+  a nearby checkout never selects this option for you.
+- A reviewed package directory needs an independently verified SHA-256
+  for `release.json`. You can also use a
+  [signed catalogue](manual-installation.md). The separate pinned development
+  source option for Fleet uses the commit shown before download.
+
+Source builds use the repository build tools, Serverless credentials and
+the selected AWS profile. Core also uses Docker for Linux dependencies.
+Core v1.3.0 lacks guided detection activation and the IAM observer.
+Fleet v0.2.0 supports basic installation. For hosted Control Plane connection
+or StackSet operation reporting, use a compatible newer build.
 
 ## Set up the deployment bucket
 
-Enter an approved S3 bucket name in the selected account and Region, or press
-Enter to review setting up the default bucket. The wizard first asks permission
-to prepare a CloudFormation change set. Review the AWS resource changes, then
-approve applying them. The wizard shows stack progress and continues after it
-verifies the bucket. If you close the wizard, continue setup to check the same
-operation. This step prepares storage for deployment packages. Fleet and Core
-deployment have their own review and apply steps.
-
-## Build from a local repository
-
-Under the release source for each new component, choose **Build from a local
-source repository** and enter the path to the Core or Fleet Manager checkout.
-Review the selected Git commit and any working-tree files included in the
-build. The CLI packages the reviewed source in an isolated directory, verifies
-the resulting portable release and records the manifest digest in the plan.
-This path requires the repository's build tools and Serverless credentials.
-The Core build also uses Docker for its Linux Lambda dependencies. Packaging
-uses the named AWS profile for account and configuration reads.
-
-The signed catalogue and reviewed release directory options remain available.
-For a custom prebuilt directory, use the independently approved SHA-256 for
-`release.json` in that directory. A local source build records its own digest.
+Automatic setup uses a small CloudFormation stack in the deployment account.
+It creates a private encrypted versioned bucket before the Lambda ZIP and
+application template can be uploaded. For StackSets it can upgrade a verified
+legacy OpenCDR bucket policy. It verifies the exact storage template and
+changes before application and checks the resulting storage. S3 requests
+and retained storage can incur charges. Fleet and Core deployments still
+require their own infrastructure approvals.
 
 ## Check AWS permissions before writing
 
@@ -112,26 +202,151 @@ and [IAM simulator limits](https://docs.aws.amazon.com/IAM/latest/UserGuide/acce
 The installer lists excluded account and Region pairs before asking whether
 to continue with the passing subset. Its private plan and status keep the
 excluded pairs visible. A block that appears later stops the affected
-regional operation. Choose another reviewed Region from the same plan.
+operation. Other reviewed Regions can continue. To add excluded targets,
+resolve the reported access issues and create a separate plan for them.
+
+## Deploy and verify Core
+
+The installer saves a private plan beside your local registry and works
+through the reviewed Regions in order. For a new multi-account StackSet the
+installer requests parallel deployment to the selected accounts in that
+Region. AWS can run fewer accounts concurrently. The first failure stops
+new work, but queued operations can finish. Previously prepared serial plans
+keep their original settings. Activation and registration remain per account.
+
+1. **Deploy Core.** Review the proposed AWS changes and approve them when
+   ready. For an Organization, confirm the StackSet scope and any requested
+   changes to trusted access or delegated administration. The installer
+   checks deployment and saves the StackSet receipt before activating members.
+2. **Check retained events.** Core gives older functions 16 minutes from the
+   last deployment change to finish. The timer shows only the time remaining.
+   The installer checks the same job again when the wait ends. Each approval
+   covers up to 100 calls for that job in one account and Region, processing
+   at most 10 items per batch. If more batches are needed, resume the plan
+   and review the next set.
+3. **Activate detections.** Approve activation for the displayed Core.
+   The installer supplies the reason and reads the detection feed to confirm
+   that it is active.
+4. **Register with Fleet Manager** if you chose a Fleet. Review the
+   registration for each agent. Writes and triage stay disabled. The
+   installer reads back the registration and checks detection collection
+   separately.
+5. **Review event forwarding** if you selected a home Core. Approve each
+   source Region's change set after its home Core is active. The installer
+   verifies the configuration. Check actual delivery using observed traffic.
+
+The summary shows deployment, detection activation, Fleet registration and
+collection for each account and Region. A registered Core can still show
+**paused** or **catching up** for collection.
+
+## Turn on collection after registration
+
+For a new, dedicated Fleet, the wizard checks that every registration
+belongs to this installation and is ready for first collection. Keep the
+original Fleet and Core plans. Avoid other deployments, registration changes
+and recovery operations while the update runs. Polling affects the whole
+Fleet, including future enabled IAM agents, and can incur AWS charges.
+
+1. Approve preparing a CloudFormation change set. Review the Fleet, profiles,
+   Core accounts and Regions. You can decline and leave detections active.
+2. Review the schedule and Lambda environment updates, then approve applying
+   the change set. The wizard rechecks the registrations and change set before
+   execution. It keeps the existing template and other parameters.
+3. The wizard checks for collection for up to two minutes. If an agent still
+   shows a pending receipt, resume the original Core plan later to check
+   again. If interrupted, resume that same plan to check the AWS operation.
+
+The Fleet profile needs access to read agent recovery status, check the
+recovery lock, scan the registry (`dynamodb:Scan`) and review and execute
+CloudFormation change sets. The Core profiles need permission for transactional
+reads of the relevant records (`dynamodb:GetItem`). For a shared Fleet,
+changed registrations or incomplete evidence, the wizard leaves the polling
+decision to the Fleet administrator.
+
+## Connect a workspace later
+
+For Fleet Manager installed here, choose **Connect to Control Plane** after
+installation or run `ocdr install connect` later. Download the installer input
+from your workspace and supply its private local path. If **I don’t see
+this output** shows two values, type `/paste` to enter
+`PlatformBootstrapRoleArn` and `PlatformExternalId` privately. Review the
+requested AWS changes. After verification, import `*.fleet.connection.json`
+into that workspace or select **Show private JSON to copy now** in a private
+terminal. Never paste the local Core setup file `*.fleet.installation.json`.
+
+## Remove one installation
+
+Run `ocdr list all`, `ocdr list fleet` or `ocdr list core` to inspect local
+registry entries and guided installer records. Entries include the profile
+used, AWS account, Region, stage and a local reference. Check the evidence
+label before assuming deployment completed.
+
+- `ocdr remove fleet` and `ocdr remove core` let you choose one record.
+  Add `--dry-run` to inspect the selection without applying changes.
+- **Local** removes the selected entry from the list and preserves installer
+  evidence. AWS resources stay active and can continue to incur costs.
+- **AWS** appears only when the local evidence identifies the original
+  deployment and physical stack. A configured name or observed endpoint alone
+  offers local removal and Cancel. To uninstall from AWS, select the original
+  installation from `ocdr list`. Forcing `--aws` on a local-only record stops
+  without removing it. For a Core StackSet member the
+  installer targets that one member in one Region and keeps the StackSet.
+  It leaves Organization-wide trusted access and delegation in place.
+
+The Fleet AWS choices have different consequences.
+
+- **Keep Fleet tables and data buckets** removes the application stack and
+  leaves its storage. This is the default for `--aws`. The retained entry
+  appears in `ocdr list fleet` after a confirmed uninstall.
+- **Permanently delete** checks the stack first and requires a second exact
+  phrase for storage after stack removal. It erases the verified Fleet
+  DynamoDB tables, data buckets, object versions, delete markers and unfinished
+  uploads. Shared package storage, separate backups, Core and delegation stay.
+  Previously retained data needs only the storage confirmation.
+- Preview the full scope without writes using
+  `ocdr remove fleet --name REFERENCE --aws --delete-data --dry-run`.
+  Use the reference from `ocdr list fleet`. A read-only check cannot prove
+  that the profile can perform every delete operation.
+
+Keep private receipts and leave external writers stopped throughout removal.
+AWS history must confirm the original stack and storage identities. In
+particular, the original S3 creation event must still be available within
+the 90-day CloudTrail lookup window. If evidence is missing or storage is
+protected, the CLI stops. Removal across resources is not atomic. After an
+interruption, use `ocdr list fleet` to find the current retained reference
+and reopen that data review. Confirmed absences are checked again on resume.
+
+For a read-only AWS review, use
+`ocdr remove core --name REFERENCE --aws --dry-run`. Before confirming a
+real uninstall, stop incoming work, disable dependent registrations,
+disconnect integrations and back up data. The installer checks resource
+policies, worker activity and retained storage. It refuses unverified or
+unsafe targets. Type `details` to see affected resources. Only the exact
+confirmation phrase starts the AWS changes. Lambda workers are paused
+and drained before removal. Retained resources and separate buckets can
+still incur charges.
+
+If interrupted, keep the review files and reopen the original record with
+the same command. Workers may still be paused. After submission, the
+installer checks the original operation without submitting another delete.
+An unconfirmed result keeps the local record for investigation.
 
 ## Continue a reviewed plan
 
-If a setup step fails, retry it or save and exit. You can enter `/exit` at a
-setup prompt or press Ctrl+C. Run `ocdr install` again to continue the saved
-setup or start over. Progress is stored beside your local registry. The wizard
-rechecks AWS identity and access on resume. If a plan already exists, continuing
-checks the original plan's deployment status before showing the reviewed steps.
-Starting over keeps existing plans and receipts on disk.
+Press Ctrl+C during a wait to pause monitoring. AWS operations already
+submitted may continue. Run `ocdr install` and choose **Resume OpenCDR Core**
+or **Resume Fleet Manager**. The installer rechecks identity, access and the
+original deployment before moving on. If AWS has yet to confirm a change,
+keep the original files and check that operation before approving any further
+changes. Starting over keeps existing plans, receipts and AWS resources.
 
-Keep the original regional plan, its SHA-256 and its companion files.
+For manual control, keep the original regional plan, its SHA-256 and its
+companion files. Substitute the actual plan path and digest in these commands.
 
 ```sh
 ocdr install resume --plan ./regional-install.json --plan-sha256 "$PLAN_SHA"
 ocdr install status --plan ./regional-install.json --plan-sha256 "$PLAN_SHA"
 ```
 
-The menu keeps separate progress for each Core deployment and each forwarding
-route. For an uncertain AWS response, reconcile the original result from the
-same plan and receipts. Deployment, activation, Fleet registration and
-forwarding configuration each have separate status. Event delivery must be
-verified from observed traffic.
+The explicit `resume --plan` command lets you select individual deployments
+and routes. Use `ocdr install core` to continue the guided sequence.

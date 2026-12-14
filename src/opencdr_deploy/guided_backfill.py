@@ -75,6 +75,8 @@ def guided_backfill_step(
     template_sha256,
     runtime_sha256,
     allow_mutation=False,
+    approved_job=None,
+    approved_revision=None,
 ):
     """Use one original native job and at most one explicitly approved bounded write."""
     identity = core.config["deployment"]
@@ -97,6 +99,13 @@ def guided_backfill_step(
         raise FleetManagerError("The reviewed Core does not offer native retained-source backfill")
     tables, earliest = observe_target(core, stack_arn, template_sha256, runtime_sha256)
     job_id = "first-install-" + activation.digest([plan_sha256, stack_arn, runtime_sha256])[:32]
+    if (approved_job is not None or approved_revision is not None) and (
+        approved_job != job_id
+        or type(approved_revision) is not int
+        or approved_revision < 0
+        or not allow_mutation
+    ):
+        raise FleetManagerError("The reviewed historical scan changed. Check its original job.")
     reason = f"Initial retained-source backfill for reviewed installation {job_id}"
     path = f"/detections/backfills/{job_id}"
     result = {"job_id": job_id, "deployment": identity, "history_complete": False}
@@ -143,11 +152,15 @@ def guided_backfill_step(
             }
         if not allow_mutation:
             return {**result, "state": "ready-to-start"}
+        if approved_revision not in (None, 0):
+            raise FleetManagerError("The original historical scan is missing. Check its status.")
         action, request = path, {"reason": reason}
     elif status == 200:
         current = observed(body)
         if current["retained_scan_verified"] or not allow_mutation:
             return current
+        if approved_revision is not None and approved_revision != current["revision"]:
+            raise FleetManagerError("The historical scan advanced elsewhere. Check its status.")
         action = path + "/step"
         request = {"expected_rev": body["rev"], "plan_digest": body["plan_digest"], "limit": 10}
     else:

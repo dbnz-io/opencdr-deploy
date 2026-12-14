@@ -144,6 +144,17 @@ def aws(monkeypatch):
 
     monkeypatch.setattr(guided_bucket_setup.guide, "own_session", own_session)
     monkeypatch.setattr(time, "sleep", lambda _: None)
+    monkeypatch.setattr(
+        guided_wizard,
+        "storage_setup_authorized",
+        lambda profile, account: (profile, account) == (PROFILE, ACCOUNT),
+    )
+
+    def no_prompt(*args, **kwargs):
+        pytest.fail("Deployment storage must not ask an extra question")
+
+    monkeypatch.setattr(guided_wizard, "ask", no_prompt)
+    monkeypatch.setattr(guided_wizard, "choose", no_prompt)
     return cfn
 
 
@@ -154,136 +165,273 @@ def run_bucket_setup(registry):
         )
 
 
-def test_inline_bucket_setup_reviews_and_applies_before_continuing(
-    tmp_path, monkeypatch, capsys, aws
+@pytest.mark.parametrize("resume", [False, True])
+def test_missing_stack_bracket_message_in_new_region(tmp_path, monkeypatch, aws, resume):
+    registry = tmp_path / "registry.json"
+    describe = aws.describe_change_set
+    looked_up = []
+
+    def read(**kwargs):
+        if aws.state is None:
+            looked_up.append(kwargs["ChangeSetName"])
+            raise aws_error(
+                "DescribeChangeSet", "ValidationError", f"Stack [{STACK}] does not exist"
+            )
+        return describe(**kwargs)
+
+    monkeypatch.setattr(aws, "describe_change_set", read)
+    if resume:
+        # The old installer saved the request before DescribeChangeSet failed.
+        def interrupted(**kwargs):
+            looked_up.append(kwargs["ChangeSetName"])
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(aws, "describe_change_set", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            run_bucket_setup(registry)
+        monkeypatch.setattr(aws, "describe_change_set", read)
+        assert aws.create_calls == aws.execute_calls == []
+
+    assert run_bucket_setup(registry) == BUCKET
+    assert len(aws.create_calls) == 1
+    assert looked_up == [aws.change_name] * (2 if resume else 1)
+    assert aws.change_name == f"opencdr-bootstrap-{aws.create_calls[0]['ClientToken']}"
+    assert len(aws.execute_calls) == 1
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Stack [different-stack] does not exist",
+        f"Stack [{STACK}] does not exist; unexpected detail",
+        "Unrelated validation failure",
+    ],
+)
+def test_unrelated_validation_error_never_creates_a_bucket_review(
+    tmp_path, monkeypatch, aws, message
 ):
-    approvals = []
+    def fail(**kwargs):
+        raise aws_error("DescribeChangeSet", "ValidationError", message)
 
-    def approve(label, default=None):
-        approvals.append((label, default, len(aws.create_calls), len(aws.execute_calls)))
-        return "yes"
+    monkeypatch.setattr(aws, "describe_change_set", fail)
+    with pytest.raises(FleetManagerError, match="could not verify the bucket change set") as error:
+        run_bucket_setup(tmp_path / "registry.json")
+    assert message not in str(error.value)
+    assert aws.create_calls == aws.execute_calls == []
 
-    monkeypatch.setattr(guided_wizard, "ask", approve)
-    assert run_bucket_setup(tmp_path / "registry.json") == BUCKET
 
-    assert [(created, executed) for _, _, created, executed in approvals] == [(0, 0), (1, 0)]
+def interrupt_before_apply(monkeypatch, operation):
+    def stop(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(guided_bucket_setup, "_apply", stop)
+        with pytest.raises(KeyboardInterrupt):
+            operation()
+
+
+def test_missing_bound_review_never_starts_another_request(tmp_path, monkeypatch, aws):
+    registry = tmp_path / "registry.json"
+    interrupt_before_apply(monkeypatch, lambda: run_bucket_setup(registry))
+    assert len(aws.create_calls) == 1 and aws.execute_calls == []
+
+    def missing(**kwargs):
+        assert kwargs["ChangeSetName"] == aws.change_arn
+        raise aws_error("DescribeChangeSet", "ValidationError", f"Stack [{STACK}] does not exist")
+
+    monkeypatch.setattr(aws, "describe_change_set", missing)
+    assert run_bucket_setup(registry) is None
+    assert len(aws.create_calls) == 1 and aws.execute_calls == []
+
+
+def bucket_input():
+    session = guided_bucket_setup.guide.own_session(
+        {"profile": PROFILE, "account_id": ACCOUNT, "region": REGION}
+    )
+    return guided_wizard._artifact_bucket_input(PROFILE, session, ACCOUNT, REGION, stackset=False)
+
+
+def test_inline_bucket_setup_verifies_and_reuses_without_prompts(tmp_path, capsys, aws):
+    with Draft.open(tmp_path / "registry.json") as draft, guided_wizard.recording(draft):
+        assert bucket_input() == BUCKET
+        assert draft.answers == {}
+        assert bucket_input() == BUCKET
+
     assert len(aws.create_calls) == len(aws.execute_calls) == 1
     assert aws.change_name == f"opencdr-bootstrap-{aws.create_calls[0]['ClientToken']}"
     assert aws.execute_calls[0]["ChangeSetName"] == aws.change_arn
     assert aws.execute_calls[0]["ClientRequestToken"]
     assert aws.state == "CREATE_COMPLETE"
     output = capsys.readouterr().out
-    for expected in (BUCKET, ACCOUNT, REGION, "AWS::S3::Bucket", "CREATE_COMPLETE"):
+    for expected in (BUCKET, ACCOUNT, REGION, "charges", "CREATE_COMPLETE"):
         assert expected in output
     assert '"change_set_arn":' not in output
     assert "another terminal" not in output
 
 
-def test_back_from_bucket_apply_preserves_the_original_review(tmp_path, monkeypatch, aws):
-    registry = tmp_path / "registry.json"
-    key = sha256(f"artifact-bucket/{ACCOUNT}/{REGION}".encode()).hexdigest()
+def test_inline_bucket_setup_recovers_stale_name_without_restarting_scope(
+    tmp_path, monkeypatch, aws
+):
     session = guided_bucket_setup.guide.own_session(
         {"profile": PROFILE, "account_id": ACCOUNT, "region": REGION}
     )
-    answers = iter(["", "yes", "yse", "/back", "/exit"])
-    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+    s3 = session.client("s3")
+    head = s3.head_bucket
 
+    def reject_old(**kwargs):
+        if kwargs["Bucket"] == "tes":
+            raise aws_error("HeadBucket", "403", "AccessDenied")
+        return head(**kwargs)
+
+    monkeypatch.setattr(s3, "head_bucket", reject_old)
+    with Draft.open(tmp_path / "registry.json") as draft, guided_wizard.recording(draft):
+        choice = guided_wizard.artifact_bucket_choice(ACCOUNT, REGION)
+        guided_wizard.save_answer(choice, "tes")
+        guided_wizard.save_answer("Core Region", REGION)
+        assert bucket_input() == BUCKET
+        assert guided_wizard.saved_answer(choice) is None
+        assert guided_wizard.saved_answer("Core Region") == REGION
+    assert len(aws.create_calls) == len(aws.execute_calls) == 1
+
+
+def test_interruption_before_apply_preserves_the_original_review(tmp_path, monkeypatch, aws):
+    registry = tmp_path / "registry.json"
+    key = sha256(f"artifact-bucket/{ACCOUNT}/{REGION}".encode()).hexdigest()
     with Draft.open(registry) as draft, guided_wizard.recording(draft):
-        with pytest.raises(EOFError):
-            guided_wizard._artifact_bucket_input(PROFILE, session, ACCOUNT, REGION, stackset=False)
+        interrupt_before_apply(monkeypatch, bucket_input)
         assert key in draft.answers
     assert len(aws.create_calls) == 1
     assert aws.execute_calls == []
     original = aws.change_arn
-    answers = iter(["", "yes"])
     with Draft.open(registry) as draft, guided_wizard.recording(draft):
-        assert (
-            guided_wizard._artifact_bucket_input(PROFILE, session, ACCOUNT, REGION, stackset=False)
-            == BUCKET
-        )
+        assert bucket_input() == BUCKET
+        assert key not in draft.answers
     assert len(aws.create_calls) == 1
     assert len(aws.execute_calls) == 1
     assert aws.execute_calls[0]["ChangeSetName"] == original
 
 
-def test_inline_bucket_setup_resumes_original_change_set_after_interrupt(
-    tmp_path, monkeypatch, aws
-):
+@pytest.mark.parametrize("stale", [False, True])
+def test_inline_bucket_setup_resumes_original_change_set_after_interrupt(tmp_path, aws, stale):
     registry = tmp_path / "registry.json"
-    monkeypatch.setattr(guided_wizard, "ask", lambda *args, **kwargs: "yes")
     aws.interrupt_after_execute = True
-
     with pytest.raises(KeyboardInterrupt):
         run_bucket_setup(registry)
     assert aws.state == "CREATE_IN_PROGRESS"
     assert len(aws.create_calls) == len(aws.execute_calls) == 1
-
-    def reject_unexpected_approval(*args, **kwargs):
-        pytest.fail("Resuming an in-flight operation must not request a new write")
-
-    monkeypatch.setattr(guided_wizard, "ask", reject_unexpected_approval)
+    if stale:
+        aws.state = "REVIEW_IN_PROGRESS"
+        assert run_bucket_setup(registry) is None
+        aws.state = "CREATE_IN_PROGRESS"
     assert run_bucket_setup(registry) == BUCKET
     assert aws.state == "CREATE_COMPLETE"
     assert len(aws.create_calls) == len(aws.execute_calls) == 1
 
 
-def test_inline_bucket_setup_does_not_create_before_approval(tmp_path, monkeypatch, aws):
-    monkeypatch.setattr(guided_wizard, "ask", lambda *args, **kwargs: "no")
+def test_inline_bucket_setup_requires_install_authority(tmp_path, monkeypatch, aws):
+    monkeypatch.setattr(guided_wizard, "storage_setup_authorized", lambda *_: False)
+    with pytest.raises(FleetManagerError):
+        run_bucket_setup(tmp_path / "registry.json")
+    assert aws.create_calls == aws.execute_calls == []
 
-    assert run_bucket_setup(tmp_path / "registry.json") is None
-    assert aws.create_calls == []
-    assert aws.execute_calls == []
+
+@pytest.mark.parametrize("response", ["403", "Timeout", "wrong-region"])
+def test_unverifiable_default_owner_or_region_cannot_authorize_creation(
+    tmp_path, monkeypatch, aws, response
+):
+    session = guided_bucket_setup.guide.own_session(
+        {"profile": PROFILE, "account_id": ACCOUNT, "region": REGION}
+    )
+
+    def check(**kwargs):
+        if response == "wrong-region":
+            return {"BucketRegion": "us-west-1"}
+        raise aws_error("HeadBucket", response, "sensitive error")
+
+    monkeypatch.setattr(session.client("s3"), "head_bucket", check)
+    with Draft.open(tmp_path / "registry.json") as draft, guided_wizard.recording(draft):
+        with pytest.raises(FleetManagerError, match="s3:ListBucket") as failure:
+            bucket_input()
+        assert "sensitive error" not in str(failure.value)
+    assert aws.create_calls == aws.execute_calls == []
 
 
-def test_inline_bucket_setup_reviews_existing_manual_change_set(tmp_path, monkeypatch, aws):
+@pytest.mark.parametrize("key", ["RoleARN", "NotificationARNs", "Tags"])
+def test_existing_change_set_with_unapproved_settings_is_never_applied(
+    tmp_path, monkeypatch, aws, key
+):
     aws.template = artifacts.artifact_bucket_template(ACCOUNT, REGION)
     aws.change_name = "opencdr-bootstrap-" + "0" * 32
     aws.state = "REVIEW_IN_PROGRESS"
-    approvals = []
+    describe = aws.describe_change_set
+    monkeypatch.setattr(aws, "describe_change_set", lambda **kw: {**describe(**kw), key: "other"})
+    with pytest.raises(FleetManagerError, match="change set differs from the expected"):
+        run_bucket_setup(tmp_path / "registry.json")
+    assert aws.create_calls == aws.execute_calls == []
 
-    def approve(label, default=None):
-        approvals.append((label, default))
-        assert aws.create_calls == []
-        assert aws.execute_calls == []
-        return "yes"
 
-    monkeypatch.setattr(guided_wizard, "ask", approve)
+def test_unresolved_setup_reports_operation_without_blind_retry(tmp_path, monkeypatch, aws):
+    attempts = []
+
+    def failed(**kwargs):
+        attempts.append(kwargs["ClientToken"])
+        raise aws_error("CreateChangeSet", "ValidationError", "sensitive detail")
+
+    monkeypatch.setattr(aws, "create_change_set", failed)
+    with Draft.open(tmp_path / "registry.json") as draft, guided_wizard.recording(draft):
+        with pytest.raises(FleetManagerError, match="CreateChangeSet") as failure:
+            bucket_input()
+        assert "sensitive detail" not in str(failure.value)
+        assert draft.answers
+    assert len(attempts) == 1
+    assert aws.execute_calls == []
+
+
+def test_denied_execution_preserves_original_review_for_authorized_resume(
+    tmp_path, monkeypatch, aws
+):
+    attempts = []
+
+    def denied(**kwargs):
+        attempts.append(kwargs)
+        raise aws_error("ExecuteChangeSet", "AccessDenied", "sensitive detail")
+
+    registry = tmp_path / "registry.json"
+    with (
+        Draft.open(registry) as draft,
+        guided_wizard.recording(draft),
+        monkeypatch.context() as patch,
+    ):
+        patch.setattr(aws, "execute_change_set", denied)
+        with pytest.raises(FleetManagerError, match="cloudformation:ExecuteChangeSet") as failure:
+            bucket_input()
+        for expected in (PROFILE, ACCOUNT, REGION):
+            assert expected in str(failure.value)
+        assert "sensitive detail" not in str(failure.value)
+        assert len(attempts) == 1 and not aws.execute_calls
+
+    with Draft.open(registry) as draft, guided_wizard.recording(draft):
+        assert bucket_input() == BUCKET
+    assert len(aws.create_calls) == 1
+    assert attempts == aws.execute_calls
+
+
+def test_inline_bucket_setup_verifies_and_adopts_exact_existing_change_set(tmp_path, aws):
+    aws.template = artifacts.artifact_bucket_template(ACCOUNT, REGION)
+    aws.change_name = "opencdr-bootstrap-" + "0" * 32
+    aws.state = "REVIEW_IN_PROGRESS"
     assert run_bucket_setup(tmp_path / "registry.json") == BUCKET
-
-    assert len(approvals) == 1
     assert aws.create_calls == []
     assert len(aws.execute_calls) == 1
     assert aws.execute_calls[0]["ChangeSetName"] == aws.change_arn
 
 
-def test_declining_apply_leaves_only_the_review_and_resumes_without_preparing_again(
-    tmp_path, monkeypatch, aws
-):
-    registry = tmp_path / "registry.json"
-    answers = iter(("yes", "no"))
-    monkeypatch.setattr(guided_wizard, "ask", lambda *args, **kwargs: next(answers))
-
-    assert run_bucket_setup(registry) is None
-    assert len(aws.create_calls) == 1
-    assert aws.execute_calls == []
-    assert aws.state == "REVIEW_IN_PROGRESS"
-
-    answers = iter(("yes",))
-    assert run_bucket_setup(registry) == BUCKET
-    assert len(aws.create_calls) == len(aws.execute_calls) == 1
-
-
-def test_existing_change_set_with_a_different_template_is_never_applied(tmp_path, monkeypatch, aws):
+def test_existing_change_set_with_a_different_template_is_never_applied(tmp_path, aws):
     aws.template = artifacts.artifact_bucket_template(ACCOUNT, REGION)
     properties = aws.template["Resources"]["ArtifactBucket"]["Properties"]
     properties["PublicAccessBlockConfiguration"]["BlockPublicPolicy"] = False
     aws.change_name = "opencdr-bootstrap-" + "0" * 32
     aws.state = "REVIEW_IN_PROGRESS"
-
-    def reject_prompt(*args, **kwargs):
-        pytest.fail("An unexpected template must not be offered for approval")
-
-    monkeypatch.setattr(guided_wizard, "ask", reject_prompt)
     with pytest.raises(FleetManagerError, match="change set differs from the expected"):
         run_bucket_setup(tmp_path / "registry.json")
     assert aws.create_calls == aws.execute_calls == []

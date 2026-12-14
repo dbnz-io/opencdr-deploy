@@ -235,3 +235,129 @@ def test_duplicate_over_limit_and_excluded_accounts_are_rejected(tmp_path, monke
             "member", "AWS accounts", {}, ACCOUNT_PATTERN, excluded={MANAGEMENT}
         ) == [MEMBER]
     assert len(prompts) == 4
+
+
+@pytest.mark.parametrize("delegated", [False, True])
+def test_guided_organization_picks_accounts_and_derives_direct_units(
+    inventory, monkeypatch, delegated
+):
+    from opencdr_deploy import guided_scope
+
+    setup, _, _ = inventory
+    units = {PILOT: "Pilot", SHARED: "Shared"}
+    admin = setup("stackset", units=units)
+    management = setup("management", units=units)
+    monkeypatch.setattr(guided_scope, "_delegated_read", lambda *_: delegated)
+    approvals = []
+
+    def identity(profile, *, required, expected, scope):
+        assert scope == "Management access"
+        assert (profile, required, expected) == ("management", True, MANAGEMENT)
+        approvals.append(profile)
+        return management, MANAGEMENT
+
+    def discover(*, reader_account_id, session, organizational_unit_ids, display_names, **_):
+        assert reader_account_id == (ADMIN if delegated else MANAGEMENT)
+        assert session is (admin if delegated else management)
+        assert organizational_unit_ids == [PILOT, SHARED]
+        display_names[MEMBER] = "Production"
+        return {
+            "state": "complete",
+            "accounts": [
+                {"account_id": account, "parent_ou_id": parent, "eligibility": eligibility}
+                for account, parent, eligibility in (
+                    (MEMBER, PILOT, "candidate"),
+                    (MANAGEMENT, SHARED, "candidate"),
+                    (FLEET, SHARED, "inactive"),
+                )
+            ],
+        }
+
+    monkeypatch.setattr(wizard, "identity_input", identity)
+    monkeypatch.setattr(guided_scope, "discover_enrollment_candidates", discover)
+    replies = [FLEET, MANAGEMENT, "1"]
+    if not delegated:
+        replies.insert(0, "management")
+    prompts = inputs(monkeypatch, *replies)
+    config, reader = wizard.org_input(
+        CORE, admin, None, ["stackset", "management"], fleet=FLEET_TARGET, streamlined=True
+    )
+    assert config["target_account_ids"] == [MEMBER]
+    assert config["organizational_unit_ids"] == [PILOT]
+    assert config["stack_set_name"] == "opencdr-prod"
+    assert config["enrollment_mode"] == "review-first"
+    assert reader["account_id"] == (ADMIN if delegated else MANAGEMENT)
+    assert approvals == ([] if delegated else ["management"])
+    assert len(prompts) == len(replies)
+
+
+def test_discovery_requests_one_management_profile_instead_of_typing_ids(inventory, monkeypatch):
+    from opencdr_deploy import guided_scope
+
+    setup, _, _ = inventory
+    admin = SimpleNamespace(client=lambda *_args, **_kw: (_ for _ in ()).throw(denied()))
+    management = setup("management", units={PILOT: "Pilot"})
+    calls = []
+
+    def identity(profile, *, required):
+        calls.append((profile, required))
+        return management, MANAGEMENT
+
+    monkeypatch.setattr(wizard, "identity_input", identity)
+    prompts = inputs(monkeypatch, "management")
+    assert guided_scope._resolve(CORE, admin, ["management"]) == (
+        ORG,
+        MANAGEMENT,
+        {"management_profile": "management"},
+    )
+    assert len(prompts) == 1
+    assert calls == [("management", True)]
+
+
+@pytest.mark.parametrize("hinted", [True, False])
+def test_management_mismatch_returns_to_profile_picker(tmp_path, monkeypatch, capsys, hinted):
+    from opencdr_deploy import guided_scope
+
+    prompts = inputs(monkeypatch, *(["1", "yes"] if hinted else ["yes", "1", "yes"]))
+    accounts = {"dev": MEMBER, "org-owner": MANAGEMENT}
+    hints = accounts if hinted else {"org-owner": MANAGEMENT}
+    checked = []
+
+    def session(profile_name):
+        checked.append(profile_name)
+        sts = SimpleNamespace(get_caller_identity=lambda: {"Account": accounts[profile_name]})
+        return SimpleNamespace(client=lambda *_a, **_k: sts)
+
+    monkeypatch.setattr(wizard.boto3, "Session", session)
+    monkeypatch.setattr(wizard.terminal_ui, "interactive", lambda: False)
+    monkeypatch.setattr(wizard, "profile_account_hints", lambda _: hints)
+    key = f"management/{MANAGEMENT}"
+    with Draft.open(tmp_path / "registry.json") as draft, wizard.recording(draft):
+        wizard.save_answer(key, "dev")
+        profile = guided_scope._management_profile(
+            ["stackset", "dev", "org-owner"], CORE, MANAGEMENT
+        )
+        assert profile == wizard.saved_answer(key) == "org-owner"
+    assert checked == (["org-owner"] if hinted else ["dev", "org-owner"])
+    assert not any("Retry AWS identity" in label for label in prompts)
+    output = capsys.readouterr().out
+    assert MEMBER in output and MANAGEMENT in output
+    assert "1. org-owner" in output and "1. dev" not in output
+
+
+def test_delegated_diagnosis_does_not_assume_missing_registration_for_access_denied():
+    from opencdr_deploy import guided_scope
+
+    def check(code, message):
+        def read(**kw):
+            raise ClientError({"Error": {"Code": code, "Message": message}}, "ListStackSets")
+
+        client = SimpleNamespace(list_stack_sets=read)
+        session = SimpleNamespace(client=lambda *_a, **_k: client)
+        return guided_scope.delegation_check(session, REGION)
+
+    assert (
+        check("ValidationError", "Account used is not a delegated administrator") == "not-delegated"
+    )
+    assert check("AccessDenied", "denied") == "access-denied"
+    assert check("ValidationError", "different problem") == "unverified"

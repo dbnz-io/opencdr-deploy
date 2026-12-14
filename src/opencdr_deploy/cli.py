@@ -1365,9 +1365,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--deployment", help="named deployment to operate on")
     commands = parser.add_subparsers(dest="command", required=True)
 
-    from . import guided_install
+    from . import guided_install, installation_commands
 
     guided_install.configure(commands)
+    installation_commands.configure(commands)
     configure_fleet_parser(commands)
     from . import workflows
 
@@ -1581,6 +1582,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(normalize_operator_argv(argv))
     registry_path = _path(args.registry)
     try:
+        if args.command in {"list", "remove"}:
+            from . import installation_commands
+
+            return installation_commands.run(args, registry_path)
         if args.command == "install":
             from . import guided_install
 

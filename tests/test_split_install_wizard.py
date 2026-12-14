@@ -12,6 +12,7 @@ from test_guided_fleet_reuse import fleet as fleet
 from opencdr_deploy import (
     artifacts,
     cli,
+    fleet_wizard,
     guided_wizard,
     official_releases,
     regional_preflight,
@@ -219,7 +220,9 @@ def fake_aws_deployment(monkeypatch, services, *, hosted):
     return cfn, stack
 
 
-@pytest.mark.parametrize(("hosted", "continue_now"), [(True, False), (True, True), (False, False)])
+@pytest.mark.parametrize(
+    ("hosted", "continue_now"), [(True, False), (True, True), (False, False), (False, True)]
+)
 def test_fleet_finishes_from_its_original_plan_and_core_can_continue(
     tmp_path, monkeypatch, capsys, fleet, hosted, continue_now
 ):
@@ -227,6 +230,8 @@ def test_fleet_finishes_from_its_original_plan_and_core_can_continue(
     cfn, stack = fake_aws_deployment(monkeypatch, services, hosted=hosted)
     monkeypatch.setattr(guided_wizard, "terminal", lambda: None)
     monkeypatch.setattr(official_releases, "catalogue", dict)
+    monkeypatch.setattr(guided_wizard, "_nearby_repository", lambda *_: None)
+    monkeypatch.setattr("opencdr_deploy.component_source.source_pin", lambda _: None)
     monkeypatch.setattr(guided_wizard.guided_releases, "reviewed_release", lambda *_: None)
     registry = tmp_path / "registry.json"
     release = tmp_path / "fleet"
@@ -249,29 +254,52 @@ def test_fleet_finishes_from_its_original_plan_and_core_can_continue(
         assert EXTERNAL_ID not in output.out
         return output.out
 
-    first = run(
-        ["fleet"],
-        [
-            ("Enter a profile", PROFILE),
-            ("Allow AWS checks", "yes"),
-            ("Fleet Manager deployment Region", ""),
-            ("Stage name for the Fleet Manager", "pilot"),
-            ("Existing, approved artifact bucket", ""),
-            ("Fleet Manager release source", "Use a reviewed release directory"),
-            ("Fleet Manager release directory", str(release)),
-            ("Approved SHA-256", pin),
-            ("Exact additional IAM role ARNs", ""),
-            ("Path to the Fleet bootstrap JSON", str(bootstrap) if hosted else ""),
-            ("Fleet deployment plan file", ""),
-            ("Next Fleet step", "Save and exit"),
-        ],
-    )
-    assert "Core runs detections" in " ".join(first.split())
-    assert "Fleet progress is saved" in first
+    plan = tmp_path / f"fleet-{FLEET_ACCOUNT}-{FLEET_REGION}-pilot.plan.json"
+    if hosted:
+        # Old plans with a workspace bootstrap already pinned must still resume and export.
+        config = guide.validate_config(
+            {
+                "mode": "fleet",
+                "fleet": {
+                    "account_id": FLEET_ACCOUNT,
+                    "region": FLEET_REGION,
+                    "stage": "pilot",
+                    "profile": PROFILE,
+                    "artifact_bucket": BUCKET,
+                    "principal_arns": [],
+                    "release_directory": str(release),
+                    "release_sha256": pin,
+                    "platform_connection_file": str(bootstrap),
+                    "platform_connection_sha256": artifacts.sha256(bootstrap.read_bytes()),
+                },
+            },
+            tmp_path,
+        )
+        created = guide.plan(config, plan)
+        with Draft.open(registry, fleet=True) as draft:
+            draft.set_plan(plan, created["plan_sha256"])
+    else:
+        first = run(
+            ["fleet"],
+            [
+                ("Enter a profile", PROFILE),
+                ("Allow AWS checks", "yes"),
+                ("Fleet Manager deployment Region", "/stage"),
+                ("Environment name", "pilot"),
+                ("Fleet Manager deployment Region", ""),
+                ("Fleet Manager release source", "Use a reviewed release directory"),
+                ("Fleet Manager release directory", str(release)),
+                ("Approved SHA-256", pin),
+                ("Confirm this exact action", "/exit"),
+            ],
+        )
+        assert "Core runs detections" in " ".join(first.split())
+        assert "Fleet progress is saved" in first
+        assert "workspace" not in first.lower()
+        assert "plan_sha256" not in first
     reference = Draft.saved_plan(registry, fleet=True)
     assert reference is not None
     assert Draft.saved_plan(registry) is None
-    plan = tmp_path / f"fleet-{FLEET_ACCOUNT}-{FLEET_REGION}-pilot.plan.json"
     assert reference["plan"] == str(plan)
     original = plan.read_bytes()
     assert artifacts.sha256(original) == reference["plan_sha256"]
@@ -283,9 +311,8 @@ def test_fleet_finishes_from_its_original_plan_and_core_can_continue(
         ["fleet"],
         [
             ("Fleet installation", "Continue saved Fleet installation"),
-            ("Next Fleet step", "Prepare Fleet change set"),
             ("Confirm this exact action", "yes"),
-            ("Next Fleet step", "Save and exit"),
+            ("Confirm this exact action", "/exit"),
         ],
     )
     cfn.create_change_set.assert_called_once()
@@ -293,13 +320,15 @@ def test_fleet_finishes_from_its_original_plan_and_core_can_continue(
     review = guide.companion(plan, "fleet", "review.json")
     assert guide.read_json(review, private=True)["plan_sha256"] == reference["plan_sha256"]
     resume = ["resume", "--plan", str(plan), "--plan-sha256", reference["plan_sha256"]]
+
+    def pause(seconds):
+        assert seconds == 10
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(fleet_wizard.time, "sleep", pause)
     run(
-        resume,
-        [
-            ("Next Fleet step", "Review and apply the prepared Fleet change set"),
-            ("Confirm this exact action", "yes"),
-            ("Next Fleet step", "Save and exit"),
-        ],
+        [],
+        [("Choose an installation", "Resume Fleet Manager"), ("Confirm this exact action", "yes")],
     )
     cfn.execute_change_set.assert_called_once()
     assert plan.read_bytes() == original
@@ -317,25 +346,32 @@ def test_fleet_finishes_from_its_original_plan_and_core_can_continue(
             services["secretsmanager"].get_secret_value.assert_not_called()
         assert guide.read_json(configuration, private=True)["fleet"]["stack_id"] == FLEET_STACK
         assert not api_calls
-        return "Continue to Core installation" if continue_now else "Finish for now"
+        return "Install OpenCDR Core" if continue_now else "Finish for now"
 
     core_prompts = [
         ("Installation scope", "One AWS account"),
-        ("Fleet Manager", regional_wizard.RECENT_FLEET),
         ("Enter a profile", "/exit"),
     ]
     prompts = [("What next?", choose_continuation)]
     output = run(resume, prompts + core_prompts if continue_now else prompts)
-    assert output.index("Fleet Manager installation complete") < output.index("Continue to Core")
-    assert output.index(str(configuration)) < output.index("Continue to Core")
+    assert "Show Fleet configuration JSON" not in output
+    assert "opencdr.fleet-installation/v1" not in output
+    assert "Core setup only" in output
+    if not hosted:
+        assert output.index("Connect to Control Plane") < output.index("Install OpenCDR Core")
+    assert output.index("Fleet Manager installation complete") < output.index(
+        "Install OpenCDR Core"
+    )
+    assert output.index(str(configuration)) < output.index("Install OpenCDR Core")
     if hosted:
-        assert output.index(str(published)) < output.index("Continue to Core")
+        assert output.index(str(published)) < output.index("Install OpenCDR Core")
     cfn.create_change_set.assert_called_once()
     cfn.execute_change_set.assert_called_once()
 
     if not continue_now:
+        core_prompts.insert(1, ("Fleet Manager", regional_wizard.RECENT_FLEET))
         output = run(["core"], core_prompts)
-    assert regional_wizard.RECENT_FLEET in output
+        assert "Use saved Fleet" in output
     assert f"Using verified Fleet Manager in {FLEET_ACCOUNT}" in output
     assert api_calls == [
         f"{FLEET_URL}/management/administrator/v1/status",
@@ -346,3 +382,115 @@ def test_fleet_finishes_from_its_original_plan_and_core_can_continue(
     assert Draft.saved_plan(registry) is None
     cfn.create_change_set.assert_called_once()
     cfn.execute_change_set.assert_called_once()
+
+
+def test_verified_package_minimal_fleet_and_automatic_monitor(tmp_path, monkeypatch, capsys, fleet):
+    _, services, _, _ = fleet
+    cfn, stack = fake_aws_deployment(monkeypatch, services, hosted=False)
+    registry = tmp_path / "registry.json"
+    release = tmp_path / "fleet"
+    pin = fleet_release(release)
+    monkeypatch.setattr(guided_wizard, "terminal", lambda: None)
+    monkeypatch.setattr(official_releases, "catalogue", dict)
+    monkeypatch.setattr(
+        guided_wizard.guided_releases,
+        "reviewed_release",
+        lambda *_: (str(release), pin, "1.2.3"),
+    )
+    replies = iter(
+        [
+            ("Enter a profile", PROFILE),
+            ("Allow AWS checks", "yes"),
+            ("Fleet Manager deployment Region", "/stage"),
+            ("Environment name", "pilot"),
+            ("Fleet Manager deployment Region", ""),
+            ("Confirm this exact action", "/back"),
+            ("Fleet Manager deployment Region", ""),
+            ("Confirm this exact action", "yes"),
+            ("Confirm this exact action", "yes"),
+            ("What next?", "Finish for now"),
+        ]
+    )
+
+    def ask(label):
+        expected, reply = next(replies)
+        assert label.startswith(expected), label
+        if reply == "/back":
+            cfn.create_change_set.assert_not_called()
+        return reply
+
+    waited = []
+
+    def deployed(seconds):
+        assert stack["StackStatus"] == "CREATE_IN_PROGRESS"
+        waited.append(seconds)
+        stack["StackStatus"] = "CREATE_COMPLETE"
+
+    monkeypatch.setattr("builtins.input", ask)
+    monkeypatch.setattr(fleet_wizard.time, "sleep", deployed)
+    assert cli.main(["--registry", str(registry), "install", "fleet"]) == 0
+    assert next(replies, None) is None
+    assert waited == [10]
+    cfn.create_change_set.assert_called_once()
+    cfn.execute_change_set.assert_called_once()
+    out = capsys.readouterr().out
+    assert out.index("Verified Fleet Manager package") < out.index("Verified artifact bucket")
+    assert out.index("Fleet Manager installation complete") < out.index("Connect to Control Plane")
+    assert "Review SHA-256" not in out and "plan_sha256" not in out
+    assert "Next Fleet step" not in out
+    assert len(list(tmp_path.glob("*.plan.json"))) == 2
+
+
+def test_install_connect_uses_only_saved_verified_fleet(tmp_path, monkeypatch, capsys):
+    from opencdr_deploy import fleet_control_plane, fleet_installation
+
+    monkeypatch.setattr(guided_wizard, "terminal", lambda: None)
+    plan_path = tmp_path / "original.plan.json"
+    registry = tmp_path / "registry.json"
+    with Draft.open(registry, fleet=True) as draft:
+        draft.set_plan(plan_path, "a" * 64)
+        original = draft.plan
+    invoked = []
+
+    def connect(ref):
+        invoked.append(ref)
+        return {"control_plane": "connection-file-saved"}
+
+    monkeypatch.setattr(fleet_control_plane, "connect", connect)
+    argv = ["--registry", str(registry), "install", "connect"]
+    assert cli.main(argv) != 0
+    assert not invoked
+    assert "ocdr install fleet" in capsys.readouterr().err
+    guide.private_write(fleet_installation.local_path(fleet_wizard.plan_args(original)), {})
+    assert cli.main(argv) == 0
+    assert invoked == [original]
+
+
+def test_fleet_finish_offers_delegation_and_command_resumes_same_fleet(tmp_path, monkeypatch):
+    from opencdr_deploy import fleet_delegation, fleet_installation
+
+    registry = tmp_path / "registry.json"
+    monkeypatch.setattr(guided_wizard, "terminal", lambda: None)
+    original = {"plan": str(tmp_path / "fleet.plan.json"), "plan_sha256": "a" * 64}
+    with Draft.open(registry, fleet=True) as draft:
+        draft.set_plan(original["plan"], original["plan_sha256"])
+    args = fleet_wizard.plan_args(original)
+    guide.private_write(fleet_installation.local_path(args), {})
+    states = iter(["pending", "ready"])
+    calls = []
+
+    def delegate(ref, path):
+        calls.append((ref, path))
+        return {"state": next(states)}
+
+    def choose(label, options):
+        assert label == "What next?"
+        assert list(options) == ["connect", "delegate", "core", "exit"]
+        return "exit" if calls else "delegate"
+
+    monkeypatch.setattr(guided_wizard, "choose", choose)
+    monkeypatch.setattr(fleet_delegation, "start", delegate)
+    completed = {**original, "setup": "complete", "deployment_verified": True}
+    assert guided_wizard.offer_core(registry, completed)["delegation"] == "pending"
+    assert cli.main(["--registry", str(registry), "install", "delegate"]) == 0
+    assert calls == [(original, registry)] * 2

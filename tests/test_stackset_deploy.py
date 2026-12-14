@@ -12,6 +12,7 @@ from botocore.exceptions import ClientError
 from botocore.session import Session as BotocoreSession
 from botocore.validate import validate_parameters
 
+from opencdr_deploy import guided_install as guide
 from opencdr_deploy import stackset_deploy as deploy
 from opencdr_deploy.fleet_api import FleetManagerError
 
@@ -218,6 +219,7 @@ class Provider:
             "OperationId": identifier,
             "Action": action,
             "Status": "RUNNING",
+            "OperationPreferences": deepcopy(options["OperationPreferences"]),
         }
         return {"OperationId": identifier}
 
@@ -348,6 +350,145 @@ def test_readonly_plan_create_replay_observe(tmp_path):
     observed = deploy.observe(args, provider.session)
     assert observed["deployment_verified"] is True and observed["runtime_verified"] is False
     assert observed["targets"] == [{"account_id": ACCOUNT, "region": REGION, "state": "succeeded"}]
+
+
+def _members(provider, count):
+    provider.org.describe_account.side_effect = lambda AccountId: {
+        "Account": {"Id": AccountId, "State": "ACTIVE"}
+    }
+    return [str(int(ACCOUNT) + index) for index in range(count)]
+
+
+@pytest.mark.parametrize("count", [1, 2, deploy.MAX_ACCOUNTS])
+def test_guided_stackset_concurrency_is_reviewed_and_bounded(tmp_path, monkeypatch, count):
+    aws = Provider()
+    members = _members(aws, count)
+    built = release(tmp_path / "core")
+    core = {
+        "profile": "test-admin",
+        "account_id": ADMIN,
+        "stage": "pilot",
+        "region": REGION,
+        "artifact_bucket": BUCKET,
+        "principal_arns": [],
+        "release_directory": str(built[0]),
+        "release_sha256": built[1],
+    }
+    config = {
+        "mode": "organization",
+        "core": core,
+        "fleet": core,
+        "organization": {
+            "target_account_ids": members,
+            "organizational_unit_ids": [OU],
+            "stack_set_name": NAME,
+            "call_as": "self",
+            "organization_id": ORG,
+            "management_account_id": ADMIN,
+        },
+    }
+    roles = {key: f"arn:aws:iam::{ADMIN}:role/{key}" for key in guide.FLEET_READ_ROLES}
+    monkeypatch.setattr(guide, "fleet_verified", lambda *_: roles)
+    monkeypatch.setattr(deploy.boto3, "Session", lambda **_: aws.session)
+    args = SimpleNamespace(part="core", plan=tmp_path / "plan.json", plan_sha256="a" * 64)
+    result = guide.prepare(args, config)
+    args.review_sha256 = result["review_sha256"]
+    record = guide.read_review(args, "core", config, args.review_sha256)
+    native = deploy.read_plan(result["native_review"], record["native_plan_sha256"])
+    expected = {
+        "FailureToleranceCount": 0,
+        "MaxConcurrentCount": count,
+        "RegionConcurrencyType": "SEQUENTIAL",
+        "ConcurrencyMode": "SOFT_FAILURE_TOLERANCE" if count > 1 else "STRICT_FAILURE_TOLERANCE",
+    }
+    assert native.get("operation_preferences") == (expected if count > 1 else None)
+    aws.cfn.create_stack_instances.assert_not_called()
+    receipt = guide.apply(args, config)
+    assert receipt["operation_id"] == native["plan_id"]
+    kwargs = aws.cfn.create_stack_instances.call_args.kwargs
+    assert kwargs["OperationPreferences"] == expected
+    assert kwargs["DeploymentTargets"] == {
+        "Accounts": members,
+        "OrganizationalUnitIds": [OU],
+        "AccountFilterType": "INTERSECTION",
+    }
+    assert kwargs["Regions"] == [REGION]
+    model = BotocoreSession().get_service_model("cloudformation")
+    validate_parameters(kwargs, model.operation_model("CreateStackInstances").input_shape)
+    assert guide.apply(args, config) == receipt
+    aws.cfn.create_stack_instances.assert_called_once()
+    aws.operations[native["plan_id"]]["Status"] = "SUCCEEDED"
+    aws.results = [{"Account": a, "Region": REGION, "Status": "SUCCEEDED"} for a in members]
+    observed = deploy.observe(guide.native_args(args, config, record), aws.session)
+    assert observed["deployment_verified"] is True
+    assert [row["account_id"] for row in observed["targets"]] == members
+
+
+def test_existing_multi_account_native_plan_remains_serial(tmp_path):
+    aws = Provider()
+    built = release(tmp_path / "initial")
+    members = _members(aws, 3)
+    native = deploy.plan(args_for(built, target_account_id=members), aws.session)
+    assert "operation_preferences" not in native
+    args = reviewed_args(tmp_path / "serial.json", native, built)
+    deploy.apply(args, aws.session)
+    prefs = aws.cfn.create_stack_instances.call_args.kwargs["OperationPreferences"]
+    assert prefs["MaxConcurrentCount"] == 1
+    assert prefs["ConcurrencyMode"] == "STRICT_FAILURE_TOLERANCE"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"MaxConcurrentCount": 3},
+        {"MaxConcurrentCount": 2.0},
+        {"FailureToleranceCount": 1},
+        {"FailureToleranceCount": False},
+        {"ConcurrencyMode": "STRICT_FAILURE_TOLERANCE"},
+        {"MaxConcurrentPercentage": 100},
+        {"RegionConcurrencyType": "PARALLEL"},
+    ],
+)
+def test_malformed_parallel_contract_blocks_before_writes(tmp_path, change):
+    aws = Provider()
+    built = release(tmp_path / "initial")
+    native = deploy.plan(
+        args_for(built, target_account_id=_members(aws, 2), parallel_create=True), aws.session
+    )
+    native["operation_preferences"].update(change)
+    args = reviewed_args(tmp_path / "invalid.json", native, built)
+    with pytest.raises(FleetManagerError, match="concurrency"):
+        deploy.apply(args, aws.session)
+    aws.s3.put_object.assert_not_called()
+    aws.cfn.create_stack_set.assert_not_called()
+
+
+def test_parallel_partial_failure_stays_unverified_and_cannot_restart(tmp_path):
+    aws = Provider()
+    built = release(tmp_path / "initial")
+    members = _members(aws, 3)
+    native = deploy.plan(
+        args_for(built, target_account_id=members, parallel_create=True), aws.session
+    )
+    args = reviewed_args(tmp_path / "parallel.json", native, built)
+    receipt = deploy.apply(args, aws.session)
+    op = aws.operations[native["plan_id"]]
+    op["Status"] = "FAILED"
+    aws.results = [
+        {"Account": members[0], "Region": REGION, "Status": "FAILED"},
+        {"Account": members[1], "Region": REGION, "Status": "SUCCEEDED"},
+    ]
+    result = deploy.observe(args, aws.session)
+    assert result["state"] == "failed" and result["deployment_verified"] is False
+    assert [t["state"] for t in result["targets"]] == ["failed", "succeeded", "unknown"]
+    assert deploy.apply(args, aws.session) == receipt
+    aws.cfn.create_stack_instances.assert_called_once()
+    op["OperationPreferences"]["FailureToleranceCount"] = 1
+    with pytest.raises(FleetManagerError, match="concurrency"):
+        deploy.observe(args, aws.session)
+    with pytest.raises(FleetManagerError, match="concurrency"):
+        deploy.apply(args, aws.session)
+    aws.cfn.create_stack_instances.assert_called_once()
 
 
 def test_status_only_observes_explicit_auto_deployment_setting(tmp_path):

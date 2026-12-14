@@ -5,7 +5,11 @@ member Cores for an AWS Organization. Each command below runs directly on your
 workstation. The interactive wizard and an AI assistant are optional. Install
 the matching guided release from PyPI or use an exact reviewed local wheel
 while it is a candidate. Verify `ocdr install --help` first.
-See [regional installation and preflight](regional-installation.md) for the guided Region and Fleet choices.
+For a guided alternative, start with `ocdr install fleet` for multiple accounts
+or `ocdr install core` for a single account. The [interactive walkthrough](regional-installation.md)
+covers saved plans, AWS approvals, `ocdr install delegate` for a verified Fleet
+and `ocdr install connect` for the workspace handoff.
+The instructions below are an independent path and require no assistant prompt.
 
 When a matching Core or Fleet Manager already exists, use **Connect an existing
 installation** in the Control Plane and its supported connection contract.
@@ -68,6 +72,12 @@ the HTTPS URL of `approved-releases.json` from your release administrator. The
 command checks the detached signature before downloading Core and Fleet artifacts,
 verifies every artifact against its signed manifest pin, and activates that
 verified set for the installer. The endpoint requires no AWS credentials.
+
+To let the wizard do this on the first installation, set
+`OCDR_RELEASE_INDEX_URL` to your administrator's full HTTPS URL ending in
+`/approved-releases.json`. Install the independent `release-allowed-signers`
+file first. The wizard uses an existing active or local catalogue before
+contacting that URL. Use `ocdr release sync` to refresh an existing set.
 
 Release administrators publish `approved-releases.json` with schema
 `opencdr.release-set/v1` and `installer_contract` set to `guided-install/1`.

@@ -69,8 +69,16 @@ def load_release(path, expected_digest):
         "ManagementPrincipalArns",
         "PreserveRoleNames",
     }
-    if not required <= set(template.get("Parameters", {})):
+    parameters = template.get("Parameters", {})
+    if not isinstance(parameters, dict) or not required <= parameters.keys():
         raise FleetManagerError("Deployment template is missing installation parameters")
+    for name, parameter in parameters.items():
+        if not isinstance(parameter, dict):
+            raise FleetManagerError(f"Deployment template parameter {name} must be an object")
+        if not isinstance(parameter.get("AllowedPattern", ""), str):
+            raise FleetManagerError(
+                f"Deployment template parameter {name} requires a string AllowedPattern"
+            )
     from .ownership_contract import verify_template
 
     verify_template(template, (root / "runtime.zip").read_bytes(), manifest["product"])
@@ -110,6 +118,34 @@ def download_release(url, expected_digest, destination, *, opener=None):
         if name == "release.json" and sha256(data) != expected_digest:
             raise FleetManagerError("Release manifest digest mismatch")
     return load_release(destination, expected_digest)
+
+
+def _hardened_template(template):
+    conditions = template.get("Conditions", {})
+    enabled = {"Fn::Equals": ["hardened", "hardened"]}
+    return any(conditions.get(name) == enabled for name in ("HardenedProfile", "Hardened"))
+
+
+def _require_upgrade_protection(live_template, template):
+    for name, resource in live_template.get("Resources", {}).items():
+        if resource.get("Type") == "AWS::Lambda::Version":
+            # Published versions have content-derived logical IDs. Retiring
+            # one from the stack retains it; a new runtime adds a new version.
+            continue
+        new = template.get("Resources", {}).get(name, {})
+        if any(
+            resource.get(policy) == "Retain" and new.get(policy) != "Retain"
+            for policy in ("DeletionPolicy", "UpdateReplacePolicy")
+        ):
+            raise FleetManagerError(f"Release removes protection from retained resource {name}")
+        if (
+            resource.get("Type") in {"AWS::DynamoDB::Table", "AWS::DynamoDB::GlobalTable"}
+            and resource.get("Properties", {}).get("DeletionProtectionEnabled") is True
+            and new.get("Properties", {}).get("DeletionProtectionEnabled") is not True
+        ):
+            raise FleetManagerError(f"Release removes DynamoDB deletion protection from {name}")
+    if _hardened_template(live_template) and not _hardened_template(template):
+        raise FleetManagerError("Use a hardened release to preserve existing protection")
 
 
 def prepare_change(
@@ -316,28 +352,7 @@ def prepare_change(
             and "RoleName" in resource.get("Properties", {})
             for resource in live_template.get("Resources", {}).values()
         )
-        for name, resource in live_template.get("Resources", {}).items():
-            if resource.get("Type") == "AWS::Lambda::Version":
-                # Published versions have content-derived logical IDs. Retiring
-                # one from the stack retains it; a new runtime adds a new version.
-                continue
-            if resource.get("DeletionPolicy") == "Retain":
-                new = template.get("Resources", {}).get(name)
-                if (
-                    not new
-                    or new.get("DeletionPolicy") != "Retain"
-                    or resource.get("UpdateReplacePolicy") == "Retain"
-                    and new.get("UpdateReplacePolicy") != "Retain"
-                ):
-                    raise FleetManagerError(
-                        f"Release removes protection from retained resource {name}"
-                    )
-        if live_template.get("Conditions", {}).get("Hardened") == {
-            "Fn::Equals": ["hardened", "hardened"]
-        } and template.get("Conditions", {}).get("Hardened") != {
-            "Fn::Equals": ["hardened", "hardened"]
-        }:
-            raise FleetManagerError("Use a hardened release to preserve existing protection")
+        _require_upgrade_protection(live_template, template)
         existing = {p["ParameterKey"]: p["ParameterValue"] for p in live.get("Parameters", [])}
         if manifest["product"] == "opencdr-fleet-manager":
             if (
@@ -964,6 +979,7 @@ def execute_change(args, session=None, *, create_only=False, request_token=None)
     )
     if previous_template is not None:
         require_compatible(previous_template, proposed_template)
+        _require_upgrade_protection(previous_template, proposed_template)
     if previous_template is not None and observer.has_observer(previous_template):
         stack_name = review.get("StackName", "")
         stage = stack_name.removeprefix("opencdr-")
@@ -1013,6 +1029,7 @@ def execute_change(args, session=None, *, create_only=False, request_token=None)
             )
         if live["StackStatus"] != "REVIEW_IN_PROGRESS":
             previous = template_body(cfn, StackName=review["StackId"])
+            _require_upgrade_protection(previous, target)
             if "DetectionFeedTable" in previous.get(
                 "Resources", {}
             ) and "DetectionFeedTable" not in target.get("Resources", {}):

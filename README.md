@@ -57,35 +57,91 @@ scripts can still use the original executable. Until the guided release is on
 PyPI, use the source instructions above or a reviewed wheel that provides `ocdr`. If you installed a historical
 `ocdr` Core wheel from GitHub, use a separate Python environment for this CLI.
 
-Fleet Manager manages Core agents. OpenCDR Core runs detections. Use
-`ocdr install fleet` to deploy and verify Fleet and save its private configuration
-JSON. Supply the workspace bootstrap file during setup for a Control Plane
-connection JSON as well. Choose **Continue to Core installation** or use
-`ocdr install core` later to reuse the verified Fleet or install Core independently.
+### Choose what to install
 
-The Core wizard discovers Regions, checks deployment and forwarding access, and
-lets you choose regional Core stacks or a home Core with EventBridge forwarding.
-See [regional installation and preflight](docs/regional-installation.md).
+- **Multiple AWS accounts** — start with `ocdr install fleet`. Choose the
+  profile and Region for Fleet Manager. The installer checks StackSets
+  access. If needed, choose **Set up StackSets delegation for multiple
+  accounts**. To do this later for your saved Fleet, run `ocdr install delegate`.
+  Review the Organization-wide permissions with your management account
+  profile. Select **Install OpenCDR Core** and **Multiple AWS accounts**
+  to choose the member accounts to monitor.
+- **One account** — start with `ocdr install core`. Choose **One AWS
+  account** and select the profile and Regions to monitor. Core can run
+  independently or register with an existing Fleet.
+- **Returning to an installation** — run `ocdr install` and select the saved
+  Fleet or Core setup. Leave private plans, receipts and configuration files
+  in place. The installer rechecks the original AWS operation before continuing.
 
-The installer fetches and verifies the official Core artifact pinned in the CLI
-release when you need a new Core. It fetches a Fleet Manager artifact when you
-choose to deploy a new Fleet Manager. You can also use your organization's
-[signed release catalogue](docs/manual-installation.md#approved-release-catalogue)
-or approved offline artifacts. The wizard can review and set up the artifact bucket
-for the selected account and Region in the same terminal.
+Use ↑ and ↓ to move. On multi-select screens, press **+** to select all,
+**-** to clear, and Space to toggle individual items. Press Enter to continue
+and Esc or `/back` to go back during setup. Type `/exit` to pause.
+`OCDR_SIMPLE_TERMINAL=1 ocdr install` uses numbered prompts.
+`NO_COLOR=1` turns off colors. Type `/stage` at a Region prompt to
+change the default environment name, `prod`.
 
-Choose one AWS account for standalone Core or select the AWS Organization and
-member targets for a multi-account Core installation. The installer asks before reading AWS
-and reviews each operation before applying it. Enter `/back` to revisit the
-previous setup choice and `/exit` to save and leave. Run `ocdr install` again
-to continue your draft. To continue a saved plan, use
-`ocdr install resume --plan "$PLAN" --plan-sha256 "$PLAN_SHA"`.
+The installer checks the selected AWS profiles and discovers the account IDs,
+Regions and eligible Organization targets. It checks for a verified package
+before setting up deployment storage. With an approved signed catalogue or
+pinned official package it selects the matching component automatically.
+You can configure [`OCDR_RELEASE_INDEX_URL`](docs/manual-installation.md) once
+for your organization's signed index. Otherwise, select **Latest release**,
+**Choose another version** or explicitly **Build a local patch**. The wizard
+checks GitHub versions against the installer’s reviewed releases. A version
+without the required deployment features is shown as unavailable.
 
-For standalone Console access, use the private workspace bootstrap file to
-install a scoped IAM observer and export its connection bundle. Legacy API keys
-stay disabled. For an Organization, the wizard offers the verified Fleet profile
-for StackSet administration and shows the management account, Fleet host and
-member targets separately. Initial StackSet automatic deployment stays disabled.
+After installation access is authorized, OpenCDR automatically sets up or
+reuses private regional S3 storage for deployment packages. The bucket stays
+in AWS after uninstall and can incur charges.
+
+Review the application changes before typing `yes`. At an infrastructure approval,
+type `details` to inspect the exact plan or change set. After approval, the
+installer monitors AWS, waits for Core's safety window, and guides the
+historical scan, detection activation and read-only Fleet registration.
+The final report separates deployment, active detections, Fleet registration
+and detection collection. For a new, dedicated Fleet the wizard offers to
+turn on polling after registration. You can skip it and resume later.
+Future account enrollment stays separate. See the
+[guided walkthrough](docs/regional-installation.md).
+
+### List or remove installations
+
+```bash
+ocdr list fleet
+ocdr list core
+ocdr list all
+ocdr remove fleet --dry-run
+ocdr remove core --dry-run
+```
+
+The list uses local records and shows the AWS account, Region, profile,
+stage and reference. It makes no AWS calls. A saved record alone does
+not confirm that a stack is running.
+
+Run `ocdr remove fleet` or `ocdr remove core` and select one record.
+**Local** forgets the entry and leaves AWS unchanged. The **AWS** option
+appears only for records with the original deployment evidence. It checks
+the live stack, lists the effects and requires an exact confirmation in a
+terminal. Use `--dry-run` to stop after review. Fleet keeps data by default.
+To reinstall with empty storage, select permanent deletion. If the stack is
+already gone, select **Fleet data only**. Shared deployment buckets stay.
+See
+[removal and recovery](docs/regional-installation.md#remove-one-installation).
+
+### Optional workspace connection
+
+Fleet saves a private local configuration for Core. To connect the verified
+Fleet to the Control Plane, select **Connect to Control Plane** after installation
+or run `ocdr install connect` later. Supply the installer input from the workspace,
+or use `/paste` for the two workspace bootstrap values. Review the read-only
+observer role and connection secret. Import the saved `*.fleet.connection.json`
+or select **Show private JSON to copy now**. The separate
+`*.fleet.installation.json` is only for Core setup. Keep both files private.
+
+For a standalone Core that requires its own Control Plane observer, use
+the [manual standalone setup](docs/manual-installation.md) with the workspace
+bootstrap input before deploying. Independent guided Core leaves legacy
+API keys off.
 
 The [manual installation guide](docs/manual-installation.md) covers the same
 operations as explicit commands, including permissions, private connection files

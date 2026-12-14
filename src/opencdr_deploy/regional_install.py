@@ -368,15 +368,14 @@ def _refresh_preflight(profile, account, region, kind, stage, **kwargs):
     checks = report.get("regions", [])
     if len(checks) != 1 or checks[0]["state"] != "available":
         row = checks[0] if checks else report
-        print(json.dumps({"account_id": account, "region": region, "preflight": row}, indent=2))
-        guide.require(
-            False, "This Region’s preflight is blocked or unverified. Other Regions can continue"
+        detail = ", ".join(row.get("missing_permissions", [])) or row.get("message")
+        raise FleetManagerError(
+            f"AWS access check for {account} · {region} with profile {profile} is blocked "
+            f"or unverified. {detail or 'Check profile and Region.'} Other Regions can continue."
         )
 
 
-def _resume_cohort(args, plan, cohort, registry_path):
-    from . import guided_wizard
-
+def checked_cohort(args, plan, cohort):
     core = cohort["config"]["core"]
     fleet = cohort["config"].get("fleet")
     org = cohort["config"].get("organization")
@@ -411,7 +410,13 @@ def _resume_cohort(args, plan, cohort, registry_path):
             fleet["stage"],
             artifact_buckets={fleet["region"]: fleet["artifact_bucket"]},
         )
-    child, config = receipt_for(args, plan, cohort, create=True)
+    return receipt_for(args, plan, cohort, create=True)
+
+
+def _resume_cohort(args, plan, cohort, registry_path):
+    from . import guided_wizard
+
+    child, config = checked_cohort(args, plan, cohort)
     guided_wizard.resume(child, config, registry_path=registry_path)
 
 
@@ -444,15 +449,31 @@ def _resume_fleet(args, plan):
         )
 
 
-def _resume_forward(args, plan, row):
+def _resume_forward(args, plan, row, *, attempted=None):
     from . import guided_wizard, regional_forwarding
 
     target, receipt = forward_target(args, plan, row)
     current = regional_forwarding.status(target, receipt)
-    guided_wizard.display({"target": target, "observation": current})
+    guided = getattr(args, "guided", False)
+    if not guided:
+        guided_wizard.display({"target": target, "observation": current})
     action = current["state"]
     if action not in {"ready-to-prepare", "ready-to-apply"}:
-        return
+        return current
+    if attempted is not None:
+        guide.require(
+            action not in attempted
+            and not (action == "ready-to-prepare" and "ready-to-apply" in attempted),
+            "Check the original forwarding operation before retrying.",
+        )
+        attempted.add(action)
+    if guided:
+        guided_wizard.print_wrapped(
+            "Forward supported AWS events to the default event bus in the home Region. "
+            "AWS may charge for events, queues and cross-Region delivery."
+        )
+        for name, kind in current["review"]["resources"].items():
+            guided_wizard.print_wrapped(f"Create {name} ({kind})")
     _refresh_preflight(
         target["profile"],
         target["account_id"],
@@ -483,7 +504,9 @@ def _resume_forward(args, plan, row):
         result = regional_forwarding.prepare(target, receipt)
     else:
         result = regional_forwarding.apply(target, receipt, expected_review_sha256=digest)
-    guided_wizard.display(result)
+    if not guided:
+        guided_wizard.display(result)
+    return result
 
 
 def run_parent(args, registry_path):
@@ -498,6 +521,11 @@ def run_parent(args, registry_path):
         guided_wizard.display(result)
         return 0
     guided_wizard.terminal()
+    if getattr(args, "guided", False):
+        from . import guided_execution
+
+        args.install_summary = guided_execution.run(args, plan)
+        return {"complete": 0, "partial": 1, "paused": 2}[args.install_summary["setup"]]
     if plan["excluded"]:
         guided_wizard.display({"excluded": plan["excluded"]})
     cohorts = {f"Deploy or resume Core in {item['region']}": item for item in plan["cohorts"]}

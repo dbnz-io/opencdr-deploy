@@ -722,14 +722,12 @@ def test_wizard_does_not_offer_legacy_keys_with_a_workspace_bootstrap(
             "regions": [{"region": REGION, "state": "available", "checks": []}],
         },
     )
-    monkeypatch.setattr(
-        guided_wizard,
-        "release",
-        lambda *_: (
-            core["release_directory"],
-            core["release_sha256"],
-        ),
-    )
+
+    def standalone_release(part, target, *, stackset):
+        assert part == "core" and not stackset
+        return core["release_directory"], core["release_sha256"]
+
+    monkeypatch.setattr(guided_wizard, "release", standalone_release)
     monkeypatch.setattr(guided_wizard, "deployment_input", lambda *_, **__: (core, None))
     monkeypatch.setattr(guided_install, "inspect_local", lambda _: {"profiles": ["local-core"]})
     monkeypatch.setattr(guided_wizard, "bootstrap_input", lambda product: workspace_input)

@@ -241,3 +241,163 @@ def test_login_cannot_replace_the_original_draft_account(tmp_path, monkeypatch):
         assert wizard.saved_answer(f"verified-account/{PROFILE}") == ACCOUNT
 
     assert [action for action, _ in fixture.events].count("login") == 1
+
+
+@pytest.mark.parametrize("deployment", ["fleet", "core", "stackset"])
+def test_installer_profile_discloses_storage_before_single_aws_prompt(
+    deployment, tmp_path, monkeypatch, capsys
+):
+    from opencdr_deploy import regional_wizard
+
+    fixture = fake_aws(monkeypatch, outcomes=[ACCOUNT], answers=[])
+    monkeypatch.setattr(wizard, "selected_profile", lambda _: PROFILE)
+    prompts = []
+
+    def answer(prompt):
+        prompts.append(prompt)
+        assert "Allow AWS checks and automatic S3 setup" in prompt
+        text = " ".join(capsys.readouterr().out.split())
+        assert "reuses a verified S3 bucket" in text
+        assert "private, encrypted bucket" in text
+        assert "each deployment Region" in text
+        assert "kept after uninstall" in text and "may incur charges" in text
+        assert "read-only" not in text
+        assert not wizard.storage_setup_authorized(PROFILE, ACCOUNT)
+        return "yes"
+
+    def stop_before_regions(profile, session, account):
+        assert (profile, session, account) == (PROFILE, fixture.sessions[0], ACCOUNT)
+        assert wizard.storage_setup_authorized(profile, account)
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", answer)
+    monkeypatch.setattr(regional_wizard, "_regions", stop_before_regions)
+    with Draft.open(tmp_path / "registry.json") as draft, wizard.recording(draft):
+        if deployment == "fleet":
+            with pytest.raises(EOFError):
+                regional_wizard._new_fleet([PROFILE])
+        else:
+            mode = "organization" if deployment == "stackset" else "standalone"
+            regional_wizard._core_profile({"profiles": [PROFILE]}, mode, None, True)
+        assert wizard.storage_setup_authorized(PROFILE, ACCOUNT)
+        assert not wizard.storage_setup_authorized(PROFILE, OTHER_ACCOUNT)
+        assert not wizard.storage_setup_authorized(SOURCE, ACCOUNT)
+    assert len(prompts) == 1
+    assert not wizard.storage_setup_authorized(PROFILE, ACCOUNT)
+
+
+@pytest.mark.parametrize("expected", [None, ACCOUNT])
+def test_read_only_management_or_discovery_does_not_allow_setup(
+    expected, tmp_path, monkeypatch, capsys
+):
+    fixture = fake_aws(monkeypatch, outcomes=[ACCOUNT], answers=["yes", "no"])
+    with Draft.open(tmp_path / "registry.json") as draft, wizard.recording(draft):
+        wizard.identity_input(PROFILE, required=True, expected=expected, scope="Management access")
+        assert not wizard.storage_setup_authorized(PROFILE, ACCOUNT)
+        text = capsys.readouterr().out
+        assert "read-only" in text and "S3" not in text
+        assert wizard.identity_input(PROFILE, expected=expected, deployment_storage=True) == (
+            None,
+            None,
+        )
+        assert not wizard.storage_setup_authorized(PROFILE, ACCOUNT)
+    assert "S3" not in fixture.prompts[0] and "S3" in fixture.prompts[1]
+    assert len(fixture.sessions) == 1
+
+
+def test_access_is_rechecked_after_sso_and_bound_across_the_install_run(tmp_path, monkeypatch):
+    fixture = fake_aws(
+        monkeypatch,
+        outcomes=[ACCOUNT, OTHER_ACCOUNT, UnauthorizedSSOTokenError(), ACCOUNT, OTHER_ACCOUNT],
+        answers=["yes", "yes", "yes"],
+    )
+    with Draft.open(tmp_path / "registry.json") as draft, wizard.recording(draft):
+        wizard.identity_input(PROFILE, required=True, deployment_storage=True)
+        wizard.identity_input(
+            SOURCE, required=True, scope="Management access", expected=OTHER_ACCOUNT
+        )
+        assert not wizard.storage_setup_authorized(SOURCE, OTHER_ACCOUNT)
+        with wizard.section("us-west-2"):
+            assert wizard.storage_setup_authorized(PROFILE, ACCOUNT)
+        wizard.identity_input(PROFILE, required=True, deployment_storage=True)
+        assert wizard.storage_setup_authorized(PROFILE, ACCOUNT)
+        with (
+            wizard.section("different"),
+            pytest.raises(FleetManagerError, match="changed accounts"),
+        ):
+            wizard.identity_input(PROFILE, required=True, deployment_storage=True)
+        assert not wizard.storage_setup_authorized(PROFILE, ACCOUNT)
+        assert not wizard.storage_setup_authorized(PROFILE, OTHER_ACCOUNT)
+    assert len(fixture.prompts) == 3
+    assert sum("automatic S3 setup" in prompt for prompt in fixture.prompts) == 1
+
+
+def test_reused_fleet_profile_covers_core_storage_without_another_prompt(
+    tmp_path, monkeypatch, capsys
+):
+    from opencdr_deploy import regional_wizard
+
+    profile = {"profile": PROFILE, "account_id": ACCOUNT, "region": "us-east-1"}
+    verified = []
+
+    def verify(target):
+        assert not wizard.storage_setup_authorized(PROFILE, ACCOUNT)
+        assert target == profile
+        verified.append(target)
+        return object()
+
+    prompts = []
+
+    def choose(label, options):
+        assert label == "Deployment account" and "fleet" in options
+        assert "may incur charges" in " ".join(capsys.readouterr().out.split())
+        prompts.append(label)
+        return "fleet"
+
+    monkeypatch.setattr(wizard, "choose", choose)
+    monkeypatch.setattr(wizard.guide, "own_session", verify)
+    with Draft.open(tmp_path / "registry.json") as draft:
+        for _ in range(2):
+            with wizard.recording(draft):
+                regional_wizard._core_profile(
+                    {"profiles": [PROFILE]}, "organization", profile, True
+                )
+                assert wizard.storage_setup_authorized(PROFILE, ACCOUNT)
+            assert not wizard.storage_setup_authorized(PROFILE, ACCOUNT)
+    assert len(verified) == 2 and len(prompts) == 1
+    assert "may incur charges" in " ".join(capsys.readouterr().out.split())
+
+
+def test_saved_profile_mismatch_cannot_grant_deployment_storage(tmp_path, monkeypatch):
+    fake_aws(monkeypatch, outcomes=[OTHER_ACCOUNT], answers=["yes"])
+    with Draft.open(tmp_path / "registry.json") as draft, wizard.recording(draft):
+        wizard.save_answer(f"verified-account/{PROFILE}", ACCOUNT)
+        with pytest.raises(FleetManagerError, match="now points to a different account"):
+            wizard.identity_input(PROFILE, required=True, deployment_storage=True)
+        assert not wizard.storage_setup_authorized(PROFILE, ACCOUNT)
+        assert not wizard.storage_setup_authorized(PROFILE, OTHER_ACCOUNT)
+
+
+@pytest.mark.parametrize("selection", ["reuse", "verify", "alternate"])
+def test_stackset_admin_authorizes_only_the_selected_deployment_account(
+    selection, tmp_path, monkeypatch
+):
+    alternate = selection == "alternate"
+    profile = SOURCE if alternate else PROFILE
+    account = OTHER_ACCOUNT if alternate else ACCOUNT
+    replies = {"reuse": ["1"], "verify": ["1", "yes"], "alternate": ["2", "yes"]}
+    fixture = fake_aws(monkeypatch, outcomes=[account], answers=replies[selection])
+    fleet = {"profile": PROFILE, "account_id": ACCOUNT}
+    session = wizard.boto3.Session(profile_name=PROFILE) if selection == "reuse" else None
+    monkeypatch.setattr(wizard, "selected_profile", lambda _: SOURCE)
+
+    def deploy(part, selected, verified, actual, *, stackset):
+        assert part == "core" and stackset
+        assert (selected, verified, actual) == (profile, fixture.sessions[0], account)
+        assert wizard.storage_setup_authorized(selected, actual)
+        assert wizard.storage_setup_authorized(PROFILE, ACCOUNT) is not alternate
+
+    monkeypatch.setattr(wizard, "deployment_input", deploy)
+    with Draft.open(tmp_path / "registry.json") as draft, wizard.recording(draft):
+        wizard.stackset_input(fleet, session, [PROFILE, SOURCE])
+    assert len(fixture.prompts) == len(replies[selection])

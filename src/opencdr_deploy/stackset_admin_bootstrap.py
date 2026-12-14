@@ -165,7 +165,8 @@ class _Aws:
         org = self.org.describe_organization()["Organization"]
         if (
             org.get("Id") != scope["organization_id"]
-            or org.get("MasterAccountId") != management
+            or (org.get("ManagementAccountId") or org.get("MasterAccountId")) != management
+            or org.get("MasterAccountId", management) != management
             or org.get("FeatureSet") != "ALL"
         ):
             raise _Blocked("stale", "organization_identity_or_features_changed")

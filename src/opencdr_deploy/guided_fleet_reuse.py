@@ -27,6 +27,21 @@ def stack_name(target):
     return "opencdr-fleet-manager-" + target["stage"]
 
 
+class FleetRollbackError(FleetManagerError):
+    """An exact Fleet stack rolled back an update and needs operator review."""
+
+
+def rollback_message(target):
+    return (
+        f"Fleet Manager update rolled back (UPDATE_ROLLBACK_COMPLETE). "
+        f"In AWS account {target['account_id']} · {target['region']}, open CloudFormation → "
+        f"{stack_name(target)} → Events and review the first failed resource with your "
+        "AWS administrator. Keep the plan and receipts. Resume the saved installation "
+        "after an approved repair returns this same stack to UPDATE_COMPLETE. "
+        "Do not create a replacement stack."
+    )
+
+
 def scope(target):
     for key, pattern in {
         "profile": guide.PROFILE,
@@ -169,8 +184,14 @@ def observe(target, requested_url, expected_stack_id=None, *, original=None):
         remote is not None
         and valid_stack_id(remote.get("StackId"), validate)
         and remote.get("StackName") == stack_name(validate)
-        and remote.get("StackStatus") in {"CREATE_COMPLETE", "UPDATE_COMPLETE"}
         and (expected_stack_id is None or remote["StackId"] == expected_stack_id),
+        "The selected Fleet physical stack is unavailable or changed",
+    )
+    # A rollback state alone identifies neither the failed operation nor the restored trust.
+    if remote.get("StackStatus") == "UPDATE_ROLLBACK_COMPLETE":
+        raise FleetRollbackError(rollback_message(validate))
+    guide.require(
+        remote.get("StackStatus") in {"CREATE_COMPLETE", "UPDATE_COMPLETE"},
         "The selected Fleet physical stack is unavailable or changed",
     )
     pinned_stack_id = remote["StackId"]

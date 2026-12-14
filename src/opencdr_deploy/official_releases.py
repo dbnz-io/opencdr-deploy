@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import argparse
+import json
 import re
 import stat
 from errno import EEXIST, ENOTEMPTY
@@ -14,7 +16,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from . import artifacts
 from .core_console_observer import verify_native_observer
 from .fleet_api import FleetManagerError
-from .guided_release_index import PRODUCTS, _entries, _local_directory
+from .guided_release_index import CONTRACT, PRODUCTS, SCHEMA, _entries, _local_directory
 from .guided_releases import home_directory
 
 CATALOG = Path(__file__).with_name("data") / "official-release-set.json"
@@ -139,3 +141,37 @@ def sync_official(parts=None, root=None):
     for part in dict.fromkeys(parts or PRODUCTS):
         _, _, versions[part] = fetch_component(part, entries[part], root)
     return {"source": "pinned-official", "versions": versions}
+
+
+def reviewed_pins(components):
+    """Construct both pins from independent release evidence, without network or publication."""
+    entries = {}
+    for part, product in PRODUCTS.items():
+        directory, tag, pin = components[part]
+        url = f"{RELEASES}/{product}/releases/download/{tag}/release.json"
+        version = _version(part, url)
+        _verify_component(Path(directory), part, pin, version)
+        entries[part] = {"url": url, "manifest_sha256": pin}
+    result = {"schema": SCHEMA, "installer_contract": CONTRACT, "releases": entries}
+    _entries(json.dumps(result).encode())
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Check reviewed deployment packages and print the official release catalogue."
+    )
+    for part in PRODUCTS:
+        parser.add_argument(
+            f"--{part}", nargs=3, metavar=("DIRECTORY", "TAG", "APPROVED_SHA256"), required=True
+        )
+    args = parser.parse_args(argv)
+    try:
+        pins = reviewed_pins(vars(args))
+    except (FleetManagerError, OSError, ValueError, AttributeError, TypeError, KeyError) as error:
+        parser.error(f"Could not verify both reviewed packages. {error}")
+    print(json.dumps(pins, indent=2))
+
+
+if __name__ == "__main__":
+    main()

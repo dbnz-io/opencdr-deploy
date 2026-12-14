@@ -73,6 +73,8 @@ def backfill(args, config):
         template_sha256=template_pin,
         runtime_sha256=runtime_pin,
         allow_mutation=args.apply,
+        approved_job=getattr(args, "approved_job", None),
+        approved_revision=getattr(args, "approved_revision", None),
     )
 
 

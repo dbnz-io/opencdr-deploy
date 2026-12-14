@@ -1,5 +1,7 @@
 """Private handoff from Fleet Manager installation to Core setup."""
 
+import sys
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import guided_fleet_reuse
@@ -34,6 +36,8 @@ def _verified_installation(args, config):
     review = guide.read_review(args, "fleet", config)
     cfn, stack, verified = guide.verify_stack(review, target)
     stack_id = review["stack_id"]
+    if stack.get("StackId") == stack_id and stack.get("StackStatus") == "UPDATE_ROLLBACK_COMPLETE":
+        raise guided_fleet_reuse.FleetRollbackError(guided_fleet_reuse.rollback_message(target))
     guide.require(
         verified and stack.get("StackId") == stack_id,
         "Verify the original Fleet Manager deployment before exporting its configuration.",
@@ -63,7 +67,7 @@ def _write_exact(path, value):
         guide.private_write(path, value)
     except FileExistsError:
         guide.require(
-            guide.read_json(path, private=True) == value,
+            guide.encode(guide.read_json(path, private=True)) == guide.encode(value),
             f"The Fleet Manager handoff at {path} differs from the verified configuration.",
         )
     return str(path)
@@ -74,7 +78,54 @@ def export_local(args, config):
     return _write_exact(local_path(args), _verified_installation(args, config))
 
 
-def export_hosted(args, config):
+def save_connection(args, bundle, *, present=False):
+    """Save only a verified Console bundle. Keep private values out of command results."""
+    path = guide.companion(args.plan, "fleet", "connection.json")
+    saved = _write_exact(path, bundle)
+    if present:
+        present_connection(saved, bundle)
+    return saved
+
+
+def present_connection(saved, bundle):
+    from . import guided_wizard as wizard
+
+    wizard.heading("Control Plane connection file ready")
+    wizard.print_wrapped("✓ Verified in AWS and saved privately", color="32")
+    print(f"  {saved}")
+    wizard.print_wrapped(
+        "In the same workspace, open Fleet → Setup. Select this file or paste its entire "
+        "JSON into “Paste Fleet connection JSON”, then select Connect Fleet Manager."
+    )
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return
+    wizard.print_wrapped("Anyone viewing your terminal can see the private JSON.", color="33")
+    try:
+        action = wizard.choose(
+            "Control Plane connection",
+            {"show": "Show private JSON to copy now", "skip": "Keep the file private and continue"},
+        )
+        if action != "show" or not (sys.stdin.isatty() and sys.stdout.isatty()):
+            return
+        # Verify again after the prompt. Never echo arbitrary file contents or a local plan.
+        guide.read_pinned_json(
+            Path(saved), guide.artifacts.sha256(guide.encode(bundle)), private=True
+        )
+    except (wizard.Back, EOFError, KeyboardInterrupt):
+        return
+    except (OSError, ValueError, guide.FleetManagerError):
+        wizard.print_wrapped(
+            "File changed or is no longer private. Do not import it. "
+            "Run ocdr install connect to verify the original connection again.",
+            color="33",
+        )
+        return
+    wizard.heading("Copy this JSON into Fleet → Setup")
+    print(guide.encode(bundle).decode(), end="")
+    wizard.print_wrapped("Select Connect Fleet Manager in the Control Plane to finish.", color="36")
+
+
+def export_hosted(args, config, *, present=False):
     """Export the workspace-specific private bundle after checking it in AWS."""
     target = _target(args, config)
     guide.require(
@@ -82,11 +133,11 @@ def export_hosted(args, config):
         "A Control Plane connection requires a workspace bootstrap file in the Fleet plan.",
     )
     bundle = guide.fleet_connection_bundle(args, config)
-    return _write_exact(guide.companion(args.plan, "fleet", "connection.json"), bundle)
+    return save_connection(args, bundle, present=present)
 
 
-def reuse(args, config, profile=None):
-    """Use the original deployed Fleet with a profile authorized to register Core."""
+def read_local(args, config):
+    """Read the private configuration and check it against the original review."""
     target = _target(args, config)
     review = guide.read_review(args, "fleet", config)
     saved = guide.read_json(local_path(args), private=True)
@@ -101,9 +152,17 @@ def reuse(args, config, profile=None):
         saved == _installation(args, target, stack_id, url),
         "The saved Fleet Manager handoff differs from the Fleet installation plan.",
     )
-    scope = guide.part_scope(target)
+    return saved
+
+
+def reuse(args, config, profile=None):
+    """Use the original deployed Fleet with a profile authorized to register Core."""
+    fleet = read_local(args, config)["fleet"]
+    scope = guide.part_scope(fleet)
     if profile is not None:
         guide.require(guide.matches(guide.PROFILE, profile), "Choose an AWS Fleet profile.")
         scope["profile"] = profile
-    binding, _, _, _ = guided_fleet_reuse.observe(scope, url, expected_stack_id=stack_id)
+    binding, _, _, _ = guided_fleet_reuse.observe(
+        scope, fleet["api_url"], expected_stack_id=fleet["stack_id"]
+    )
     return binding

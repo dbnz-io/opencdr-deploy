@@ -432,7 +432,7 @@ def test_wizard_derives_selected_aws_identity_only_after_opt_in(
         def head_bucket(self, *, Bucket, ExpectedBucketOwner):
             assert Bucket == f"opencdr-artifacts-{ACCOUNT}-{REGION}"
             assert ExpectedBucketOwner == ACCOUNT
-            return {}
+            return {"BucketRegion": REGION}
 
         def get_caller_identity(self):
             return {"Account": ACCOUNT}
@@ -441,7 +441,7 @@ def test_wizard_derives_selected_aws_identity_only_after_opt_in(
         assert profile_name == "reviewed"
         return Selected()
 
-    answers = iter(["1", "yes", REGION, "core", "artifacts", ""])
+    answers = iter(["1", "yes", REGION, "core", ""])
     calls = []
 
     def discover_once(args):
@@ -462,7 +462,7 @@ def test_wizard_derives_selected_aws_identity_only_after_opt_in(
 def test_wizard_uses_exact_manual_account_when_aws_read_is_declined(monkeypatch, pinned_release):
     from opencdr_deploy import guided_wizard as wizard
 
-    answers = iter(["1", "no", REGION, "core", ACCOUNT, "artifacts", ""])
+    answers = iter(["1", "no", REGION, "core", ACCOUNT, ""])
     monkeypatch.setattr(wizard, "ask", lambda *_: next(answers))
     monkeypatch.setattr(wizard, "release", lambda part, _: (part, PIN))
     monkeypatch.setattr(wizard.boto3, "Session", disallow_session)
@@ -471,6 +471,7 @@ def test_wizard_uses_exact_manual_account_when_aws_read_is_declined(monkeypatch,
     assert session is None
     assert fields["account_id"] == ACCOUNT
     assert fields["profile"] == "offline"
+    assert fields["artifact_bucket"] == f"opencdr-artifacts-{ACCOUNT}-{REGION}"
 
 
 def test_wizard_resume_dispatches_only_exact_review_and_handles_closed_input(

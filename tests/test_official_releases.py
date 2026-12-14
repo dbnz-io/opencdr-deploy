@@ -6,9 +6,17 @@ from urllib.request import Request
 import pytest
 from test_core_console_observer import template as observer_template  # noqa: F401
 
-from opencdr_deploy import artifacts, cli, guided_releases, guided_wizard, official_releases
+from opencdr_deploy import (
+    artifacts,
+    cli,
+    guided_releases,
+    guided_wizard,
+    local_release,
+    official_releases,
+)
 from opencdr_deploy.fleet_api import FleetManagerError
 from opencdr_deploy.guided_release_index import CONTRACT, PRODUCTS, SCHEMA
+from opencdr_deploy.wizard_draft import Draft
 
 
 @pytest.fixture
@@ -86,8 +94,8 @@ def official(tmp_path, monkeypatch, request):
 
 def test_wizard_fetches_only_core_and_sync_can_add_fleet(official, monkeypatch, capsys):
     entries, _, requests = official
-    monkeypatch.setattr(guided_wizard, "choose", lambda _, options: options[0])
-    directory, digest = guided_wizard.release("core")
+    monkeypatch.setattr(guided_wizard, "choose", lambda *_: pytest.fail("Unnecessary question"))
+    directory, digest = guided_wizard.release("core", {"stage": "prod"})
     assert digest == entries["core"]["manifest_sha256"]
     assert artifacts.load_release(directory, digest)[0]["version"] == "3.1.0"
     assert len(requests) == 3
@@ -99,6 +107,120 @@ def test_wizard_fetches_only_core_and_sync_can_add_fleet(official, monkeypatch, 
     assert json.loads(capsys.readouterr().out)["versions"] == {"core": "3.1.0", "fleet": "1.2.3"}
     assert len(requests) == 6
     assert all("/opencdr-fleet-manager/releases/" in url for url in requests[3:])
+
+
+def test_verified_local_catalogue_precedes_official_and_skips_back_history(
+    official, tmp_path, monkeypatch
+):
+    entries, _, requests = official
+    approved = official_releases.fetch_component("fleet", entries["fleet"])
+    requests.clear()
+    monkeypatch.setattr(guided_releases, "reviewed_release", lambda *_: approved)
+    monkeypatch.setattr(guided_wizard, "choose", lambda *_: pytest.fail("Unnecessary question"))
+    with Draft.open(tmp_path / "registry") as draft:
+        for _ in range(2):
+            with guided_wizard.recording(draft) as history:
+                assert guided_wizard.release("fleet", {"stage": "prod"}) == approved[:2]
+                assert not history
+    assert not requests
+
+
+def test_unverified_signed_catalogue_never_silently_switches_to_download(
+    official, monkeypatch, capsys
+):
+    _, _, requests = official
+
+    def broken(*_):
+        raise FleetManagerError("Invalid signature")
+
+    monkeypatch.setattr(guided_releases, "reviewed_release", broken)
+    monkeypatch.setattr(guided_wizard, "choose", lambda *_: "Save and exit")
+    with pytest.raises(EOFError):
+        guided_wizard.release("core")
+    assert not requests
+    assert "could not be verified" in capsys.readouterr().out
+
+
+def test_failed_automatic_download_returns_to_explicit_package_options(official, monkeypatch):
+    entries, assets, requests = official
+    assets[entries["fleet"]["url"]] += b"modified"
+    choices = iter(["Change release source", "Back"])
+
+    def choose(_, options, default=None):
+        selected = next(choices)
+        assert selected in options
+        return selected
+
+    monkeypatch.setattr(guided_wizard, "choose", choose)
+    with pytest.raises(guided_wizard.Back):
+        guided_wizard.release("fleet", {"stage": "prod"})
+    assert requests == [entries["fleet"]["url"]]
+    assert next(choices, None) is None
+
+
+def test_local_suggestion_still_requires_consent(official, tmp_path, monkeypatch, capsys):
+    _, _, requests = official
+    official_releases.CATALOG.unlink()
+    deploy = tmp_path / "opencdr-deploy"
+    deploy.mkdir()
+    monkeypatch.chdir(deploy)
+    checkout = tmp_path / PRODUCTS["fleet"]
+    checkout.mkdir()
+    (checkout / ".git").mkdir()
+    for filename in ("serverless.yml", "pyproject.toml"):
+        (checkout / filename).touch()
+    prompts = []
+
+    def answer(label):
+        prompts.append(label)
+        return ""
+
+    def inspect(part, path):
+        assert (part, path) == ("fleet", str(checkout))
+        return {"repository": path, "commit": "a" * 40, "dirty": False}
+
+    choices = iter(["Build from a local source repository", "Save and exit"])
+    monkeypatch.setattr("builtins.input", answer)
+    monkeypatch.setattr(guided_wizard, "choose", lambda *_: next(choices))
+    monkeypatch.setattr(local_release, "inspect_repository", inspect)
+    monkeypatch.setattr(local_release, "build_local_release", lambda *_: pytest.fail("No consent"))
+    with pytest.raises(EOFError):
+        guided_wizard.release("fleet", {"stage": "prod"})
+    assert len(prompts) == 2
+    assert "repository directory" in prompts[0]
+    assert "Build this local source?" in prompts[1]
+    out = capsys.readouterr().out
+    assert str(checkout) in out
+    assert "No approved Fleet Manager package" not in out
+    assert not requests
+
+
+def test_maintainer_offline_pair_requires_reviewed_digests_exact_tags_and_all_files(
+    official, capsys, tmp_path
+):
+    entries, assets, requests = official
+    argv = []
+    for part, entry in entries.items():
+        prefix, tag = entry["url"].rsplit("/", 1)[0], entry["url"].split("/")[-2]
+        folder = tmp_path / part
+        folder.mkdir()
+        for name in ("release.json", "runtime.zip", "template.json"):
+            (folder / name).write_bytes(assets[f"{prefix}/{name}"])
+        argv.extend([f"--{part}", str(folder), tag, entry["manifest_sha256"]])
+    official_releases.main(argv)
+    generated = json.loads(capsys.readouterr().out)
+    assert generated == json.loads(official_releases.CATALOG.read_text())
+    for idx, bad in ((2, "v3.1.1"), (3, "a" * 64), (6, "latest"), (7, "b" * 64)):
+        wrong = argv.copy()
+        wrong[idx] = bad
+        with pytest.raises(SystemExit):
+            official_releases.main(wrong)
+        assert capsys.readouterr().out == ""
+    (tmp_path / "fleet" / "runtime.zip").write_bytes(b"tampered")
+    with pytest.raises(SystemExit):
+        official_releases.main(argv)
+    assert capsys.readouterr().out == ""
+    assert not requests
 
 
 @pytest.mark.parametrize("filename", ["release.json", "runtime.zip"])

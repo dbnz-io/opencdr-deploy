@@ -92,6 +92,10 @@ stack, including a runtime code change. Validate supported account and regional
 configurations before advertising them. Source compilation and local unit tests
 alone do not satisfy that gate.
 
+The candidate workflow's automatic profile builds hardened Core and standard
+Fleet Manager, matching the installer. A standard Core build cannot be used
+for Organization StackSets because it allows storage deletion.
+
 The candidate build workflow requires the `release-build` GitHub environment,
 `OPENCDR_RELEASE_BUILD_ROLE_ARN` variable and Serverless license secret. It uploads
 review artifacts without publishing a public release. The IAM-capable Core must
@@ -110,6 +114,21 @@ Review and commit the pins in
 [signed release catalogue](manual-installation.md#approved-release-catalogue).
 Use both `core` and `fleet` entries, the corresponding versioned GitHub
 `release.json` asset URLs, and their reviewed manifest digests.
+
+To prepare that file offline, run the following command from the Deploy checkout.
+Supply both exact tags and the approved manifest digests from the independent
+build evidence. The command validates the local files and prints a candidate
+catalogue only after both packages pass the installer's compatibility checks.
+
+```sh
+PYTHONPATH=src python -m opencdr_deploy.official_releases \
+  --core "$CORE_DIRECTORY" "$CORE_TAG" "$CORE_APPROVED_SHA256" \
+  --fleet "$FLEET_DIRECTORY" "$FLEET_TAG" "$FLEET_APPROVED_SHA256" \
+  > candidate-release-set.json
+```
+
+Review the candidate and copy it to the path above before building the wheel.
+The offline check cannot establish whether the assets have been published.
 
 Test the installed wheel in a clean environment with
 `ocdr release sync --official`. The pip publication workflow runs this

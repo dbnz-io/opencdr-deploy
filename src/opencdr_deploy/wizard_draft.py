@@ -51,6 +51,12 @@ class Draft:
         return registry, registry.with_name(registry.name + suffix)
 
     @classmethod
+    def has_progress(cls, registry_path, *, fleet=False):
+        registry, path = cls._location(registry_path, fleet)
+        answers, plan = cls._read(path, registry)
+        return bool(answers or plan)
+
+    @classmethod
     def saved_plan(cls, registry_path, *, fleet=False):
         registry, path = cls._location(registry_path, fleet)
         _, plan = cls._read(path, registry)
@@ -147,6 +153,10 @@ class Draft:
     def clear(self):
         if self._answers or self._plan:
             self._save({}, None)
+
+    def revise_plan(self, *, updated_answers=None):
+        """Detach a plan and save revised choices atomically. Keep the original evidence."""
+        self._save({**self._answers, **(updated_answers or {})}, None)
 
     def set_plan(self, path, sha256):
         plan = {

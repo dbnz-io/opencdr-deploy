@@ -12,8 +12,8 @@ on:
         required: true
       security_profile:
         type: choice
-        options: [standard, hardened]
-        default: standard
+        options: [automatic, standard, hardened]
+        default: automatic
 
 permissions:
   contents: read
@@ -34,6 +34,13 @@ jobs:
       - name: Validate immutable input
         run: |
           [[ "$SOURCE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]
+          if [[ "$SECURITY_PROFILE" == automatic ]]; then
+            if [[ "$PRODUCT" == opencdr ]]; then
+              echo 'SECURITY_PROFILE=hardened' >> "$GITHUB_ENV"
+            else
+              echo 'SECURITY_PROFILE=standard' >> "$GITHUB_ENV"
+            fi
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {path: installer, persist-credentials: false}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -94,7 +101,7 @@ jobs:
           PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ${{ inputs.product }}-${{ inputs.source_tag }}-${{ inputs.security_profile }}-candidate
+          name: ${{ inputs.product }}-${{ inputs.source_tag }}-${{ env.SECURITY_PROFILE }}-candidate
           path: release/
           if-no-files-found: error
 

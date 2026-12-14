@@ -5,7 +5,9 @@ import os
 import re
 import stat
 import subprocess
+from http.client import HTTPException
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
@@ -99,17 +101,53 @@ def reviewed_release(part, expected_product, root=None):
 def reviewed_releases(products, root=None):
     from .guided_release_index import cached_releases
 
+    if not products:
+        return {}
     root = root or home_directory()
     if active := cached_releases(root, products):
         return active
     catalog = verified_catalog(root)
-    if not catalog:
-        return {}
+    if catalog is None:
+        return _configured_releases(root, products)
     return {
         part: verify_local_entry(root, catalog[part], product)
         for part, product in products.items()
         if part in catalog
     }
+
+
+def _configured_releases(root, products):
+    """Bootstrap once. Never replace a local selection or its independent trust anchor."""
+    from .guided_release_index import PRODUCTS, cached_releases, sync
+
+    url = os.environ.get("OCDR_RELEASE_INDEX_URL")
+    if not url:
+        return {}
+    if any(part not in PRODUCTS or PRODUCTS[part] != name for part, name in products.items()):
+        raise FleetManagerError("The requested release does not match a supported component")
+    try:
+        parsed = urlsplit(url)
+        if (
+            not url.isprintable()
+            or any(c in url for c in " ?#\\")
+            or parsed.username is not None
+            or parsed.port == 0
+        ):
+            raise ValueError("invalid configured URL")
+        # sync validates the HTTPS endpoint and local signer before network access.
+        receipt = sync(url, root)
+        active = cached_releases(root, products)
+    except (OSError, HTTPException, TypeError, ValueError) as error:
+        raise FleetManagerError(
+            "Cannot sync the configured release index. Check OCDR_RELEASE_INDEX_URL "
+            "and the independently provisioned release-allowed-signers file."
+        ) from error
+    expected = root / "release-sets" / receipt["release_set_sha256"]
+    if active.keys() != products.keys() or any(
+        Path(release[0]) != expected / part for part, release in active.items()
+    ):
+        raise FleetManagerError("The active release set changed during setup. Check it again.")
+    return active
 
 
 def verify_local_entry(root, entry, expected_product):

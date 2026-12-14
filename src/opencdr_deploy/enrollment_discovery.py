@@ -111,6 +111,7 @@ class _Observation:
         self.reader = _Reader()
         self.root = None
         self.issues = set()
+        self.names = {}
 
     def issue(self, code, unit=None):
         self.issues.add((code, unit or ""))
@@ -196,6 +197,8 @@ class _Observation:
                         continue
                     if ident == self.scope["management_account_id"]:
                         continue
+                    if isinstance(account.get("Name"), str):
+                        self.names[ident] = account["Name"]
                     state = account.get("State", account.get("Status"))
                     state = state if isinstance(state, str) and state in ACCOUNT_STATES else None
                     if ident in known:
@@ -299,6 +302,7 @@ def discover_enrollment_candidates(
     organizational_unit_ids,
     regions,
     session=None,
+    display_names=None,
 ):
     """Observe current membership. Future-account decisions still need a prior roster."""
     if (
@@ -346,6 +350,12 @@ def discover_enrollment_candidates(
 
         observation = _Observation(scope, session.client("organizations", config=READ_CONFIG))
         state, rows = observation.collect()
+        if display_names is not None:
+            # Display-only labels. Never add names or emails to the stored policy or evidence.
+            for row in rows:
+                ident = row["account_id"]
+                if ident in observation.names:
+                    display_names[ident] = observation.names[ident]
         issues = [
             {"code": code, **({"organizational_unit_id": unit} if unit else {})}
             for code, unit in sorted(observation.issues)

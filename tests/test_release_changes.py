@@ -454,3 +454,89 @@ def test_old_fleet_artifact_cannot_remove_an_existing_report_binding(plan, monke
     with pytest.raises(FleetManagerError, match="preserve the StackSet evidence"):
         artifacts.prepare_change(args, session)
     s3.put_object.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("product", "marker"),
+    [("opencdr", "HardenedProfile"), ("opencdr-fleet-manager", "Hardened")],
+)
+def test_upgrade_protects_hardened_profiles_before_upload(plan, monkeypatch, product, marker):
+    args, session, cfn, s3, template = plan
+    monkeypatch.setattr(
+        artifacts, "load_release", lambda *_: ({"product": product, "version": "1.4.0"}, template)
+    )
+    cfn.get_template.return_value = {
+        "TemplateBody": {
+            "Resources": {},
+            "Conditions": {marker: {"Fn::Equals": ["hardened", "hardened"]}},
+        }
+    }
+    template["Conditions"] = {marker: {"Fn::Equals": ["standard", "hardened"]}}
+
+    with pytest.raises(FleetManagerError, match="Use a hardened release"):
+        artifacts.prepare_change(args, session)
+
+    s3.put_object.assert_not_called()
+    cfn.create_change_set.assert_not_called()
+
+
+def test_upgrade_preserves_a_hardened_core_moving_to_the_native_condition_name(plan):
+    args, session, cfn, _, template = plan
+    hardened = {"Fn::Equals": ["hardened", "hardened"]}
+    cfn.get_template.return_value = {
+        "TemplateBody": {"Resources": {}, "Conditions": {"Hardened": hardened}}
+    }
+    template["Conditions"] = {"HardenedProfile": hardened}
+
+    assert artifacts.prepare_change(args, session)["executed"] is False
+    cfn.create_change_set.assert_called_once()
+
+
+def test_hardened_core_downgrade_is_rejected_again_at_execution(plan):
+    args, session, cfn, _, _ = plan
+    args.change_set_arn = (
+        "arn:aws:cloudformation:us-east-1:123456789012:changeSet/opencdr-release/id"
+    )
+    cfn.describe_change_set.side_effect = None
+    cfn.describe_change_set.return_value = {
+        "Status": "CREATE_COMPLETE",
+        "ExecutionStatus": "AVAILABLE",
+        "StackName": "opencdr-prod",
+        "StackId": "arn:aws:cloudformation:us-east-1:123456789012:stack/opencdr-prod/id",
+    }
+    cfn.describe_stacks.return_value = {"Stacks": [{"StackStatus": "UPDATE_COMPLETE"}]}
+    cfn.get_template.side_effect = [
+        {"TemplateBody": {"Resources": {}, "Conditions": {}}},
+        {
+            "TemplateBody": {
+                "Resources": {},
+                "Conditions": {"HardenedProfile": {"Fn::Equals": ["hardened", "hardened"]}},
+            }
+        },
+    ]
+
+    with pytest.raises(FleetManagerError, match="Use a hardened release"):
+        artifacts.execute_change(args, session)
+
+    cfn.execute_change_set.assert_not_called()
+
+
+def test_upgrade_keeps_dynamodb_deletion_protection_even_if_retention_is_unchanged(plan):
+    args, session, cfn, s3, template = plan
+    protected = {
+        "Type": "AWS::DynamoDB::Table",
+        "DeletionPolicy": "Retain",
+        "UpdateReplacePolicy": "Retain",
+        "Properties": {"DeletionProtectionEnabled": True},
+    }
+    cfn.get_template.return_value = {"TemplateBody": {"Resources": {"Data": protected}}}
+    template["Resources"]["Data"] = {
+        **protected,
+        "Properties": {"DeletionProtectionEnabled": False},
+    }
+
+    with pytest.raises(FleetManagerError, match="removes DynamoDB deletion protection"):
+        artifacts.prepare_change(args, session)
+
+    s3.put_object.assert_not_called()
+    cfn.create_change_set.assert_not_called()

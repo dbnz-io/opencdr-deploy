@@ -1,0 +1,414 @@
+from argparse import Namespace
+from datetime import UTC, datetime
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+from test_guided_backfill import backfill, guided_backfill_step, system  # noqa: F401
+from test_guided_install import ACCOUNT, REGION, disallow_session, pinned_release, standalone  # noqa: F401
+
+from opencdr_deploy import guided_execution as execution
+from opencdr_deploy import guided_install as guide
+from opencdr_deploy import guided_members, guided_organization
+from opencdr_deploy import guided_wizard as wizard
+from opencdr_deploy import regional_install as regional
+from opencdr_deploy.fleet_api import FleetManagerError
+
+
+@pytest.fixture
+def approved(tmp_path, monkeypatch, pinned_release):  # noqa: F811
+    config = standalone(tmp_path)
+    plan = regional.write_plan(
+        tmp_path / "regional.json",
+        topology="regional",
+        requested=[REGION],
+        cohorts=[{"config": config, "region": REGION, "members": {ACCOUNT: "core"}}],
+        forwarding=[],
+        excluded=[],
+    )
+    monkeypatch.setattr(wizard, "terminal", lambda: None)
+    monkeypatch.setattr(guide.boto3, "Session", disallow_session)
+    monkeypatch.setattr(regional, "_refresh_preflight", lambda *a, **kw: None)
+    return Namespace(
+        plan=Path(plan["plan"]),
+        plan_sha256=plan["plan_sha256"],
+        install_command="resume",
+        guided=True,
+    )
+
+
+def test_guided_flow_waits_and_bounds_one_job_then_resumes_without_replaying(
+    approved, monkeypatch, capsys
+):
+    approvals, calls = [], []
+    statuses = iter(["not-prepared", "REVIEW_IN_PROGRESS", "CREATE_IN_PROGRESS"])
+
+    def status(*_):
+        state = next(statuses, "CREATE_COMPLETE")
+        return {
+            "parts": {"core": {"state": state, "deployment_verified": state == "CREATE_COMPLETE"}}
+        }
+
+    monkeypatch.setattr(guide, "status", status)
+    monkeypatch.setattr(wizard, "infrastructure_step", lambda _, __, step: calls.append(step))
+    monkeypatch.setattr(wizard, "confirm", lambda _, __, action, **kw: approvals.append(action))
+    waits = []
+    monkeypatch.setattr(execution.time, "sleep", waits.append)
+    monkeypatch.setattr(execution.time, "time", lambda: 1000)
+    now = datetime.fromtimestamp(1960, UTC).isoformat()
+    jobs = iter(
+        [
+            {"state": "waiting", "earliest_start": now},
+            {"state": "ready-to-start"},
+            {"state": "planned", "revision": 1},
+            {"state": "running", "revision": 2},
+            {"state": "completed", "revision": 3, "retained_scan_verified": True},
+        ]
+    )
+
+    def job(args, config):
+        if args.apply:
+            assert args.approved_job == "original"
+            calls.append(args.approved_revision)
+        return {"job_id": "original", **next(jobs)}
+
+    monkeypatch.setattr(guided_members, "backfill", job)
+
+    def activation(args, config):
+        assert args.backfill_id == "original"
+        assert args.reason
+        guide.private_write(
+            args.output,
+            {
+                "account_id": args.target_account_id,
+                "action": "activate",
+                "stack": "reviewed-core",
+                "reason": args.reason,
+                "region": REGION,
+                "snapshot": {"backfill": {"id": args.backfill_id}},
+            },
+        )
+        calls.append("prepare activation")
+
+    monkeypatch.setattr(guide, "activation_plan", activation)
+
+    def apply(args, config):
+        calls.append("apply activation")
+        return {"applied": True}
+
+    monkeypatch.setattr(guide, "activate", apply)
+    monkeypatch.setattr(guided_members, "activation_readback", lambda *_: {"active": True})
+    for _ in range(2):
+        assert regional.run_parent(approved, None) == 0
+        assert approved.install_summary["setup"] == "complete"
+        assert approved.install_summary["targets"] == [
+            {
+                "account_id": ACCOUNT,
+                "region": REGION,
+                "deployment": "verified",
+                "detection": "active",
+                "fleet_registration": "not used",
+                "collection": "not used",
+            }
+        ]
+    assert waits == [10, 960]
+    assert calls == [
+        "prepare Core",
+        "apply Core",
+        0,
+        1,
+        2,
+        "prepare activation",
+        "apply activation",
+    ]
+    assert len(approvals) == 2
+    out = capsys.readouterr().out
+    assert "16:00 remaining" in out and "Core installation complete" in out
+    assert "Choose a reviewed regional step" not in out
+    assert "cloud_writes" not in out and "{" not in out
+
+
+def test_timeout_rechecks_original_operation_and_never_reapplies(approved, monkeypatch):
+    states = iter(["REVIEW_IN_PROGRESS", "CREATE_IN_PROGRESS", "CREATE_IN_PROGRESS"])
+    monkeypatch.setattr(guide, "status", lambda *_: {"parts": {"core": {"state": next(states)}}})
+    monkeypatch.setattr(execution, "MAX_POLLS", 1)
+    monkeypatch.setattr(execution.time, "sleep", lambda _: None)
+    effect = Mock()
+    monkeypatch.setattr(wizard, "infrastructure_step", effect)
+    assert regional.run_parent(approved, None) == 1
+    assert approved.install_summary["targets"][0]["deployment"] == "unverified"
+    effect.assert_called_once()
+    assert effect.call_args.args[2] == "apply Core"
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt(), EOFError(), wizard.Back()])
+def test_pause_leaves_original_plan(approved, monkeypatch, error):
+    original = approved.plan.read_bytes()
+    monkeypatch.setattr(guide, "status", Mock(side_effect=error))
+    assert regional.run_parent(approved, None) == 2
+    assert approved.install_summary["setup"] == "paused"
+    assert approved.plan.read_bytes() == original
+
+
+@pytest.mark.parametrize("wrong", ["job", "missing", "revision"])
+def test_reject_changed_scan_before_any_write(backfill, wrong):  # noqa: F811
+    _, core, options, path, draft, missing = backfill
+    core.request = Mock(return_value=missing if wrong == "missing" else (200, draft))
+    with pytest.raises(FleetManagerError, match="scan"):
+        guided_backfill_step(
+            core,
+            **options,
+            allow_mutation=True,
+            approved_job="different" if wrong == "job" else draft["job_id"],
+            approved_revision=2 if wrong == "revision" else 1,
+        )
+    assert all(call.args == ("GET", path) for call in core.request.call_args_list)
+
+
+def test_unconfirmed_scan_stops_instead_of_reissuing(approved, monkeypatch):
+    first = {"job_id": "same", "state": "ready-to-start"}
+    lost = {"job_id": "same", "state": "unconfirmed"}
+    monkeypatch.setattr(
+        guide, "status", lambda *_: {"parts": {"core": {"deployment_verified": True}}}
+    )
+    calls = Mock(side_effect=[first, lost])
+    monkeypatch.setattr(guided_members, "backfill", calls)
+    monkeypatch.setattr(wizard, "confirm", lambda *a, **k: None)
+    assert regional.run_parent(approved, None) == 1
+    assert [call.args[0].apply for call in calls.call_args_list] == [False, True]
+    assert approved.install_summary["targets"][0]["detection"] == "unverified"
+
+
+def test_access_propagation_is_read_only(approved, monkeypatch):
+    org = {"organization": {"call_as": "delegated-admin", "management_profile": "owner"}}
+    statuses = iter([{"state": "pending"}, {"state": "ready"}])
+    monkeypatch.setattr(guided_organization, "inspect", lambda *_: next(statuses))
+    monkeypatch.setattr(execution.time, "sleep", lambda _: None)
+    monkeypatch.setattr(wizard, "infrastructure_step", disallow_session)
+    execution._delegation(approved, org)
+
+
+def test_guided_organization_continues_other_members_and_separates_collection(
+    approved, monkeypatch, tmp_path, capsys
+):
+    from test_guided_install import MEMBER_ACCOUNT, organization
+
+    from opencdr_deploy import guided_collection, guided_registration
+
+    failed = "222233334444"
+    config = organization(tmp_path)
+    config["organization"]["target_account_ids"] = [failed, MEMBER_ACCOUNT]
+    saved = regional.write_plan(
+        tmp_path / "org.plan.json",
+        topology="regional",
+        requested=[REGION],
+        cohorts=[
+            {
+                "config": config,
+                "region": REGION,
+                "members": {failed: "missing", MEMBER_ACCOUNT: "member"},
+            }
+        ],
+        forwarding=[],
+        excluded=[],
+    )
+    approved.plan, approved.plan_sha256 = Path(saved["plan"]), saved["plan_sha256"]
+    monkeypatch.setattr(
+        guide,
+        "status",
+        lambda *_: {
+            "parts": {"core": {"deployment_verified": True}, "fleet": {"deployment_verified": True}}
+        },
+    )
+
+    def receipt(args, config):
+        assert args.require_complete
+        guide.private_write(args.output, {"member": MEMBER_ACCOUNT})
+
+    def backfill_job(args, config):
+        if args.target_account_id == failed:
+            raise FleetManagerError("The historical scan is unavailable")
+        assert not args.apply
+        return {"job_id": "original", "retained_scan_verified": True, "state": "completed"}
+
+    def activation(args, config):
+        guide.private_write(
+            args.output,
+            {
+                "account_id": args.target_account_id,
+                "action": "activate",
+                "stack": "reviewed-core",
+                "reason": args.reason,
+                "region": REGION,
+                "snapshot": {"backfill": {"id": args.backfill_id}},
+            },
+        )
+
+    api = Mock()
+    api.agents.return_value = {"items": []}
+    api.request.return_value = (201, {})
+    agent = {
+        "account_id": MEMBER_ACCOUNT,
+        "region": REGION,
+        "stage": "core",
+        "agent_id": f"core-{MEMBER_ACCOUNT}-{REGION}-core",
+        "auth_mode": "iam",
+        "enabled": True,
+        "allow_writes": False,
+        "allow_triage": False,
+    }
+    monkeypatch.setattr(guide, "stackset_receipt", receipt)
+    monkeypatch.setattr(guided_members, "backfill", backfill_job)
+    monkeypatch.setattr(guide, "activation_plan", activation)
+    monkeypatch.setattr(guide, "activate", lambda *_: {"applied": True})
+    monkeypatch.setattr(guided_members, "activation_readback", lambda *_: {"active": True})
+    monkeypatch.setattr(guided_registration, "fleet_api", lambda *_: api)
+    monkeypatch.setattr(guided_registration, "membership", lambda *_: ("stack", agent))
+    monkeypatch.setattr(
+        guided_registration,
+        "check_agent",
+        lambda *_: {"state": "registered" if api.request.called else "absent"},
+    )
+    collection = Mock(return_value="paused")
+    monkeypatch.setattr(guided_collection, "observe_collection", collection)
+    confirmations = Mock(return_value="yes")
+    monkeypatch.setattr(wizard, "ask", confirmations)
+    assert regional.run_parent(approved, None) == 1
+    summary = approved.install_summary
+    assert summary["setup"] == "partial"
+    unavailable, active = summary["targets"]
+    assert unavailable["detection"] == unavailable["fleet_registration"] == "unverified"
+    assert active["detection"] == "active"
+    assert active["fleet_registration"] == "registered"
+    assert active["collection"] == "paused"
+    assert collection.call_args.args[-1] == MEMBER_ACCOUNT
+    api.request.assert_called_once_with("POST", "/v1/agents", agent)
+    assert confirmations.call_count == 2
+    out = capsys.readouterr().out
+    assert failed in out and MEMBER_ACCOUNT in out
+    assert "Core installation needs attention" in out
+    assert "{" not in out and "registration_revision" not in out
+    assert "Review SHA-256" not in out
+    assert "Core installation complete" not in out
+
+
+def test_scope_drift_between_members_blocks_registration_before_any_approval(approved, monkeypatch):
+    wrong = guide.companion(approved.plan, "member", f"{ACCOUNT}.registration.json")
+    guide.private_write(
+        wrong,
+        {
+            "profile": "core",
+            "registration": {"account_id": "222233334444"},
+        },
+    )
+    monkeypatch.setattr(execution, "_backfill", lambda *_: "original")
+    monkeypatch.setattr(wizard, "completed_status", disallow_session)
+    monkeypatch.setattr(wizard, "confirm", disallow_session)
+    with pytest.raises(FleetManagerError, match="approved Core member"):
+        execution._member(
+            approved, standalone(approved.plan.parent), {"account_id": ACCOUNT, "region": REGION}
+        )
+
+
+def test_forwarding_ready_is_approved_once_and_rechecked(approved, monkeypatch):
+    from opencdr_deploy import regional_forwarding
+
+    status = iter(
+        [
+            "ready-to-prepare",
+            "ready-to-prepare",
+            "ready-to-apply",
+            "ready-to-apply",
+            "applying",
+            "verified",
+        ]
+    )
+    scope = {
+        "profile": "core",
+        "account_id": ACCOUNT,
+        "stage": "prod",
+        "home_region": REGION,
+        "source_region": "us-east-2",
+    }
+    monkeypatch.setattr(regional, "forward_target", lambda *_: (scope, "original"))
+    monkeypatch.setattr(
+        regional_forwarding,
+        "status",
+        lambda *_: {
+            "state": next(status),
+            "review": {"resources": {"Source": "Rule"}},
+            "review_sha256": "a" * 64,
+        },
+    )
+    prepare = Mock(return_value={"state": "preparation-pending"})
+    apply = Mock(return_value={"state": "apply-unconfirmed"})
+    monkeypatch.setattr(regional_forwarding, "prepare", prepare)
+    monkeypatch.setattr(regional_forwarding, "apply", apply)
+    waits = []
+    monkeypatch.setattr(execution.time, "sleep", waits.append)
+    approve = Mock()
+    monkeypatch.setattr(wizard, "confirm", approve)
+    execution._forward(approved, {}, scope)
+    prepare.assert_called_once()
+    apply.assert_called_once()
+    assert approve.call_count == 2
+    assert waits == [10, 10, 10]
+
+
+def test_approval_has_a_maximum_even_if_job_keeps_advancing(approved, monkeypatch, capsys):
+    monkeypatch.setattr(execution, "MAX_BATCHES", 2)
+    steps = Mock(
+        side_effect=[{"job_id": "initial", "state": "running", "revision": i} for i in range(1, 4)]
+    )
+    monkeypatch.setattr(guided_members, "backfill", steps)
+    confirm = Mock()
+    monkeypatch.setattr(wizard, "confirm", confirm)
+    config = standalone(approved.plan.parent)
+    context = {"account": ACCOUNT, "member": wizard.member_fields(approved, config, ACCOUNT)}
+    with pytest.raises(FleetManagerError, match="approved scan limit"):
+        execution._backfill(approved, config, context)
+    confirm.assert_called_once()
+    assert [call.args[0].apply for call in steps.call_args_list] == [False, True, True]
+    assert "up to 2 calls" in capsys.readouterr().out
+
+
+def test_excluded_regions_are_not_reported_as_installed(approved, monkeypatch, capsys):
+    _, plan = regional.open_parent(approved)
+    plan["excluded"] = [{"account_id": ACCOUNT, "region": "us-west-2"}]
+    monkeypatch.setattr(
+        guide, "status", lambda *_: {"parts": {"core": {"deployment_verified": True}}}
+    )
+
+    def active(child, config, row):
+        row["detection"] = "active"
+
+    monkeypatch.setattr(execution, "_member", active)
+    result = execution.run(approved, plan)
+    assert result["setup"] == "partial"
+    message = capsys.readouterr().out
+    assert "Excluded · 111111111111 · us-west-2" in message
+    assert "separate plan" in message
+    assert "Core installation complete" not in message
+    assert "registration not used" not in message
+
+
+def test_drain_countdown_shows_only_remaining_time(approved, monkeypatch, capsys):
+    monkeypatch.setattr(execution.sys.stdout, "isatty", lambda: True)
+    waits = []
+    monkeypatch.setattr(execution.time, "time", lambda: 1000)
+    monkeypatch.setattr(execution.time, "sleep", waits.append)
+    execution._wait_for_runtime(datetime.fromtimestamp(1002, UTC).isoformat())
+    message = capsys.readouterr().out
+    assert "00:02 remaining" in message and "00:01 remaining" in message
+    assert waits == [1, 1]
+
+
+def test_declining_first_approval_pauses_without_mutation(approved, monkeypatch, capsys):
+    monkeypatch.setattr(guide, "status", lambda *_: {"parts": {"core": {"state": "not-prepared"}}})
+    monkeypatch.setattr(guide, "prepare", disallow_session)
+    monkeypatch.setattr(wizard, "ask", lambda _, default: default)
+    assert regional.run_parent(approved, None) == 2
+    assert approved.install_summary["setup"] == "paused"
+    message = capsys.readouterr().out
+    assert "Core installation paused" in message and "ocdr install core" in message
+    assert "{" not in message

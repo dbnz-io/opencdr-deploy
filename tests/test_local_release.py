@@ -110,14 +110,20 @@ def test_changed_snapshot_and_external_links_stop_before_build(checkout, tmp_pat
         local_release.inspect_repository("fleet", repo)
 
 
-@pytest.mark.parametrize("part", ["core", "fleet"])
+@pytest.mark.parametrize(
+    ("part", "stage"), [("core", "test"), ("core", "hardened"), ("fleet", "test")]
+)
 def test_local_sources_are_packaged_and_verified_as_portable_release(
     checkout,
     tmp_path,
     monkeypatch,
     part,
+    stage,
 ):
     repo = checkout(part)
+    build_stage = "ocdr-build" if stage == "hardened" else stage
+    security_condition = "HardenedProfile" if part == "core" else "Hardened"
+    expected_profile = "hardened" if part == "core" else "standard"
     cache = tmp_path / "cache"
     (repo / "src/service.py").write_text("working_tree = True\n")
     (repo / "src/addition.py").write_text("import textwrap\n")
@@ -168,10 +174,13 @@ def test_local_sources_are_packaged_and_verified_as_portable_release(
             assert env["SECURITY_ACCOUNT_ID"] == SCOPE["account_id"]
             assert env["AWS_REGION"] == SCOPE["region"]
             assert env["ENABLE_LEGACY_DEPLOYMENT_BUCKET"] == "true"
+            assert f"--param=securityProfile={expected_profile}" in command
+            assert command[command.index("--stage") + 1] == build_stage
             assert command[command.index("--aws-profile") + 1] == SCOPE["profile"]
             compiled = source / ".serverless"
             compiled.mkdir()
             template = {
+                "Conditions": {security_condition: {"Fn::Equals": [expected_profile, "hardened"]}},
                 "Outputs": {
                     "ServerlessDeploymentBucketName": {
                         "Value": {"Ref": "ServerlessDeploymentBucket"}
@@ -190,7 +199,7 @@ def test_local_sources_are_packaged_and_verified_as_portable_release(
                                 "S3Bucket": {"Ref": "ServerlessDeploymentBucket"},
                                 "S3Key": "local.zip",
                             },
-                            "FunctionName": f"{product}-{SCOPE['stage']}-test-function",
+                            "FunctionName": f"{product}-{build_stage}-test-function",
                         },
                     },
                 },
@@ -212,7 +221,7 @@ def test_local_sources_are_packaged_and_verified_as_portable_release(
     result, pin, version = local_release.build_local_release(
         part,
         repo,
-        **SCOPE,
+        **{**SCOPE, "stage": stage},
         cache_root=cache,
         expected_snapshot_sha256=review["snapshot_sha256"],
     )
@@ -230,6 +239,12 @@ def test_local_sources_are_packaged_and_verified_as_portable_release(
         "S3Key": {"Ref": "ArtifactKey"},
     }
     assert set(template["Resources"]) == {"TestLambda"}
+    assert template["Conditions"][security_condition] == {
+        "Fn::Equals": [expected_profile, "hardened"]
+    }
+    assert template["Resources"]["TestLambda"]["Properties"]["FunctionName"] == {
+        "Fn::Sub": f"{product}-${{Stage}}-test-function"
+    }
     assert "ServerlessDeploymentBucketName" not in template["Outputs"]
     assert not (repo / ".serverless").exists()
     assert not (repo / "build").exists()

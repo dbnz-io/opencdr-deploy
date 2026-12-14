@@ -19,7 +19,7 @@ from botocore.config import Config
 
 from .artifacts import load_release
 from .fleet_api import FleetManagerError
-from .guided_install import PROFILE, REGION, STAGE
+from .guided_install import FLEET_READ_ROLES, PROFILE, REGION, STAGE
 from .guided_release_index import PRODUCTS
 from .release_builder import export_release
 
@@ -230,6 +230,7 @@ def _snapshot(part, repository, destination=None):
         "dirty": bool(dirty or untracked_source),
         "untracked_source": [path.as_posix() for path in untracked_source],
         "snapshot_sha256": fingerprint,
+        "project_version": base,
         "version": f"{match.group(1)}-local.{fingerprint}",
     }
 
@@ -305,6 +306,7 @@ def _package(part, repository, *, profile, account_id, region, stage, version):
         AWS_IGNORE_CONFIGURED_ENDPOINT_URLS="true",
         ENABLE_LEGACY_DEPLOYMENT_BUCKET="true",
     )
+    security_profile = "hardened" if part == "core" else "standard"
     compiled = repository / ".serverless"
     serverless = repository / "node_modules/.bin/serverless"
     _run(
@@ -319,7 +321,7 @@ def _package(part, repository, *, profile, account_id, region, stage, version):
             str(compiled),
             "--aws-profile",
             profile,
-            "--param=securityProfile=standard",
+            f"--param=securityProfile={security_profile}",
             *([f"--param=coreVersion={version}"] if part == "core" else []),
         ],
         repository,
@@ -384,6 +386,7 @@ def build_local_release(
     stage,
     cache_root=None,
     expected_snapshot_sha256=None,
+    release_version=None,
 ):
     """Package the reviewed local snapshot without deploying or writing to its checkout."""
     if not all(
@@ -411,15 +414,25 @@ def build_local_release(
                 raise FleetManagerError(
                     "The source changed after review. Review it again before building."
                 )
+            if release_version is not None and (
+                not expected_snapshot_sha256
+                or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", release_version)
+                or review["dirty"]
+                or review["project_version"] != release_version
+            ):
+                raise FleetManagerError("A stable build requires an exact clean release snapshot.")
             _verify_account(profile, account_id, region)
-            version = review["version"]
+            version = release_version or review["version"]
+            # The exporter substitutes the build stage throughout the template.
+            # Keep the literal security profile distinct from that stage.
+            build_stage = "ocdr-build" if part == "core" and stage == "hardened" else stage
             template, runtime = _package(
                 part,
                 source,
                 profile=profile,
                 account_id=account_id,
                 region=region,
-                stage=stage,
+                stage=build_stage,
                 version=version,
             )
             _remove_packaging_bucket(template)
@@ -430,12 +443,18 @@ def build_local_release(
                 release,
                 product=review["product"],
                 version=version,
-                stage=stage,
+                stage=build_stage,
                 region=region,
                 account_id=account_id,
             )
             pin = result["sha256"]
-            load_release(release, pin)
+            _, portable = load_release(release, pin)
+            if release_version and part == "fleet":
+                outputs = portable.get("Outputs", {})
+                if not all(role in outputs for role in FLEET_READ_ROLES):
+                    raise FleetManagerError(
+                        "The Fleet release lacks the guided read-only role outputs."
+                    )
             release.chmod(0o700)
             for item in release.iterdir():
                 item.chmod(0o600)

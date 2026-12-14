@@ -31,9 +31,9 @@ class VerifiedSession:
         return self
 
     def head_bucket(self, *, Bucket, ExpectedBucketOwner):
-        assert Bucket == f"opencdr-artifacts-{self.account}-{REGION}"
         assert ExpectedBucketOwner == self.account
-        return {}
+        assert Bucket == f"opencdr-artifacts-{self.account}-{REGION}"
+        return {"BucketRegion": REGION}
 
     def get_caller_identity(self):
         return {"Account": self.account}
@@ -47,8 +47,18 @@ def responses(monkeypatch, values):
         prompts.append((label, default))
         return next(values) or default or ""
 
+    def verify_stackset(bucket_session, scope):
+        assert scope["artifact_bucket_owner"] == bucket_session.account
+        assert scope["region"] == REGION
+
+    monkeypatch.setattr(wizard.stackset_deploy, "verify_bucket", verify_stackset)
     monkeypatch.setattr(wizard, "ask", ask)
     return prompts
+
+
+def _stackset_release(part, scope, *, stackset):
+    assert part == "core" and stackset
+    return part, "a" * 64
 
 
 def no_aws(*args, **kwargs):
@@ -56,10 +66,10 @@ def no_aws(*args, **kwargs):
 
 
 def test_organization_defaults_to_the_verified_fleet_profile(monkeypatch, capsys):
-    prompts = responses(monkeypatch, ["", "", "pilot", "scoped-core-artifacts", ""])
+    prompts = responses(monkeypatch, ["", "", "pilot", ""])
     monkeypatch.setattr(wizard.boto3, "Session", no_aws)
     monkeypatch.setattr(wizard.guide, "discover", no_aws)
-    monkeypatch.setattr(wizard, "release", lambda part, _: (part, "a" * 64))
+    monkeypatch.setattr(wizard, "release", _stackset_release)
     session = VerifiedSession(FLEET)
     config, selected = wizard.stackset_input(FLEET_CONFIG, session, ["fleet-security", "admin"])
     assert selected is session
@@ -70,17 +80,19 @@ def test_organization_defaults_to_the_verified_fleet_profile(monkeypatch, capsys
         "stage": "pilot",
         "release_directory": "core",
         "release_sha256": "a" * 64,
-        "artifact_bucket": "scoped-core-artifacts",
+        "artifact_bucket": f"opencdr-artifacts-{FLEET}-{REGION}",
         "principal_arns": [],
     }
     assert prompts[0] == ("StackSet administrator profile (enter 1 or 2)", "1")
-    assert any(FLEET in label and "artifact bucket" in label for label, _ in prompts)
+    assert not any(
+        "artifact bucket" in label or "Existing S3 bucket" in label for label, _ in prompts
+    )
     assert "Reuse verified Fleet profile fleet-security" in capsys.readouterr().out
 
 
 def test_alternate_stackset_administrator_retries_only_the_chosen_profile(monkeypatch, capsys):
-    prompts = responses(monkeypatch, ["2", "1", "yes", "yes", "", "pilot", "admin-artifacts", ""])
-    monkeypatch.setattr(wizard, "release", lambda part, _: (part, "a" * 64))
+    prompts = responses(monkeypatch, ["2", "1", "yes", "yes", "", "pilot", ""])
+    monkeypatch.setattr(wizard, "release", _stackset_release)
     calls = []
 
     def aws_session(*, profile_name):
@@ -98,11 +110,13 @@ def test_alternate_stackset_administrator_retries_only_the_chosen_profile(monkey
     assert plan["profile"] == "stackset-admin"
     assert plan["account_id"] == ADMIN
     assert "Retry AWS identity verification with stackset-admin?" in prompts[3][0]
-    assert any(ADMIN in label and "artifact bucket" in label for label, _ in prompts)
+    assert not any(
+        "artifact bucket" in label or "Existing S3 bucket" in label for label, _ in prompts
+    )
     output = capsys.readouterr().out
     assert "AWS verified account" in output
     assert "verified delegation" not in output
-    assert "private" not in output
+    assert "https://example.invalid/private" not in output
 
 
 def test_separate_credentials_require_consent_and_do_not_fall_back(monkeypatch):
@@ -132,8 +146,8 @@ def test_unverified_fleet_profile_must_match_the_reviewed_fleet_host(monkeypatch
 
 
 def test_unverified_fleet_profile_can_be_explicitly_verified_for_reuse(monkeypatch):
-    responses(monkeypatch, ["1", "yes", "", "pilot", "core-artifacts", ""])
-    monkeypatch.setattr(wizard, "release", lambda part, _: (part, "a" * 64))
+    responses(monkeypatch, ["1", "yes", "", "pilot", ""])
+    monkeypatch.setattr(wizard, "release", _stackset_release)
     calls = []
 
     def verify(*, profile_name):
@@ -204,7 +218,7 @@ def test_start_keeps_fleet_host_administrator_and_member_targets_separate(
     }
     monkeypatch.setattr(wizard, "identity_input", lambda profile, **_: identities[profile])
     monkeypatch.setattr(wizard, "bootstrap_input", dict)
-    monkeypatch.setattr(wizard, "release", lambda part, _: (part, "a" * 64))
+    monkeypatch.setattr(wizard, "release", _stackset_release)
     monkeypatch.setattr(
         regional_wizard.regional_preflight,
         "discover",
@@ -243,7 +257,11 @@ def test_start_keeps_fleet_host_administrator_and_member_targets_separate(
 
     def fleet_target(part, profile, session, account, *, region):
         assert (part, profile, session, account, region) == (
-            "fleet", "fleet-security", fleet_session, FLEET, REGION
+            "fleet",
+            "fleet-security",
+            fleet_session,
+            FLEET,
+            REGION,
         )
         return wizard.guide.part_scope(fleet) | {"artifact_bucket": fleet["artifact_bucket"]}
 
@@ -331,7 +349,7 @@ def test_start_keeps_fleet_host_administrator_and_member_targets_separate(
         "Core CloudFormation StackSet",
         "AWS accounts to deploy Core to",
     ]
-    section_starts = [output.index(f"\n\n==> {section}\n") for section in sections]
+    section_starts = [output.index(f"==> {section}\n") for section in sections]
     assert section_starts == sorted(section_starts)
     assert "An OU is a group of AWS accounts" in output
     assert "Discovered OUs using AWS profile management" in output
@@ -352,7 +370,12 @@ def test_single_account_start_only_collects_core_inputs(tmp_path, monkeypatch):
     monkeypatch.setattr(wizard.guide, "inspect_local", lambda _: {"profiles": ["core-profile"]})
     session = VerifiedSession(MEMBER)
     monkeypatch.setattr(wizard, "identity_input", lambda profile, **_: (session, MEMBER))
-    monkeypatch.setattr(wizard, "release", lambda part, _: ("core", "a" * 64))
+
+    def standalone_release(part, scope, *, stackset):
+        assert part == "core" and not stackset
+        return part, "a" * 64
+
+    monkeypatch.setattr(wizard, "release", standalone_release)
     monkeypatch.setattr(
         regional_wizard.regional_preflight,
         "discover",
@@ -400,3 +423,35 @@ def test_single_account_start_only_collects_core_inputs(tmp_path, monkeypatch):
     assert set(config) == {"mode", "core"}
     assert config["mode"] == "standalone"
     assert config["core"]["account_id"] == MEMBER
+
+
+def test_suggest_only_unambiguous_local_profile_hints_and_verify_each(monkeypatch, capsys):
+    profiles = {
+        "member": {"sso_account_id": MEMBER},
+        "admin": {"role_arn": f"arn:aws:iam::{ADMIN}:role/InstallCore"},
+        "fleet1": {"sso_account_id": FLEET},
+        "fleet2": {"sso_account_id": FLEET},
+        "other": {"sso_account_id": MANAGEMENT},
+    }
+    monkeypatch.setattr(
+        wizard, "get_session", lambda: SimpleNamespace(full_config={"profiles": profiles})
+    )
+    hints = regional_wizard._profile_hints([MEMBER, ADMIN, FLEET], list(profiles))
+    assert hints == {MEMBER: "member", ADMIN: "admin"}
+    calls = []
+
+    def session(target):
+        calls.append(target)
+        if target["profile"] == "member":
+            raise FleetManagerError("Wrong AWS account")
+
+    monkeypatch.setattr(wizard.guide, "own_session", session)
+    monkeypatch.setattr(wizard, "_refresh_sso", lambda *_: False)
+    monkeypatch.setattr(wizard, "selected_profile", lambda _: "corrected-profile")
+    selected = regional_wizard._member_profile(MEMBER, list(profiles), REGION, hints[MEMBER])
+    assert selected == "corrected-profile"
+    assert calls == [
+        {"profile": name, "account_id": MEMBER, "region": REGION}
+        for name in ("member", "corrected-profile")
+    ]
+    assert f"Could not verify member for {MEMBER}" in capsys.readouterr().out

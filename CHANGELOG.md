@@ -1,5 +1,62 @@
 # Changelog
 
+## 0.13.0 (unreleased)
+
+- Offer stable GitHub versions in guided setup. Verify the selected tag, Git
+  commit, source tree and package. Building a patched checkout is an explicit choice.
+- Build Core with hardened storage and reject incompatible saved StackSet
+  packages before deployment.
+- Manage regional deployment storage automatically. Reuse verified buckets,
+  check the original operation on resume and report blocked permissions in place.
+- Let Fleet operators keep their data or separately confirm its permanent
+  removal, including data retained by earlier recorded AWS uninstalls.
+- Give a fresh Fleet installation a distinct plan and change-set name when
+  reusing the original account, Region and environment.
+
+## 0.12.0 (unreleased)
+
+- Recognize both missing-stack responses when preparing an artifact bucket
+  in a new Region. Resume the same request and keep separate approval for
+  bucket creation.
+- Check the original Fleet change set after interrupted preparation and
+  report confirmed failures and conflicting DynamoDB tables.
+- Check the Fleet release's fixed table names before uploading artifacts.
+  Keep existing storage in place and offer a separate environment when
+  those table names are already in use.
+
+## 0.11.0 (unreleased)
+
+- Offer local removal and Cancel for Fleet and Core records that lack
+  original deployment evidence. Never switch an explicit AWS request to
+  local removal.
+- Recognize CloudFormation's unused-export response during AWS review.
+  Keep blocking dependent stacks and incomplete checks, and show when
+  the read-only checks are running.
+
+## 0.10.0 (unreleased)
+
+- Save the verified Control Plane JSON separately from the local Core setup
+  file. Offer to display it privately when the connection is ready.
+- Check StackSets access when Fleet finishes. Use `ocdr install delegate`
+  to review missing trusted access and delegation for a saved Fleet.
+- Select all enabled Regions and multiple eligible accounts in Core setup.
+  New multi-account StackSets request parallel deployment within a Region.
+- List Fleet and Core by account, Region and profile with `ocdr list`.
+  Remove a local entry or explicitly approve a single AWS uninstall with
+  `ocdr remove fleet` or `ocdr remove core`.
+
+## 0.9.0 (unreleased)
+
+- Preserve CloudFormation parameter patterns when packaging Fleet Manager. Report
+  malformed cached packages before uploading them to AWS.
+
+- Guide Fleet Manager and Core setup from one terminal, with profile discovery,
+  keyboard navigation, resumed plans and a separate workspace connection step.
+- Discover approved packages and compatible local sources. Offer a verified
+  Fleet Manager source download when a local checkout is missing.
+- Guide eligible dedicated Fleets through a reviewed polling update, resume
+  the original operation after interruptions and check collection per agent.
+
 ## 0.5.0 - 2026-11-02
 
 - Add a step-by-step SOC operator guide for applying a platform-generated file.

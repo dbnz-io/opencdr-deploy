@@ -72,6 +72,9 @@ def test_export_preserves_logical_ids_and_parameterizes_aws_identity(tmp_path):
     manifest, template = load_release(result["directory"], result["sha256"])
     function = template["Resources"]["ApiLambdaFunction"]["Properties"]
     assert function["FunctionName"] == {"Fn::Sub": "opencdr-${Stage}-api"}
+    assert function["Role"] == {
+        "Fn::Sub": "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/opencdr-${Stage}-api"
+    }
     assert function["Code"]["S3Bucket"] == {"Ref": "ArtifactBucket"}
     assert function["Environment"]["Variables"]["STAGE"] == {"Ref": "Stage"}
     assert template["Outputs"]["Endpoint"]["Value"] == {
@@ -114,10 +117,17 @@ def test_unknown_manifest_is_rejected_before_aws_calls(tmp_path):
 
 
 def test_fleet_export_keeps_schedule_and_runtime_interval_bound_together(tmp_path):
+    bootstrap_role = {
+        "Type": "String",
+        "Default": "",
+        "MaxLength": 2048,
+        "AllowedPattern": r"^$|^arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9_+=,.@/-]+$",
+    }
     source = tmp_path / "compiled.json"
     source.write_text(
         json.dumps(
             {
+                "Parameters": {"PlatformBootstrapRoleArn": bootstrap_role},
                 "Resources": {
                     "PollLambdaFunction": {
                         "Type": "AWS::Lambda::Function",
@@ -155,7 +165,7 @@ def test_fleet_export_keeps_schedule_and_runtime_interval_bound_together(tmp_pat
                         "Type": "AWS::Events::Rule",
                         "Properties": {"ScheduleExpression": "rate(5 minutes)"},
                     },
-                }
+                },
             }
         )
     )
@@ -173,6 +183,7 @@ def test_fleet_export_keeps_schedule_and_runtime_interval_bound_together(tmp_pat
         account_id="111111111111",
     )
     _, template = load_release(result["directory"], result["sha256"])
+    assert template["Parameters"]["PlatformBootstrapRoleArn"] == bootstrap_role
     from opencdr_deploy.fleet_recovery import pinned_bucket_name
 
     assert pinned_bucket_name(template) is None
@@ -206,3 +217,40 @@ def test_fleet_export_keeps_schedule_and_runtime_interval_bound_together(tmp_pat
     assert template["Resources"]["DetectionMapping"]["Properties"]["ScalingConfig"][
         "MaximumConcurrency"
     ] == {"Ref": "DetectionPollConcurrency"}
+
+
+def test_loader_rejects_old_release_with_substitution_in_parameter_pattern(tmp_path):
+    source = tmp_path / "compiled.json"
+    source.write_text(
+        json.dumps(
+            {
+                "Parameters": {
+                    "PlatformBootstrapRoleArn": {
+                        "Type": "String",
+                        "AllowedPattern": {"Fn::Sub": "^arn:${AWS::Partition}:iam::.*$"},
+                    }
+                },
+                "Resources": {
+                    "PollLambdaFunction": {
+                        "Type": "AWS::Lambda::Function",
+                        "Properties": {"Code": {"S3Bucket": "build", "S3Key": "runtime.zip"}},
+                    }
+                },
+            }
+        )
+    )
+    runtime = tmp_path / "runtime.zip"
+    with zipfile.ZipFile(runtime, "w") as archive:
+        archive.writestr("handler.py", "pass")
+    result = export_release(
+        source,
+        runtime,
+        tmp_path / "release",
+        product="opencdr-fleet-manager",
+        version="0.2.0",
+        stage="prod",
+        region="us-east-1",
+        account_id="111111111111",
+    )
+    with pytest.raises(FleetManagerError, match="PlatformBootstrapRoleArn requires a string"):
+        load_release(result["directory"], result["sha256"])
