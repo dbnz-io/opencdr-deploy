@@ -79,6 +79,12 @@ For a custom prebuilt directory, use the independently approved SHA-256 for
 
 ## Check AWS permissions before writing
 
+If the installer encounters an expired or missing IAM Identity Center session
+while checking your selected profile, it can start AWS CLI v2 sign-in with
+your approval. Complete sign-in in the browser, then the wizard retries the
+original AWS identity check in the same terminal. For role profiles, it signs
+in using the configured SSO source profile. [AWS CLI sign-in](https://docs.aws.amazon.com/cli/latest/reference/sso/login.html)
+
 The preflight runs automatically in the guided installer. Run it separately to
 see more detail or check a profile before starting.
 

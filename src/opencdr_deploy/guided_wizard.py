@@ -2,8 +2,10 @@
 
 import json
 import os
+import shlex
 import shutil
 import stat
+import subprocess
 import sys
 import textwrap
 from argparse import Namespace
@@ -13,7 +15,14 @@ from hashlib import sha256
 from pathlib import Path
 
 import boto3
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import (
+    BotoCoreError,
+    ClientError,
+    SSOTokenLoadError,
+    TokenRetrievalError,
+    UnauthorizedSSOTokenError,
+)
+from botocore.session import get_session
 
 from . import (
     __version__,
@@ -430,6 +439,72 @@ def _setup_error(error):
     return str(error)
 
 
+def _sso_source_profile(profile):
+    try:
+        profiles = get_session().full_config.get("profiles", {})
+    except BotoCoreError:
+        return None
+
+    selected = profile
+    seen = set()
+    while guide.matches(guide.PROFILE, profile) and profile not in seen:
+        seen.add(profile)
+        config = profiles.get(profile, {})
+        if config.get("web_identity_token_file") or config.get("credential_source"):
+            break
+        # Botocore skips a nested assume-role hop if that source also defines static keys.
+        static_source = profile != selected and all(
+            key in config for key in ("aws_access_key_id", "aws_secret_access_key")
+        )
+        if config.get("role_arn") and config.get("source_profile") and not static_source:
+            profile = config["source_profile"]
+            continue
+        if config.get("sso_session") or config.get("sso_start_url"):
+            return profile
+        break
+    return None
+
+
+def _refresh_sso(profile, error):
+    if isinstance(error, ClientError):
+        expired = error.response.get("Error", {}).get("Code") in {
+            "ExpiredToken",
+            "ExpiredTokenException",
+        }
+    else:
+        expired = isinstance(error, (SSOTokenLoadError, UnauthorizedSSOTokenError)) or (
+            isinstance(error, TokenRetrievalError) and error.kwargs.get("provider") == "sso"
+        )
+    if not expired or not (source := _sso_source_profile(profile)):
+        return False
+
+    heading("AWS sign-in required")
+    print_wrapped(f"The AWS SSO session for profile {source} is missing or expired.")
+    arguments = ["sso", "login", "--profile", source]
+    aws = shutil.which("aws")
+    if not aws:
+        print_wrapped(
+            "AWS CLI v2 is needed to start sign-in. When it's available, sign in with "
+            f"{shlex.join(['aws', *arguments])}, then retry this check."
+        )
+        return False
+    print_wrapped(
+        f"The AWS CLI opens the sign-in flow. After you complete it, "
+        f"OpenCDR checks profile {profile} again in this terminal."
+    )
+    if ask_yes_no(f"Open AWS sign-in for profile {source} now? Type yes") != "yes":
+        return False
+    try:
+        result = subprocess.run([aws, *arguments], check=False)
+    except OSError:
+        print_wrapped("Could not start the AWS CLI. Check that AWS CLI v2 is available.")
+        return False
+    if result.returncode != 0:
+        print_wrapped("AWS sign-in did not complete. You can retry or save and exit.")
+        return False
+    return True
+
+
 def identity_input(profile, *, required=False, expected=None):
     consents = _read_consents.get()
     binding = (profile, expected)
@@ -446,11 +521,13 @@ def identity_input(profile, *, required=False, expected=None):
             guide.require(
                 guide.matches(r"\d{12}", account), "AWS did not identify the selected account"
             )
-        except (BotoCoreError, ClientError, FleetManagerError):
+        except (BotoCoreError, ClientError, FleetManagerError) as error:
+            if _refresh_sso(profile, error):
+                continue
             if not required:
-                print("AWS identity is unavailable. Sign in again or enter the exact account.")
+                print("AWS identity is unavailable. Verify access or enter the exact account.")
                 return None, None
-            print(f"AWS could not verify {profile}. Sign in again to retry this profile.")
+            print(f"AWS could not verify {profile}. Check access before retrying this profile.")
         else:
             if expected is None or account == expected:
                 key = f"verified-account/{profile}"
