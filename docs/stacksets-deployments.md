@@ -67,15 +67,18 @@ verify the Core identity and reported version and explicitly register each
 new Core with the customer Fleet. For a fresh StackSet installation, preserve
 the verified `observe` JSON and its exact byte digest. Use `stacksets member`
 with the original plan and observation to resolve the member stack ARN. Complete
-the reviewed first feed activation with separate StackSet and member AWS profiles.
+the reviewed first feed activation with an authorized StackSet reader and
+member profile. In the administrator account, one profile can provide both
+sets of permissions.
 
 ## Upgrade activated Core members
 
 Use a new compatible, pinned Core release and the exact existing StackSet ARN.
 Run `ocdr stacksets upgrade-plan` with the same scope options as `stacksets plan`
 and one `--member-profile ACCOUNT=PROFILE` for every account in the current
-StackSet. Use a distinct administrator profile and explicitly authorized member
-profiles. Save the JSON as a private reviewed plan and record its file SHA-256.
+StackSet. You may reuse the administrator profile for its own account.
+For each other account, supply a profile that resolves to that account.
+Save the JSON as a private reviewed plan and record its file SHA-256.
 Review the full member list, each physical Core and feed generation, and the new
 runtime. The guarded path accepts only runtime changes that preserve storage,
 deployment parameters, guard configuration and account/OU/Region ownership.
@@ -108,7 +111,7 @@ member account and member profile. Add `--apply` to advance one reviewed native
 backfill batch. The Core must settle and complete its own 16-minute drain before
 the backfill can start. Keep its original backfill ID, then plan and apply
 `ocdr release detection-activation` for that exact member, release, backfill,
-StackSet plan and receipt using the separate StackSet reader profile. Check the
+StackSet plan and receipt using the authorized StackSet reader profile. Check the
 live Core and Fleet consumption per target. The AWS success receipt by itself
 does not establish runtime activation.
 

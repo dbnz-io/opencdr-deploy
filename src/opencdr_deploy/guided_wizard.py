@@ -273,23 +273,31 @@ def profile_account_hints(profiles):
     return matches
 
 
-def selected_profile(profiles):
+def selected_profile(profiles, *, allow_skip=False):
     heading("AWS profile")
     rich = profiles and terminal_ui.interactive()
+    labels = [*profiles, "Skip this account"] if allow_skip else profiles
     if not profiles:
         print_wrapped("No named AWS profiles found. Configure AWS access or type a profile name.")
-    elif not rich:
-        print_choices(profiles)
+    if not rich and labels:
+        print_choices(labels)
     while True:
         label = "Enter a profile name or number"
-        selection = _menu_read(label, profiles) if rich else ask(label)
+        if allow_skip:
+            label = "Choose a profile or skip this account" if rich else label + " (or skip)"
+        selection = _menu_read(label, labels) if rich else ask(label)
         if (
             selection.isascii()
             and selection.isdecimal()
-            and len(selection) <= len(str(len(profiles)))
-            and 1 <= int(selection) <= len(profiles)
+            and len(selection) <= len(str(len(labels)))
+            and 1 <= int(selection) <= len(labels)
         ):
-            return profiles[int(selection) - 1]
+            index = int(selection) - 1
+            if allow_skip and index == len(profiles):
+                return "skip"
+            return profiles[index]
+        if allow_skip and selection.casefold() in {"skip", "skip this account"}:
+            return "skip"
         if guide.matches(guide.PROFILE, selection):
             return selection
         print("Enter a valid AWS profile name.")
@@ -383,7 +391,7 @@ def _local_release(part, target, component, *, found=None):
     suggested = found is not None
     while True:
         try:
-            suggestion = saved_answer("repository") or _nearby_repository(part)
+            suggestion = found or saved_answer("repository") or _nearby_repository(part)
             repository = found or ask(f"{component} repository directory", suggestion)
             found = None
         except Back:
@@ -535,12 +543,15 @@ def release(part, target=None, *, stackset=False):
         options[official] = lambda: official_releases.fetch_component(part, entry)
     options["Use a reviewed release directory"] = lambda: _artifact_release(part, component)
 
+    detected = None
+
     def select():
+        nonlocal detected
         heading(f"{component} package")
         if manual:
             print_wrapped("Choose a trusted package source to continue.")
         if target is not None:
-            choice = release_choices.pick(part, component, options)
+            choice, detected = release_choices.pick(part, component, options)
         else:
             choice = choose(f"{component} release source", [*options, "Back", "Save and exit"])
         if choice == "Save and exit":
@@ -574,7 +585,10 @@ def release(part, target=None, *, stackset=False):
         if entry and source == official:
             print_wrapped(f"Checking the official {component} package and downloading if needed…")
         try:
-            directory, pin, version = options[source]()
+            if source == local and detected:
+                directory, pin, version = _local_release(part, target, component, found=detected)
+            else:
+                directory, pin, version = options[source]()
             if part == "core" or source in tags:
                 directory, pin, version = verify(part, directory, pin)
             if source in tags:
@@ -582,8 +596,10 @@ def release(part, target=None, *, stackset=False):
                     version == source[1:], "The package version differs from the selected tag."
                 )
         except Back:
-            if source != remote:
+            if source != remote and not (source == local and detected):
                 raise
+            if source == local:
+                forget_answer("repository")
             forget_answer("release-auto")
             forget_answer("release-source")
             source = None

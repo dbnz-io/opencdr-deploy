@@ -2,6 +2,10 @@
 
 ## 0.13.0 (unreleased)
 
+- Reuse the StackSets administrator profile for Core in its own account when
+  it has the required permissions. Show **Skip this account** in the profile menu.
+- Offer compatible release tags only. If Core has no supported tag, offer a
+  detected local checkout for explicit review before building.
 - Verify Core member accounts with one named AWS SSO session. Review assigned
   roles together and resume with the approved access without creating profiles.
 - Separate retained storage from Fleet Manager and Core installations in

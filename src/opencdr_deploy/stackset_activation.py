@@ -82,6 +82,23 @@ def caller_identity(session, account, region):
     return identity
 
 
+def member_identity(session, account, region, profile, admin_profile, admin_identity):
+    """One profile can do both jobs only in the administrator's own account."""
+    same_account = account == admin_identity["Account"]
+    require(
+        same_account or profile != admin_profile,
+        "Choose a member profile for the target AWS account",
+    )
+    member = caller_identity(session, account, region)
+    if same_account:
+        from .stackset_upgrade import principal
+
+        # Both callers still need stable AWS identities, which may now be identical.
+        principal(admin_identity)
+        principal(member)
+    return member
+
+
 @dataclass(frozen=True)
 class ReviewedStackSet:
     plan: dict
@@ -427,15 +444,14 @@ def verify_activation(
     admin_profile,
     member_session,
 ):
-    """Bind reviewed rollout provenance to the separately authenticated member operator."""
+    """Bind reviewed rollout evidence to the verified Core member operator."""
     require(
         isinstance(refs, dict)
         and set(refs) == set(REVIEW_FIELDS)
         and all(isinstance(refs[name], str) and refs[name] for name in REVIEW_FIELDS)
         and profile
-        and admin_profile
-        and profile != admin_profile,
-        "Use exact review files and distinct member and administrator profiles",
+        and admin_profile,
+        "Use exact review files and explicit member and administrator profiles",
     )
     require(
         directory and deploy.matches(deploy.HASH, release_sha256),
@@ -443,7 +459,9 @@ def verify_activation(
     )
     deployment = verify_deployment(**refs, admin_profile=admin_profile)
     try:
-        member = caller_identity(member_session, account_id, region)
+        member = member_identity(
+            member_session, account_id, region, profile, admin_profile, deployment.admin_identity
+        )
         if "member_barrier" in deployment.plan:
             from .stackset_upgrade import principal
 
@@ -453,13 +471,6 @@ def verify_activation(
                 and saved["stack_id"] == stack_id
                 and saved["principal"] == principal(member),
                 "The member principal or physical Core differs from the upgrade review",
-            )
-        if account_id == deployment.scope["account_id"]:
-            member_id = member.get("UserId", "").split(":", 1)[0]
-            administrator_id = deployment.admin_identity.get("UserId", "").split(":", 1)[0]
-            require(
-                member_id and administrator_id and member_id != administrator_id,
-                "Member and administrator profiles must use independent AWS principals",
             )
         require(
             deployment.member_arn(account_id, region) == stack_id,

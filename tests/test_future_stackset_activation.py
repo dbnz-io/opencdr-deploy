@@ -13,6 +13,7 @@ from test_detection_activation import (
     SET_ID,
     head,
     prepare_stackset,
+    use_delegated_administrator,
     write_document,
 )
 from test_detection_activation import (
@@ -183,6 +184,25 @@ def test_later_member_activation_uses_exact_native_effect_and_is_idempotent(late
     assert head(later_member)["activation"]["plan_digest"] == args.sha256
     assert activation.apply(args, later_member.session)["duplicate"]
     later_member.s3.put_object.assert_not_called()
+
+
+def test_later_member_can_use_same_delegated_profile(later_member):
+    env = later_member
+    use_delegated_administrator(env)
+    standing = json.loads(env.args.later_stackset_scope.read_text())
+    standing.update(reader_account_id=MEMBER_ACCOUNT, call_as="DELEGATED_ADMIN")
+    write_document(env.args.later_stackset_scope, standing)
+    env.args.later_stackset_scope_sha256 = digest(standing)
+    args, _ = prepare_stackset(env)
+    assert activation.apply(args, env.session)["applied"]
+    assert head(env)["activation"]["approved_by"].endswith("role/operator")
+
+
+def test_later_member_rejects_cross_account_profile_reuse(later_member):
+    later_member.args.profile = later_member.args.stackset_admin_profile
+    with pytest.raises(FleetManagerError, match="target AWS account"):
+        prepare_stackset(later_member)
+    assert "activation" not in head(later_member)
 
 
 def test_later_member_movement_at_the_final_check_cannot_activate(later_member):

@@ -146,11 +146,13 @@ this without setting up a local profile for each account.
    If the installer already found a profile for every account, you can
    confirm those suggestions together or choose one SSO session instead.
 3. Pick a role when there are several choices. You can choose once for
-   accounts with the same options or choose separately. If the deployment
-   account is also a target, use a different member role there.
+   accounts with the same options or choose separately. When the deployment
+   account is also a target, its profile can verify and activate Core there
+   if it has the required member permissions.
 4. Review the accounts and roles and select **Verify these accounts with AWS**.
-   For missing access, select an existing named profile or type `skip` to
-   exclude that account. Check the coverage summary before deployment.
+   For missing access, choose an existing named profile or select **Skip this
+   account**. You can also type `skip` in simple mode. Check the coverage
+   summary before deployment.
 
 The installer uses temporary credentials with your existing assignments.
 It creates no profiles and grants no new permissions. The plan saves a
@@ -165,15 +167,18 @@ A saved installation resumes with its verified package. A signed catalogue
 or an official package pinned in the CLI can supply a prebuilt release.
 Otherwise the installer checks stable GitHub releases for the component.
 
-- **Latest release** is selected by default when compatible. Press Enter to
-  download and build it. **Choose another version** lists earlier releases.
-  Without GitHub discovery, the list comes from the installed CLI.
+- The newest compatible release is the default. Press Enter to download and
+  build it. **Choose another version** appears only when earlier compatible
+  releases are available. Without GitHub discovery, the list comes from the
+  installed CLI.
 - A tag by itself cannot authorize running code. OpenCDR verifies the exact
   commit, build input checksum, project version and portable package.
-  Unreviewed or incompatible versions show the reason they cannot be used.
-- **Build a local patch** allows a modified checkout. Review the directory,
-  commit and included working-tree changes before confirming. Discovery of
-  a nearby checkout never selects this option for you.
+  If the newest version is unavailable, the installer explains why.
+- If no compatible Core tag is available, **Review local Core** appears
+  when the installer detects a nearby source tree with the required features.
+  You can also choose a different checkout. Review the directory, commit
+  and included working-tree changes before confirming the build.
+  Use **Build from a local checkout** to select a patched version.
 - A reviewed package directory needs an independently verified SHA-256
   for `release.json`. You can also use a
   [signed catalogue](manual-installation.md). The separate pinned development

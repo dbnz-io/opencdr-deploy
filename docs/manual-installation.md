@@ -328,7 +328,9 @@ member with its own credentials. For `backfill` and `activation-plan`, also
 supply `--target-account-id "$MEMBER"`, `--profile "$MEMBER_PROFILE"`,
 `--stackset-receipt stackset-receipt.json` and
 `--stackset-receipt-sha256 "$RECEIPT_SHA"`. Give `activate` the exact reviewed
-activation file and member `--profile`. Retain separate files for each member.
+activation file and member `--profile`. If the administrator account is also
+a target, you can reuse its profile for Core there. Retain separate files
+for each member.
 Then review and submit its read-only Fleet registration:
 
 ```bash
@@ -428,7 +430,7 @@ the connection before using the commands below.
   the independently reviewed `--later-stackset-scope` and
   `--later-stackset-scope-sha256`, and the exact
   `--later-stackset-operation-id`. Supply the normal pinned release,
-  member profile, separate StackSet read profile, and completed retained-source
+  member profile, authorized StackSet read profile, and completed retained-source
   backfill. The later scope digest is the SHA-256 of the canonical JSON
   object using `opencdr_deploy.deployment_template.digest`. The original
   artifact plan supplies release and storage identity. Authorization to

@@ -787,7 +787,10 @@ def configure_parser(actions):
     execute.add_argument("--sha256", required=True)
     for parser in (prepare, execute):
         parser.add_argument("--profile", required=True)
-        parser.add_argument("--stackset-admin-profile", help="distinct StackSet read profile")
+        parser.add_argument(
+            "--stackset-admin-profile",
+            help="StackSet read profile. May match --profile in the administrator account.",
+        )
         parser.add_argument("--account-id", required=True)
         parser.add_argument("--region", default="us-east-1")
 

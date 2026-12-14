@@ -71,8 +71,9 @@ Use the complete first-install sequence in the
 The StackSet path binds the original creation plan and successful observation to
 the exact generated member stack ARN, stable template and runtime. The
 administrator-side profile reads the original AWS operation and the member's
-recovery lock in the reviewed bucket. A distinct member profile performs the
-Core checks and writes the existing guarded activation transaction. Apply uses
+recovery lock in the reviewed bucket. The member profile performs the Core
+checks and writes the guarded activation transaction. In the administrator
+account, one profile can do both when it has both sets of permissions. Apply uses
 the digest printed by the activation planner. Guarded runtime updates and
 recovery of StackSet members require a separate supported procedure.
 

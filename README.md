@@ -86,9 +86,11 @@ before setting up deployment storage. With an approved signed catalogue or
 pinned official package it selects the matching component automatically.
 You can configure [`OCDR_RELEASE_INDEX_URL`](docs/manual-installation.md) once
 for your organization's signed index. Otherwise, select **Latest release**,
-**Choose another version** or explicitly **Build a local patch**. The wizard
+**Choose another version** or **Build from a local checkout**. The wizard
 checks GitHub versions against the installer’s reviewed releases. A version
-without the required deployment features is shown as unavailable.
+without the required deployment features is unavailable. If no Core tag is
+compatible, **Review local Core** lets you inspect a detected checkout and
+approve a fresh build.
 
 After installation access is authorized, OpenCDR automatically sets up or
 reuses private regional S3 storage for deployment packages. The bucket stays

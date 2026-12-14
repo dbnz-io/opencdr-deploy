@@ -3,6 +3,7 @@
 import json
 import re
 from http.client import HTTPException
+from pathlib import Path
 from urllib.request import Request
 
 from . import component_source
@@ -13,6 +14,7 @@ _LIMIT = 2_000_000
 _TAG = re.compile(r"v(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}")
 OTHER = "Choose another version"
 LOCAL = "Build from a local source repository"
+NEARBY = "Review detected Core checkout"
 DIRECTORY = "Use a reviewed release directory"
 BACK = "Back"
 EXIT = "Save and exit"
@@ -57,13 +59,12 @@ def _reason(info):
 
 
 def pick(part, component, options):
-    """Keep the exact version as the draft answer, never a moving 'latest' alias."""
+    """Return the exact release choice and an optional local path to review."""
     from . import guided_wizard as ui
 
     reviewed = component_source.tagged_releases(part)
     ui.print_wrapped(f"Checking published {component} versions on GitHub…")
     tags = published(part)
-    reason = ""
     label = "Latest release"
     if tags is None:
         ui.print_wrapped(
@@ -71,62 +72,71 @@ def pick(part, component, options):
         )
         tags = _versions(reviewed)
         label = "Latest listed release"
-    latest = tags[0] if tags else None
-    if latest:
-        detail = reviewed.get(latest)
-        reason = _reason(detail)
-        if reason:
-            ui.print_wrapped(
-                f"{label} · {latest} · unavailable for guided installation. {reason}", color="33"
-            )
-        elif detail["warning"]:
-            ui.print_wrapped(f"{latest} · {detail['warning']}", color="33")
+
+    available = [tag for tag in tags if tag in options and not _reason(reviewed.get(tag))]
+    menu = {}
+    nearby = None
+    if available:
+        latest = available[0]
+        if latest != tags[0]:
+            ui.print_wrapped(f"{tags[0]} · {_reason(reviewed.get(tags[0]))}", color="33")
+            label = "Latest compatible release"
+        if warning := reviewed[latest]["warning"]:
+            ui.print_wrapped(f"{latest} · {warning}", color="33")
         ui.print_wrapped(
             "Choosing a supported version downloads the verified source from "
             f"dbnz-io/{PRODUCTS[part]} and builds it with Serverless. "
             "The build runs code and may read the selected AWS account."
         )
-    else:
-        ui.print_wrapped("No published stable release was found.", color="33")
-
-    menu = {}
-    if tags and not reason:
         menu[latest] = f"{label} · {latest}"
-    if len(tags) > 1:
-        menu[OTHER] = OTHER
+        if len(available) > 1:
+            menu[OTHER] = OTHER
+    else:
+        ui.print_wrapped(f"No compatible {component} release was found.", color="33")
+        if tags:
+            ui.print_wrapped(f"{tags[0]} · {_reason(reviewed.get(tags[0]))}")
+        if part == "core" and LOCAL in options:
+            nearby = ui._nearby_repository(part)
+            if nearby:
+                ui.print_wrapped(f"Local Core source found · {nearby}", color="36")
+                ui.print_wrapped(
+                    "Review the checkout and commit before building. "
+                    "The installer verifies the package before deployment."
+                )
+                menu[NEARBY] = f"Review local Core · {Path(nearby).name}"
+            else:
+                ui.print_wrapped(
+                    "Choose a Core checkout with detection activation and the IAM observer, "
+                    "or a reviewed package with its release.json checksum."
+                )
+
     for key in options:
         if key in reviewed:
             continue
         line = key
         if key == LOCAL:
-            line = "Build a local patch · use a modified checkout"
+            line = "Choose another local checkout" if nearby else "Build from a local checkout"
         elif key.startswith("Download and build pinned "):
             line = f"Build the pinned {component} development revision"
         menu[key] = line
     menu.update({BACK: BACK, EXIT: EXIT})
     while True:
-        choice = ui.choose(
-            f"{component} release source", menu, "1" if tags and not reason else None
-        )
+        choice = ui.choose(f"{component} release source", menu, "1" if available else None)
+        if choice == NEARBY:
+            return LOCAL, nearby
         if choice != OTHER:
-            return choice
+            return choice, None
         choices = {}
-        for tag in tags[1:]:
-            info = reviewed.get(tag)
-            why = _reason(info)
-            note = "Unavailable" if why else info["warning"]
+        for tag in available[1:]:
+            note = reviewed[tag]["warning"]
             choices[tag] = f"{tag} · {note}" if note else tag
         choices[BACK] = BACK
         try:
             chosen = ui.choose(f"{component} version", choices)
         except ui.Back:
             continue
-        if chosen == BACK:
-            continue
-        why = _reason(reviewed.get(chosen))
-        if not why:
-            return chosen
-        ui.print_wrapped(f"{chosen} · {why}", color="33")
+        if chosen != BACK:
+            return chosen, None
 
 
 def build(part, target, tag):

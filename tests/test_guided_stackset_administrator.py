@@ -447,7 +447,7 @@ def test_suggest_only_unambiguous_local_profile_hints_and_verify_each(monkeypatc
 
     monkeypatch.setattr(wizard.guide, "own_session", session)
     monkeypatch.setattr(wizard, "_refresh_sso", lambda *_: False)
-    monkeypatch.setattr(wizard, "selected_profile", lambda _: "corrected-profile")
+    monkeypatch.setattr(wizard, "selected_profile", lambda _, **kw: "corrected-profile")
     selected = regional_wizard._member_profile(MEMBER, list(profiles), REGION, hints[MEMBER])
     assert selected == "corrected-profile"
     assert calls == [

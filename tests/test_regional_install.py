@@ -42,7 +42,7 @@ def choices(tmp_path, monkeypatch):
             "registered_fleet_names": ["security"],
         },
     )
-    monkeypatch.setattr(wizard, "selected_profile", lambda _: PROFILE)
+    monkeypatch.setattr(wizard, "selected_profile", lambda _, **kw: PROFILE)
     monkeypatch.setattr(
         wizard,
         "identity_input",

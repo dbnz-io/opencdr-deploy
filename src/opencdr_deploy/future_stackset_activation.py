@@ -13,7 +13,13 @@ from . import stackset_deploy as deploy
 from .deployment_template import digest
 from .enrollment_stackset_evidence import observe_future_stackset_member
 from .fleet_api import FleetManagerError
-from .stackset_activation import MemberRuntime, caller_identity, require, verify_member_recovery
+from .stackset_activation import (
+    MemberRuntime,
+    caller_identity,
+    member_identity,
+    require,
+    verify_member_recovery,
+)
 
 REF_FIELDS = {
     "deployment_plan",
@@ -105,10 +111,9 @@ def verify_later_activation(
         and all(isinstance(value, str) and value for value in refs.values())
         and profile
         and admin_profile
-        and profile != admin_profile
         and directory
         and deploy.matches(deploy.HASH, release_sha256),
-        "Use exact reviewed files, a release digest, and separate AWS profiles",
+        "Use exact reviewed files, a release digest, and explicit AWS profiles",
     )
     try:
         original = deploy.read_plan(refs["deployment_plan"], refs["deployment_plan_sha256"])
@@ -149,14 +154,9 @@ def verify_later_activation(
         )
         admin = boto3.Session(profile_name=admin_profile, region_name=region)
         admin_identity = caller_identity(admin, source["account_id"], region)
-        member = caller_identity(member_session, account_id, region)
-        if account_id == source["account_id"]:
-            member_id = member.get("UserId", "").split(":", 1)[0]
-            admin_id = admin_identity.get("UserId", "").split(":", 1)[0]
-            require(
-                member_id and admin_id and member_id != admin_id,
-                "Use independent AWS principals for member activation and StackSet evidence",
-            )
+        member = member_identity(
+            member_session, account_id, region, profile, admin_profile, admin_identity
+        )
         evidence = observe_future_stackset_member(
             scope=standing,
             scope_sha256=refs["scope_sha256"],

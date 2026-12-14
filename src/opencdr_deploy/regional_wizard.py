@@ -397,43 +397,25 @@ def _profile_hints(accounts, profiles):
     return {account: names[0] for account, names in matches.items() if len(names) == 1}
 
 
-def _member_profile(account, profiles, seed, hint, *, admin=None):
+def _member_profile(account, profiles, seed, hint):
     key = f"member-profile/{account}"
     while True:
         if not hint and wizard.saved_answer(key) is None:
             wizard.print_wrapped(
                 f"Which AWS profile can verify and activate Core in {account}? "
-                "Enter skip to exclude this account."
+                "Choose Skip this account to exclude it."
             )
-        profile = hint or wizard.saved(key, lambda: wizard.selected_profile(profiles))
+        profile = hint or wizard.saved(
+            key, lambda: wizard.selected_profile(profiles, allow_skip=True)
+        )
         if profile == "skip":
             return None
         try:
-            member = _read_with_sso(
+            _read_with_sso(
                 profile,
                 guide.own_session,
                 {"profile": profile, "account_id": account, "region": seed},
             )
-            if admin and account == admin["account_id"]:
-                # Activation requires a different principal in the administrator account.
-                operator = _read_with_sso(admin["profile"], guide.own_session, admin)
-
-                def principal(session):
-                    identity = aws_client(session, "sts").get_caller_identity()
-                    return identity.get("UserId", "").split(":", 1)[0]
-
-                member_id, admin_id = principal(member), principal(operator)
-                if (
-                    profile == admin["profile"]
-                    or not member_id
-                    or not admin_id
-                    or member_id == admin_id
-                ):
-                    wizard.print_wrapped(
-                        "Core in the administrator account requires a separate member role.",
-                        color="33",
-                    )
-                    raise FleetManagerError("Independent member role required")
         except regional_install.REGIONAL_FAILURES:
             wizard.print_wrapped(
                 f"Could not verify {sso_access.display_profile(profile)} for {account}. "
@@ -512,13 +494,9 @@ def _profiles_and_parents(core, org, profiles, seed, reader, *, streamlined=Fals
         hints = _profile_hints(pending, profiles) if pending else {}
         assigned = None
         if core["account_id"] in pending:
-            wizard.print_wrapped(
-                f"{core['account_id']} is also the StackSets administrator. "
-                "Choose a different role for Core in this account.",
-                color="33",
-            )
-            if hints.get(core["account_id"]) == core["profile"]:
-                del hints[core["account_id"]]
+            # The deployment profile was already verified for this account. Include it
+            # in the normal access review. Core permissions are checked independently.
+            hints[core["account_id"]] = core["profile"]
         if len(hints) < len(pending):
             assigned = guided_member_sso.choose(pending, core["profile"], hints)
         if assigned is not None:
@@ -544,11 +522,14 @@ def _profiles_and_parents(core, org, profiles, seed, reader, *, streamlined=Fals
 
     for account in parent_by_account:
         if streamlined:
-            profile = _member_profile(account, profiles, seed, hints.get(account), admin=core)
+            profile = _member_profile(account, profiles, seed, hints.get(account))
         else:
-            print(f"Choose a profile to install and activate Core in {account}, or enter skip.")
+            print(
+                f"Choose a profile to install and activate Core in {account}, or skip this account."
+            )
             profile = wizard.saved(
-                f"member-profile/{account}", lambda: wizard.selected_profile(profiles)
+                f"member-profile/{account}",
+                lambda: wizard.selected_profile(profiles, allow_skip=True),
             )
         if profile and profile != "skip":
             member_profiles[account] = profile

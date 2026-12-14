@@ -74,8 +74,13 @@ def test_invalid_discovery_stays_offline(monkeypatch, payload):
 def test_unknown_release_never_grants_build_permission(clean, monkeypatch, capsys):
     monkeypatch.setattr(releases, "published", lambda _: ["v19.0.0", "v1.3.0"])
     monkeypatch.setattr(component_source, "build_tag", lambda *_: pytest.fail("Unverified source"))
-    choices = iter([releases.OTHER, "v1.3.0", releases.EXIT])
-    monkeypatch.setattr(wizard, "choose", lambda *_: next(choices))
+
+    def choose(label, options, default):
+        assert not {"v19.0.0", "v1.3.0", releases.OTHER}.intersection(options)
+        assert default is None
+        return releases.EXIT
+
+    monkeypatch.setattr(wizard, "choose", choose)
     with pytest.raises(EOFError):
         wizard.release("core", TARGET)
     out = " ".join(capsys.readouterr().out.split())
@@ -116,3 +121,88 @@ def test_default_cannot_silently_change_to_a_local_checkout(clean, monkeypatch):
     with pytest.raises(EOFError):
         wizard.release("fleet", TARGET)
     assert build.call_count == 1
+
+
+def test_newest_compatible_version_is_default_without_unusable_choices(clean, monkeypatch, capsys):
+    monkeypatch.setattr(releases, "published", lambda _: ["v9.0.0", "v0.2.0", "v0.1.0"])
+    monkeypatch.setattr(wizard, "_nearby_repository", lambda _: pytest.fail("Local discovery"))
+
+    def choose(label, options, default):
+        assert list(options)[0] == "v0.2.0" and default == "1"
+        assert not {"v9.0.0", "v0.1.0", releases.OTHER, releases.NEARBY}.intersection(options)
+        return releases.EXIT
+
+    monkeypatch.setattr(wizard, "choose", choose)
+    with pytest.raises(EOFError):
+        wizard.release("fleet", TARGET)
+    assert "v9.0.0" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("outcome", ["approve", "back", "decline"])
+def test_detected_checkout_gets_its_own_review_without_a_path_prompt(
+    clean, monkeypatch, capsys, outcome
+):
+    from opencdr_deploy import local_release
+
+    checkout = clean / "opencdr-internal"
+    checkout.mkdir()
+    (checkout / ".git").mkdir()
+    (checkout / "pyproject.toml").touch()
+    (checkout / "serverless.yml").write_text(
+        "service: opencdr\n  managementObserver:\n  DetectionFeedTable:\n"
+    )
+    monkeypatch.setattr(releases, "published", lambda _: ["v1.3.0", "v1.2.2"])
+    source = {
+        "repository": str(checkout),
+        "commit": "a" * 40,
+        "dirty": True,
+        "snapshot_sha256": "b" * 64,
+    }
+    inspect = Mock(return_value=source)
+    result = (str(clean / "verified"), "c" * 64, "0.1.0-local.build")
+    build = Mock(return_value=result)
+    validate = Mock(return_value=result)
+    monkeypatch.setattr(local_release, "inspect_repository", inspect)
+    monkeypatch.setattr(local_release, "build_local_release", build)
+    monkeypatch.setattr(wizard, "_verify_release", validate)
+    menus = []
+
+    def choose(label, options, default=None):
+        menus.append(options)
+        if len(menus) == 1:
+            assert default is None
+            assert options[releases.NEARBY] == "Review local Core · opencdr-internal"
+            assert not {releases.OTHER, "v1.3.0", "v1.2.2"}.intersection(options)
+            assert releases.LOCAL in options and releases.DIRECTORY in options
+            return releases.NEARBY
+        assert not build.called
+        assert releases.EXIT in options
+        return releases.EXIT
+
+    def answer(label):
+        assert label.startswith("Build this local source?")
+        assert not build.called
+        return {"approve": "yes", "decline": "no", "back": "/back"}[outcome]
+
+    monkeypatch.setattr(wizard, "choose", choose)
+    monkeypatch.setattr("builtins.input", answer)
+    with Draft.open(clean / "registry") as draft, wizard.recording(draft):
+        if outcome == "approve":
+            assert wizard.release("core", TARGET, stackset=True) == result[:2]
+            build.assert_called_once_with(
+                "core", str(checkout), **TARGET, expected_snapshot_sha256="b" * 64
+            )
+            validate.assert_called_once_with("core", *result[:2], stackset=True)
+            assert wizard.saved_answer("repository") == str(checkout)
+        else:
+            with pytest.raises(EOFError):
+                wizard.release("core", TARGET, stackset=True)
+            build.assert_not_called()
+            if outcome == "back":
+                assert releases.NEARBY in menus[1]
+                assert wizard.saved_answer("repository") is None
+    inspect.assert_called_once_with("core", str(checkout))
+    output = capsys.readouterr().out
+    assert str(checkout) in output and source["commit"] in output
+    assert "No compatible Core release" in output and "v1.3.0" in output
+    assert "working-tree changes" in output

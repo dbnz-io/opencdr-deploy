@@ -117,9 +117,12 @@ def _members(plan, admin_profile, admin_session, current, profiles, *, reviewing
     require(
         isinstance(profiles, dict)
         and set(profiles) == set(scope["target_account_id"])
-        and admin_profile not in profiles.values()
+        and all(
+            account == scope["account_id"] or profile != admin_profile
+            for account, profile in profiles.items()
+        )
         and len(profiles) == len(set(profiles.values())),
-        "Use one distinct explicit member profile per target, separate from administration",
+        "Use one profile per target account. Reuse the administrator profile only in its account.",
     )
     admin = caller_identity(admin_session, scope["account_id"], scope["region"])
     admin_id = principal(admin)
@@ -169,10 +172,6 @@ def _members(plan, admin_profile, admin_session, current, profiles, *, reviewing
         session = open_session(profile_name=profile, region_name=scope["region"])
         actor = caller_identity(session, account, scope["region"])
         actor_id = principal(actor)
-        require(
-            account != scope["account_id"] or actor_id != admin_id,
-            "StackSet administration and same-account member writes need separate principals",
-        )
         expected = barrier["members"][account] if barrier else None
         require(
             expected is None

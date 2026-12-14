@@ -16,6 +16,7 @@ from test_detection_activation import (
     head,
     prepare_stackset,
     stackset_error,
+    use_delegated_administrator,
     write_document,
 )
 from test_detection_activation import stackset_system as stackset_system
@@ -94,7 +95,7 @@ def configure_provider(env, monkeypatch):
 
     def put(**kwargs):
         key = kwargs["Key"]
-        assert kwargs["ExpectedBucketOwner"] == ADMIN_ACCOUNT
+        assert kwargs["ExpectedBucketOwner"] == env.reviewed["scope"]["artifact_bucket_owner"]
         assert kwargs["IfNoneMatch"] == "*"
         if key in writes:
             raise stackset_error("PreconditionFailed")
@@ -129,6 +130,49 @@ def configure_provider(env, monkeypatch):
         ),
     )
     return writes
+
+
+def test_guarded_upgrade_accepts_delegated_member_role_and_still_pins_it(
+    stackset_system, monkeypatch, tmp_path
+):
+    env = stackset_system
+    use_delegated_administrator(env)
+    initial, _ = prepare_stackset(env)
+    assert activation.apply(initial, env.session)["applied"]
+    writes = configure_provider(env, monkeypatch)
+    release_dir, release_sha256, _ = build_release(env, tmp_path / "next-release")
+    args = SimpleNamespace(
+        **(env.reviewed["scope"] | {"stack_set_arn": SET_ARN}),
+        profile=env.args.stackset_admin_profile,
+        directory=release_dir,
+        sha256=release_sha256,
+    )
+    member_profiles = {MEMBER_ACCOUNT: args.profile}
+    review = deploy.plan(args, env.admin, member_profiles=member_profiles)
+    barrier = review["member_barrier"]
+    assert (
+        barrier["administrator"] == barrier["members"][MEMBER_ACCOUNT]["principal"] == "AROAMEMBER"
+    )
+    args.plan = tmp_path / "reviewed-upgrade.json"
+    args.plan_sha256 = write_document(args.plan, review)
+    actor = env.session.client("sts").get_caller_identity.return_value
+    actor["UserId"] = "AROAOTHER:session"
+    with pytest.raises(FleetManagerError, match="principal changed"):
+        deploy.apply(args, env.admin, member_profiles=member_profiles)
+    assert head(env)["activation_revision"] == 1
+    actor["UserId"] = "AROAMEMBER:new-session"
+    assert deploy.apply(args, env.admin, member_profiles=member_profiles)["state"] == (
+        "paused-waiting-drain"
+    )
+    assert head(env)["activation_revision"] == 2
+    assert not writes
+
+
+def test_guarded_upgrade_rejects_admin_profile_for_another_account(stackset_system):
+    env = stackset_system
+    with pytest.raises(FleetManagerError, match="one profile per target"):
+        upgrade.prepare_barrier(env.reviewed, "admin", env.admin, {}, {MEMBER_ACCOUNT: "admin"})
+    env.admin_cfn.describe_stack_instance.assert_not_called()
 
 
 @pytest.mark.parametrize("outcome", ["success", "lost-committed", "lost-unknown"])

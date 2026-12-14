@@ -151,26 +151,71 @@ def test_verification_failure_falls_back_only_for_that_account(config, monkeypat
             raise FleetManagerError("private error")
 
     monkeypatch.setattr(regional.guide, "own_session", wrong)
-    monkeypatch.setattr(wizard, "selected_profile", lambda *_: "alternative")
+    monkeypatch.setattr(wizard, "selected_profile", lambda *_, **kw: "alternative")
     assert regional._member_profile(A, [], HOME, alias) == "alternative"
     output = capsys.readouterr().out
     assert "private error" not in output and alias not in output
 
 
 @pytest.mark.parametrize("shared_sso", [True, False])
-def test_administrator_account_cannot_activate_with_same_role(
-    config, monkeypatch, capsys, shared_sso
-):
-    alias = sso_access.profile_for(SESSION, A, "Deployment") if shared_sso else "second-profile"
-    admin = {"account_id": A, "profile": "admin", "region": HOME}
-    monkeypatch.setattr(regional.guide, "own_session", lambda target: target["profile"])
+def test_deployment_account_can_use_its_verified_role(config, monkeypatch, capsys, shared_sso):
+    profile = sso_access.profile_for(SESSION, A, "Deployment") if shared_sso else "admin"
+    opened = []
+    monkeypatch.setattr(regional.guide, "own_session", lambda target: opened.append(target))
     monkeypatch.setattr(
-        regional,
-        "aws_client",
-        lambda session, svc: SimpleNamespace(
-            get_caller_identity=lambda: {"UserId": "SAME-ROLE:" + session}
-        ),
+        wizard, "selected_profile", lambda *_a, **_kw: pytest.fail("unexpected profile prompt")
     )
-    monkeypatch.setattr(wizard, "selected_profile", lambda *_: "skip")
-    assert regional._member_profile(A, [], HOME, alias, admin=admin) is None
-    assert "separate member role" in capsys.readouterr().out
+    assert regional._member_profile(A, ["admin"], HOME, profile) == profile
+    assert opened == [{"account_id": A, "profile": profile, "region": HOME}]
+    output = capsys.readouterr().out
+    assert "separate member role" not in output and f"Verified {A}" in output
+
+
+def test_admin_target_suggests_existing_profile_for_that_account_only(config, monkeypatch, capsys):
+    admin = {"profile": "admin", "account_id": A, "region": HOME}
+    unit = "ou-abcd-12345678"
+    org = {"target_account_ids": [A, B], "organizational_unit_ids": [unit]}
+    config.clear()
+    seen = []
+
+    def verify(target):
+        seen.append((target["account_id"], target["profile"]))
+        return object()
+
+    reader = SimpleNamespace(
+        list_parents=lambda **_: {"Parents": [{"Type": "ORGANIZATIONAL_UNIT", "Id": unit}]}
+    )
+    monkeypatch.setattr(regional.guide, "own_session", verify)
+    monkeypatch.setattr(regional, "aws_client", lambda *_: reader)
+    monkeypatch.setattr(regional, "_profile_hints", lambda *_: {B: "member"})
+    prompts = answers(monkeypatch, "1")
+    profiles, _ = regional._profiles_and_parents(
+        admin, org, ["admin", "member"], HOME, admin, streamlined=True
+    )
+    assert profiles == {A: "admin", B: "member"}
+    assert seen == [(A, "admin"), (A, "admin"), (B, "member")]
+    assert len(prompts) == 1 and prompts[0].startswith("Member access")
+    assert "different role" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("choice", ["skip", "2"])
+def test_member_profile_can_be_skipped_by_name_or_number(config, monkeypatch, capsys, choice):
+    answers(monkeypatch, choice)
+    profiles = ["admin"]
+    assert regional._member_profile(A, profiles, HOME, None) is None
+    assert "2. Skip this account" in capsys.readouterr().out
+    assert profiles == ["admin"]
+
+
+def test_skip_is_a_selectable_member_only_menu_item(config, monkeypatch):
+    menus = []
+    monkeypatch.setattr(wizard.terminal_ui, "interactive", lambda: True)
+
+    def select(label, options, **kwargs):
+        menus.append(list(options))
+        return str(len(options))
+
+    monkeypatch.setattr(wizard.terminal_ui, "menu", select)
+    assert regional._member_profile(B, ["admin", "workload"], HOME, None) is None
+    assert wizard.selected_profile(["admin", "workload"]) == "workload"
+    assert menus == [["admin", "workload", "Skip this account"], ["admin", "workload"]]

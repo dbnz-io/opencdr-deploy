@@ -393,11 +393,70 @@ def stackset_system(system, monkeypatch, tmp_path, request):
     )
 
 
+def use_delegated_administrator(env):
+    """Model the Fleet account deploying and activating its own StackSet instance."""
+    scope = env.reviewed["scope"]
+    scope.update(
+        account_id=MEMBER_ACCOUNT, artifact_bucket_owner=MEMBER_ACCOUNT, call_as="delegated-admin"
+    )
+    env.args.stackset_plan_sha256 = write_document(env.args.stackset_plan, env.reviewed)
+    stackset = env.admin_cfn.describe_stack_set.return_value["StackSet"]
+    tags = stackset_deploy.owned_tags(
+        env.reviewed["artifact"], scope, CREATE_OPERATION, CREATE_OPERATION
+    )
+    stackset["Tags"] = [{"Key": key, "Value": val} for key, val in tags.items()]
+    env.org.list_delegated_administrators.return_value = {
+        "DelegatedAdministrators": [{"Id": MEMBER_ACCOUNT, "State": "ACTIVE"}]
+    }
+    actor = env.session.client("sts").get_caller_identity.return_value
+    actor["UserId"] = "AROAMEMBER:session"
+    env.admin.client("sts").get_caller_identity.return_value = actor.copy()
+    env.args.stackset_admin_profile = env.args.profile
+
+
 def prepare_stackset(system):
     args, result = prepare(system)
     args.profile = system.args.profile
     args.stackset_admin_profile = system.args.stackset_admin_profile
     return args, result
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_delegated_account_activates_with_one_principal(stackset_system, alias):
+    env = stackset_system
+    use_delegated_administrator(env)
+    if alias:
+        env.args.profile = "alias-of-operator"
+    args, _ = prepare_stackset(env)
+    assert activation.apply(args, env.session)["revision"] == 1
+    assert activation.apply(args, env.session)["duplicate"]
+    assert head(env)["activation"]["approved_by"].endswith("role/operator")
+    assert env.admin_cfn.describe_stack_instance.call_args.kwargs["CallAs"] == "DELEGATED_ADMIN"
+    assert env.s3.get_object.call_args.kwargs["ExpectedBucketOwner"] == MEMBER_ACCOUNT
+
+
+def test_cross_account_activation_rejects_reused_profile(stackset_system):
+    env = stackset_system
+    env.args.profile = env.args.stackset_admin_profile
+    with pytest.raises(FleetManagerError, match="target AWS account"):
+        prepare_stackset(env)
+    assert "activation" not in head(env)
+
+
+@pytest.mark.parametrize("change", ["admin_account", "member_account", "missing_id"])
+def test_shared_profile_rechecks_both_aws_identities(stackset_system, change):
+    env = stackset_system
+    use_delegated_administrator(env)
+    args, _ = prepare_stackset(env)
+    session = env.admin if change == "admin_account" else env.session
+    actor = session.client("sts").get_caller_identity.return_value
+    if change == "missing_id":
+        del actor["UserId"]
+    else:
+        actor.update(Account=ADMIN_ACCOUNT, Arn=f"arn:aws:iam::{ADMIN_ACCOUNT}:role/operator")
+    with pytest.raises(FleetManagerError):
+        activation.apply(args, env.session)
+    assert "activation" not in head(env)
 
 
 def test_verified_stackset_activation_keeps_original_drain_and_audit(stackset_system):
