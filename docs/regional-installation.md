@@ -187,6 +187,9 @@ Otherwise the installer checks stable GitHub releases for the component.
 Source builds use the repository build tools, Serverless credentials and
 the selected AWS profile. Core also uses Docker for Linux dependencies.
 Core v1.3.0 lacks guided detection activation and the IAM observer.
+For internal testing, select **Review local Core** and verify that the source
+is `opencdr-internal` on `main`. Build a fresh package containing the catalog
+and management routes. Previously built ZIP files keep their original contents.
 Fleet v0.2.0 supports the [separate workspace connection](#connect-a-workspace-later)
 when the installer verifies its IAM observer API. StackSet operation reporting
 requires a compatible newer build.
@@ -248,17 +251,22 @@ Region. AWS can run fewer accounts concurrently. The first failure stops
 new work, but queued operations can finish. Previously prepared serial plans
 keep their original settings. Activation and registration remain per account.
 
+Core releases that include read-only CloudTrail management events can
+increase the number of events processed or forwarded, and AWS charges.
+This is a property of the infrastructure template and applies even if
+you defer rule setup. The installer leaves your trail selectors unchanged.
+
 1. **Deploy Core.** Review the proposed AWS changes and approve them when
    ready. For an Organization, confirm the StackSet scope and any requested
    changes to trusted access or delegated administration. The installer
    checks deployment and saves the StackSet receipt before activating members.
-2. **Check retained events.** Core gives older functions 16 minutes from the
+2. **Index retained detections.** Core gives older functions 16 minutes from the
    last deployment change to finish. The timer shows only the time remaining.
    The installer checks the same job again when the wait ends. Each approval
    covers up to 100 calls for that job in one account and Region, processing
    at most 10 items per batch. If more batches are needed, resume the plan
    and review the next set.
-3. **Activate detections.** Approve activation for the displayed Core.
+3. **Activate the detection feed.** Approve activation for the displayed Core.
    The installer supplies the reason and reads the detection feed to confirm
    that it is active.
 4. **Register with Fleet Manager** if you chose a Fleet. Review the
@@ -268,6 +276,9 @@ keep their original settings. Activation and registration remain per account.
 5. **Review event forwarding** if you selected a home Core. Approve each
    source Region's change set after its home Core is active. The installer
    verifies the configuration. Check actual delivery using observed traffic.
+   For the new receiver, the member profile needs `events:DescribeRule`
+   and `events:ListTargetsByRule` for both home Region processor rules,
+   `opencdr-<stage>-processor-rule-1` and `opencdr-<stage>-processor-rule-2`.
 
 The summary shows deployment, detection activation, Fleet registration and
 collection for each account and Region. A registered Core can still show
@@ -282,7 +293,7 @@ and recovery operations while the update runs. Polling affects the whole
 Fleet, including future enabled IAM agents, and can incur AWS charges.
 
 1. Approve preparing a CloudFormation change set. Review the Fleet, profiles,
-   Core accounts and Regions. You can decline and leave detections active.
+   Core accounts and Regions. You can decline and leave the feeds active.
 2. Review the schedule and Lambda environment updates, then approve applying
    the change set. The wizard rechecks the registrations and change set before
    execution. It keeps the existing template and other parameters.
@@ -296,6 +307,54 @@ CloudFormation change sets. The Core profiles need permission for transactional
 reads of the relevant records (`dynamodb:GetItem`). For a shared Fleet,
 changed registrations or incomplete evidence, the wizard leaves the polling
 decision to the Fleet administrator.
+
+## Choose a detection package
+
+This is the last step in guided Core installation. Choose once for all verified
+Core accounts and Regions with an empty rule catalog. A forwarding Region uses
+the package on its home Core. Review the affected targets and profiles before
+you approve. **Set up later** leaves the rule catalog unchanged.
+
+| Package | Enabled rules | Rules configured to notify | Focus |
+| --- | ---: | ---: | --- |
+| Essential | 11 | 11 | Root access, security controls and GuardDuty findings |
+| Standard | 20 | 12 | Essential plus identity, secrets and storage |
+| Extended visibility | 26 | 14 | Standard plus network, database and additional GuardDuty activity |
+
+These packages have no automatic response actions. They apply to new events.
+The earlier indexing step processes existing detection records only. Check
+CloudTrail and GuardDuty delivery and the notification destination separately.
+Read-only management activity needs read event delivery. The DynamoDB Scan
+rule also needs CloudTrail data events for the relevant tables. Enabling
+additional logging can incur charges. This step leaves logging settings alone.
+
+The installer reuses each member's verified AWS identity to call its Core
+administrator API. It reads the embedded catalog from the reviewed Core ZIP.
+It compares its contents, the current account and the live Core deployment
+before proposing any changes. Matching rules are reported as stored. If the
+catalog contains different rules, the installer leaves them in place for
+the Core owner to review. A stored package alone does not establish that
+the evaluator loaded it or that events are arriving.
+
+**First installation.** If both the Core review policy and grants are empty,
+a separate approval initializes a policy for package changes. It designates
+the displayed IAM identity as sole reviewer with self-approval and grants
+30 minutes of access for the selected package only. Every session of that
+IAM role shares this access. The policy remains after the grant expires.
+This approval leaves AWS IAM unchanged. The installer then asks you to
+approve the actual package. Type `details` to inspect the exact rules.
+
+**Existing review policy.** The installer keeps existing grants and approval
+requirements. If another reviewer is required, share the displayed review ID
+with the authorized Core reviewer and continue the same saved plan after
+approval. An expired grant requires help from the Core owner.
+
+**Resume.** Run `ocdr install` and select **Resume OpenCDR Core**, or use
+**Configure detection packages** in the original plan's step menu. Keep the
+plan, runtime ZIP and local receipts together. After a lost response, the
+installer checks the original review before proceeding. If a write remains
+unconfirmed, review the request ID before explicitly retrying it. Results
+are reported separately for each account and Region.
 
 ## Connect a workspace later
 

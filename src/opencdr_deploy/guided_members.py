@@ -41,7 +41,10 @@ def verified_core_api(args, config):
     cfn = aws_client(session, "cloudformation")
     remote = guide.described_stack(cfn, stack_id)
     guide.require(
-        remote and remote.get("StackId") == stack_id, "The exact installed Core is unavailable"
+        remote
+        and remote.get("StackId") == stack_id
+        and remote.get("StackStatus") in {"CREATE_COMPLETE", "UPDATE_COMPLETE"},
+        "The exact installed Core is unavailable or still changing",
     )
     guide.require(
         deployment_template.digest(template_body(cfn, StackName=stack_id)) == template_pin,
@@ -81,16 +84,20 @@ def backfill(args, config):
 def activation_readback(args, config):
     api, _, _, _ = verified_core_api(args, config)
     api.verify()
-    code, page = api.request("GET", "/detections/feed?limit=1")
     return {
         "account": api.config["deployment"]["account_id"],
         "endpoint": api.base,
-        "active": (
-            code == 200
-            and isinstance(page, dict)
-            and page.get("deployment") == api.config["deployment"]
-            and page.get("schema_version") in ("1.0.0", "1.1.0", "1.2.0")
-            and isinstance(page.get("items"), list)
-            and len(page["items"]) <= 1
-        ),
+        "active": active_feed(api),
     }
+
+
+def active_feed(api):
+    code, page = api.request("GET", "/detections/feed?limit=1")
+    return (
+        code == 200
+        and isinstance(page, dict)
+        and page.get("deployment") == api.config["deployment"]
+        and page.get("schema_version") in ("1.0.0", "1.1.0", "1.2.0")
+        and isinstance(page.get("items"), list)
+        and len(page["items"]) <= 1
+    )

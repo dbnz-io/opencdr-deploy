@@ -313,7 +313,7 @@ def _prepare(summary, fleet, cfn, stack, scope):
             "and cannot execute it."
         )
         if wizard.ask_yes_no("Retry preparing the original change? Type yes") != "yes":
-            raise wizard.Back
+            return None
         create = True
     if create:
         response = cfn.create_change_set(
@@ -519,6 +519,9 @@ def activate(summary, reference):
             return
         say("Checking the Fleet polling change set…")
         review = _prepare(summary, fleet, cfn, stack, scope)
+        if review is None:
+            say("Polling stays paused. " + RESUME)
+            return
         _save(summary, "review", review)
         say(
             f"Enable the schedule and update {len(review['changes']) - 1} Lambda environments. "
@@ -547,8 +550,6 @@ def activate(summary, reference):
         _save(summary, "verified", {"review_sha256": digest(review)})
         summary["fleet_polling"] = "enabled"
         _wait_for_collection(summary)
-    except (EOFError, KeyboardInterrupt, wizard.Back):
-        say("Collection setup paused. " + RESUME)
     except (*regional.REGIONAL_FAILURES, AttributeError, KeyError, TypeError, IndexError) as error:
         if str(error) == "No approval recorded for this step":
             say("Polling change left for review. " + RESUME)

@@ -14,7 +14,7 @@ from test_guided_fleet_reuse import (
 )
 from test_guided_install import PIN, pinned_release  # noqa: F401
 
-from opencdr_deploy import fleet_api, fleet_installation, fleet_wizard
+from opencdr_deploy import fleet_api, fleet_installation, fleet_wizard, guided_packages
 from opencdr_deploy import guided_install as guide
 from opencdr_deploy import guided_polling as poll
 from opencdr_deploy import guided_wizard as wizard
@@ -170,6 +170,9 @@ def setup(fleet, saved, monkeypatch, tmp_path):  # noqa: F811
     cfn.describe_change_set.side_effect = lambda **kwargs: deepcopy(change)
     cfn.execute_change_set.side_effect = execute
 
+    packages = Mock()
+    monkeypatch.setattr(guided_packages, "offer", packages)
+
     def run(*answers):
         prompts = []
         values = iter(answers)
@@ -185,6 +188,7 @@ def setup(fleet, saved, monkeypatch, tmp_path):  # noqa: F811
 
     return SimpleNamespace(
         cfn=cfn,
+        packages=packages,
         ddb=ddb,
         data=saved,
         run=run,
@@ -214,6 +218,7 @@ def test_from_installer_to_verified_collection(setup, capsys):
     ]
     assert s.data.summary["fleet_polling"] == "enabled"
     assert s.data.summary["targets"][0]["collection"] == "verified"
+    s.packages.assert_called_once_with(s.data.summary)
     output = " ".join(capsys.readouterr().out.split())
     assert "future enabled IAM agents" in output and "Fleet collection verified" in output
     assert "****" not in output
@@ -221,16 +226,40 @@ def test_from_installer_to_verified_collection(setup, capsys):
     cfn.execute_change_set.assert_called_once()
 
 
-@pytest.mark.parametrize("answer", ["no", "/exit", "/back", ""])
-def test_decline_never_prepares(setup, answer):
+@pytest.mark.parametrize("answer", ["no", ""])
+def test_decline_skips_polling_but_still_offers_detection_packages(setup, answer):
     assert len(setup.run(answer)) == 1
     setup.cfn.create_change_set.assert_not_called()
     setup.cfn.execute_change_set.assert_not_called()
     assert setup.data.summary["setup"] == "complete"
+    setup.packages.assert_called_once_with(setup.data.summary)
+
+
+@pytest.mark.parametrize("answer", ["/exit", "/back", EOFError, KeyboardInterrupt])
+def test_leaving_collection_stops_before_detection_packages(setup, answer):
+    reply = Mock(side_effect=answer) if isinstance(answer, type) else answer
+    assert len(setup.run(reply)) == 1
+    setup.cfn.create_change_set.assert_not_called()
+    setup.cfn.execute_change_set.assert_not_called()
+    setup.packages.assert_not_called()
+    assert setup.data.summary["setup"] == "paused"
+
+
+def test_interrupting_existing_collection_monitor_pauses_before_packages(setup, monkeypatch):
+    setup.data.stack["Parameters"][0]["ParameterValue"] = "true"
+    setup.data.status.update(enabled=True, state="catching_up")
+    wait = Mock(side_effect=KeyboardInterrupt)
+    monkeypatch.setattr(poll, "_wait_for_collection", wait)
+    assert setup.run() == []
+    wait.assert_called_once_with(setup.data.summary)
+    setup.packages.assert_not_called()
+    assert setup.data.summary["setup"] == "paused"
+    assert setup.data.summary["fleet_polling"] == "enabled"
 
 
 def test_resume_after_declining_execution(setup):
     setup.run("yes", "no")
+    setup.packages.assert_called_once_with(setup.data.summary)
     setup.cfn.execute_change_set.assert_not_called()
     assert len(setup.run("yes")) == 1
     setup.cfn.create_change_set.assert_called_once()
@@ -352,6 +381,8 @@ def test_resumed_update_before_fresh_checks(setup, lost, monkeypatch):
 
     s.cfn.execute_change_set.side_effect = interrupted
     s.run("yes", "yes")
+    s.packages.assert_not_called()
+    assert s.data.summary["setup"] == "paused"
     s.proof.side_effect = AssertionError("Do not require a fresh consumer after execution")
     assert not poll._path(s.data.summary, "verified").exists()
     if lost == "unrelated":
@@ -402,7 +433,9 @@ def test_refused_prepare_reuses_token_only_after_permission_is_fixed(setup):
         return deepcopy(s.change)
 
     s.cfn.describe_change_set.side_effect = describe
+    s.packages.reset_mock()
     s.run("no")
+    s.packages.assert_called_once_with(s.data.summary)
     s.cfn.create_change_set.assert_called_once()
     s.run("yes", "yes")
     first, second = s.cfn.create_change_set.call_args_list

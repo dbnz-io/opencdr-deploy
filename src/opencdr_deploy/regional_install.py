@@ -297,15 +297,11 @@ def forward_target(args, plan, row):
         member is not None and member["profile"] == cohort["members"][account],
         "The home Core member profile differs from the reviewed regional plan",
     )
-    record = guide.read_review(child, "core", config)
-    if config["mode"] == "organization":
-        home_stack_id, _ = guide.verified_member(step_args(child, **member), config, record)
-    else:
-        _, stack, verified = guide.verify_stack(record, home)
-        guide.require(verified, "The reviewed home Core is unavailable")
-        home_stack_id = stack["StackId"]
-    active = guided_members.activation_readback(step_args(child, **member), config)
-    guide.require(active.get("active") is True, "The reviewed home Core is not active")
+    api, home_stack_id, template_pin, _ = guided_members.verified_core_api(
+        step_args(child, **member), config
+    )
+    api.verify()
+    guide.require(guided_members.active_feed(api), "The reviewed home Core is not active")
     target = {
         "account_id": account,
         "profile": cohort["members"][account],
@@ -313,6 +309,7 @@ def forward_target(args, plan, row):
         "home_region": home["region"],
         "source_region": row["source_region"],
         "home_stack_id": home_stack_id,
+        "home_template_sha256": template_pin,
     }
     return target, guide.companion(args.plan, "forward", f"{account}-{row['source_region']}.json")
 
@@ -499,6 +496,11 @@ def _resume_forward(args, plan, row, *, attempted=None):
             "Forward supported AWS events to the default event bus in the home Region. "
             "AWS may charge for events, queues and cross-Region delivery."
         )
+        if current["review"].get("template_sha256") == regional_forwarding.FORWARDER:
+            guided_wizard.print_wrapped(
+                "Includes selected read-only management calls, GuardDuty changes and DynamoDB "
+                "export and Scan events when logged. This does not enable CloudTrail logging."
+            )
         for name, kind in current["review"]["resources"].items():
             guided_wizard.print_wrapped(f"Create {name} ({kind})")
     _refresh_preflight(
@@ -574,12 +576,23 @@ def run_parent(args, registry_path):
         try:
             selected = guided_wizard.choose(
                 "Choose a reviewed regional step",
-                [*fleet_actions, *cohorts, *routes, "Check status", "Exit"],
+                [
+                    *fleet_actions,
+                    *cohorts,
+                    *routes,
+                    guided_wizard.PACKAGES_ACTION,
+                    "Check status",
+                    "Exit",
+                ],
             )
             if selected == "Exit":
                 return 0
             if selected == "Check status":
                 guided_wizard.display(status(args, plan))
+            elif selected == guided_wizard.PACKAGES_ACTION:
+                from . import guided_packages
+
+                guided_packages.resume(args, regional_plan=plan)
             elif selected == fleet_action:
                 _resume_fleet(args, plan)
             elif selected in cohorts:

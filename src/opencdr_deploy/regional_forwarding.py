@@ -18,6 +18,17 @@ from .fleet_api import FleetManagerError
 from .sso_access import open_session
 
 SCHEMA = "opencdr.regional-forwarding/v1"
+
+# Canonical deployment_template.digest pins, independent of claims and live AWS responses.
+LEGACY_FORWARDER = "0ac375eb0494746edb20fb25e7d53fe6f654c2ccc8488eb0f220c07f94bec85f"
+FORWARDER = "2d12e49ef05c5fcbe186ede548e9e26fcc4200fec369135fe3924b2f8e83cf34"
+FINDINGS_PATTERN = "7356ca22973bbf4b539eb508a2626432d75592398f3c87fee9e980ffc746268d"
+LEGACY_TRAIL_PATTERN = "975d2678ff162c46679f869d4fa562ecb28bc55e3a99af4702224ed6209a9f34"
+TRAIL_PATTERN = "5455fba5b94e20ffcceb387971ee414b30cff815e10168ec41a311891cbacfcc"
+# release_builder.portable replaces five literal eventSource suffixes with Fn::Sub.
+PORTABLE_TRAIL_PATTERN = "60f6eff6624b06cbc9946ecd44d34efc60d2480fc5df72c51167476be10c5e4e"
+READ_MANAGEMENT = "ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS"
+
 CONFIG = Config(
     connect_timeout=4,
     read_timeout=12,
@@ -62,9 +73,19 @@ def _intrinsic(loader, tag, node):
 TemplateLoader.add_multi_constructor("!", _intrinsic)
 
 
-def _template():
-    raw = files("opencdr_deploy").joinpath("data", "cross-region-forwarder.yaml").read_text()
-    return yaml.load(raw, Loader=TemplateLoader)  # noqa: S506 — restricted SafeLoader above
+def _template(pin=FORWARDER):
+    names = {
+        LEGACY_FORWARDER: "cross-region-forwarder-legacy.yaml",
+        FORWARDER: "cross-region-forwarder.yaml",
+    }
+    guide.require(pin in names, "Unknown regional forwarding contract")
+    raw = files("opencdr_deploy").joinpath("data", names[pin]).read_text()
+    template = yaml.load(raw, Loader=TemplateLoader)  # noqa: S506 — restricted SafeLoader above
+    guide.require(
+        deployment_template.digest(template) == pin,
+        "The bundled regional forwarding template differs from its approved contract",
+    )
+    return template
 
 
 def _aws_call(action, fn, *, missing=False, **params):
@@ -102,7 +123,13 @@ def _stack_arn(scope, identifier, *, home=False):
 def _scope(target):
     fields = {"profile", "account_id", "home_region", "stage", "source_region"}
     guide.require(
-        isinstance(target, dict) and fields <= set(target) <= fields | {"home_stack_id"},
+        isinstance(target, dict)
+        and fields <= set(target) <= fields | {"home_stack_id", "home_template_sha256"}
+        and (
+            "home_template_sha256" not in target
+            or target.get("home_stack_id")
+            and guide.matches(guide.SHA, target["home_template_sha256"])
+        ),
         "Use one reviewed home Core and source Region",
     )
     guide.require(
@@ -274,6 +301,102 @@ def _verify_home_policies(scope, aws, bus, role, role_name):
     )
 
 
+def _receiver_contract(scope, aws, home, home_pin):
+    # Unpinned legacy callers may only observe or prepare the original v1 contract.
+    if home_pin is None:
+        return LEGACY_FORWARDER
+    receiver = _template_body(aws["home"], StackName=home["stack_id"])
+    guide.require(
+        isinstance(receiver, dict)
+        and deployment_template.digest(receiver) == home_pin
+        and isinstance(receiver.get("Resources"), dict),
+        "The home Core template differs from the reviewed deployment",
+    )
+    resources = receiver["Resources"]
+    processor = resources.get("ProcessorLambdaFunction", {})
+    guide.require(
+        processor.get("Type") == "AWS::Lambda::Function"
+        and processor.get("Properties", {}).get("FunctionName")
+        == {"Fn::Sub": "opencdr-${Stage}-processor"},
+        "The reviewed home Core processor is unavailable",
+    )
+    # Generated logical IDs depend on the release build stage. Bind the portable
+    # processor names and unqualified targets instead, in both deployment modes.
+    rules = [
+        resource["Properties"]
+        for resource in resources.values()
+        if resource.get("Type") == "AWS::Events::Rule"
+        and any(
+            target.get("Arn") == {"Fn::GetAtt": ["ProcessorLambdaFunction", "Arn"]}
+            for target in resource.get("Properties", {}).get("Targets", [])
+        )
+    ]
+    invalid = "The home Core receiver differs from a supported forwarding contract"
+    guide.require(len(rules) == 2, invalid)
+    contracts = {}
+    for index in (1, 2):
+        name = f"opencdr-${{Stage}}-processor-rule-{index}"
+        matches = [rule for rule in rules if rule.get("Name") == {"Fn::Sub": name}]
+        guide.require(len(matches) == 1, invalid)
+        rule = matches[0]
+        guide.require(
+            set(rule) <= {"Name", "State", "EventPattern", "Targets", "EventBusName"}
+            and rule.get("EventBusName", "default") == "default"
+            and rule["Targets"]
+            == [
+                {
+                    "Arn": {"Fn::GetAtt": ["ProcessorLambdaFunction", "Arn"]},
+                    "Id": {"Fn::Sub": name + "-target"},
+                }
+            ],
+            invalid,
+        )
+        contracts[index] = (
+            rule.get("State"),
+            deployment_template.digest(rule.get("EventPattern")),
+        )
+    guide.require(contracts[1] == ("ENABLED", FINDINGS_PATTERN), invalid)
+    if contracts[2] == ("ENABLED", LEGACY_TRAIL_PATTERN):
+        # Preserve v1 receipts exactly, with no additional EventBridge permissions.
+        return LEGACY_FORWARDER
+    expected = ((READ_MANAGEMENT, TRAIL_PATTERN), (READ_MANAGEMENT, PORTABLE_TRAIL_PATTERN))
+    guide.require(contracts[2] in expected, invalid)
+    _verify_receiver(scope, aws["home_events"])
+    home["template_sha256"] = home_pin
+    return FORWARDER
+
+
+def _verify_receiver(scope, events):
+    account, region, stage = scope["account_id"], scope["home_region"], scope["stage"]
+    processor = f"arn:aws:lambda:{region}:{account}:function:opencdr-{stage}-processor"
+    expected = ((1, "ENABLED", FINDINGS_PATTERN), (2, READ_MANAGEMENT, TRAIL_PATTERN))
+    for index, state, pattern in expected:
+        name = f"opencdr-{stage}-processor-rule-{index}"
+        rule = _aws_call(
+            "events:DescribeRule", events.describe_rule, Name=name, EventBusName="default"
+        )
+        guide.require(
+            rule.get("Arn") == f"arn:aws:events:{region}:{account}:rule/{name}"
+            and rule.get("EventBusName", "default") == "default"
+            and not rule.get("ScheduleExpression")
+            and rule.get("State") == state
+            and isinstance(rule.get("EventPattern"), str)
+            and deployment_template.digest(json.loads(rule["EventPattern"])) == pattern,
+            "The live home Core receiver rule differs from its approved contract",
+        )
+        page = _aws_call(
+            "events:ListTargetsByRule",
+            events.list_targets_by_rule,
+            Rule=name,
+            EventBusName="default",
+        )
+        guide.require(
+            not page.get("NextToken")
+            and page.get("Targets") == [{"Arn": processor, "Id": name + "-target"}],
+            "The live home Core receiver target differs from the approved processor",
+        )
+
+
 def _parameters(scope, home):
     return {
         "ServiceName": "opencdr",
@@ -283,14 +406,16 @@ def _parameters(scope, home):
     }
 
 
-def _planned(scope, home, principal_id):
-    template = _template()
+def _planned(scope, aws, home_pin):
+    home = _home(scope, aws)
+    pin = _receiver_contract(scope, aws, home, home_pin)
+    template = _template(pin)
     return {
         "schema": SCHEMA,
         "scope": scope,
         "home_core": home,
         "stack_name": _name(scope),
-        "principal_id": principal_id,
+        "principal_id": aws["principal_id"],
         "template_sha256": deployment_template.digest(template),
         "parameters": _parameters(scope, home),
         "resources": {key: item["Type"] for key, item in template["Resources"].items()},
@@ -454,11 +579,16 @@ def _verify_source(scope, aws, live, planned):
         EventBusName="default",
     )
     prefix = f"arn:aws:events:{scope['source_region']}:{scope['account_id']}:rule/"
-    pattern = _template()["Resources"]["ForwardingRule"]["Properties"]["EventPattern"]
+    template = _template(planned["template_sha256"])
+    expected = template["Resources"]["ForwardingRule"]["Properties"]
     guide.require(
         rule.get("Arn") == prefix + name
-        and rule.get("State") == "ENABLED"
-        and json.loads(rule.get("EventPattern") or "{}") == pattern,
+        and rule.get("EventBusName", "default") == "default"
+        and not rule.get("ScheduleExpression")
+        and rule.get("State") == expected["State"]
+        and isinstance(rule.get("EventPattern"), str)
+        and deployment_template.digest(json.loads(rule["EventPattern"]))
+        == deployment_template.digest(expected["EventPattern"]),
         "The live forwarding rule identity, event pattern or enabled state differs from review",
     )
     target_page = _aws_call(
@@ -525,7 +655,7 @@ def status(target, receipt_path):
     scope = _scope(target)
     try:
         aws = _aws(scope)
-        planned = _planned(scope, _home(scope, aws), aws["principal_id"])
+        planned = _planned(scope, aws, target.get("home_template_sha256"))
         return _observe(scope, receipt_path, aws, planned)
     except (FleetManagerError, BotoCoreError, OSError, ValueError) as error:
         return _error_result(scope, error)
@@ -535,7 +665,7 @@ def prepare(target, receipt_path):
     scope = _scope(target)
     try:
         aws = _aws(scope)
-        planned = _planned(scope, _home(scope, aws), aws["principal_id"])
+        planned = _planned(scope, aws, target.get("home_template_sha256"))
         state = _observe(scope, receipt_path, aws, planned)
         if state["state"] != "ready-to-prepare":
             return state
@@ -557,7 +687,7 @@ def prepare(target, receipt_path):
             ChangeSetType="CREATE",
             ClientToken=request,
             OnStackFailure="ROLLBACK",
-            TemplateBody=json.dumps(_template()),
+            TemplateBody=json.dumps(_template(planned["template_sha256"]), separators=(",", ":")),
             Parameters=[
                 {"ParameterKey": key, "ParameterValue": value}
                 for key, value in planned["parameters"].items()
@@ -572,7 +702,7 @@ def apply(target, receipt_path, *, expected_review_sha256):
     scope = _scope(target)
     try:
         aws = _aws(scope)
-        planned = _planned(scope, _home(scope, aws), aws["principal_id"])
+        planned = _planned(scope, aws, target.get("home_template_sha256"))
         state = _observe(scope, receipt_path, aws, planned)
         if state["state"] != "ready-to-apply":
             return state

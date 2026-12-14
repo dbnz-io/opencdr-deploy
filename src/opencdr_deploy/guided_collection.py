@@ -238,7 +238,7 @@ def offer_collection(summary, reference=None):
         say(f"Fleet stack · {stack['StackId']}")
         state = _inventory_state(stack, rows, reviewed)
         if state == "paused":
-            say("Polling is paused for the whole Fleet. Core detections remain active.", color="33")
+            say("Polling is paused for the whole Fleet. Core feeds remain active.", color="33")
             if reference:
                 from .guided_polling import activate
 
@@ -265,10 +265,7 @@ def offer_collection(summary, reference=None):
             if reference:
                 from .guided_polling import _wait_for_collection
 
-                try:
-                    _wait_for_collection(summary)
-                except KeyboardInterrupt:
-                    say("Monitoring paused. Run ocdr install core to check again.")
+                _wait_for_collection(summary)
                 return
             say("Polling is enabled. Allow the next scheduled poll to finish.")
         else:
@@ -282,6 +279,10 @@ def offer_collection(summary, reference=None):
         say(
             f"Check each agent’s status in Fleet. Example · GET /v1/agents/{name}/detections/status"
         )
+    except (EOFError, KeyboardInterrupt, wizard.Back):
+        summary["setup"] = "paused"
+        say("Collection setup paused. Run ocdr install core to resume this plan.")
+        return
     except Exception:
         say(
             "The original Fleet or its complete registration list could not be verified. "

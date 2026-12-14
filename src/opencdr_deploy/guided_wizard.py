@@ -43,6 +43,7 @@ _profile_consents = ContextVar("install_profile_consents", default=None)
 _storage_target = ContextVar("install_storage_target", default=None)
 FLEET_STAGE_PROMPT = "Stage name for the Fleet Manager installation (one word)"
 CORE_STAGE_PROMPT = "Stage name for the OpenCDR Core installation (one word)"
+PACKAGES_ACTION = "Configure detection packages"
 
 
 class Back(Exception):
@@ -303,7 +304,33 @@ def selected_profile(profiles, *, allow_skip=False):
         print("Enter a valid AWS profile name.")
 
 
-def _verify_release(part, directory, pin, *, stackset=False):
+def _has_package_files(directory, *, packaged=False):
+    """Discovery hint only. The package step verifies pinned contents and the live API."""
+    import zipfile
+
+    from .detection_packages import ASSET
+
+    files = (ASSET, "src/handlers/detection_packages.py")
+    try:
+        if packaged:
+            with zipfile.ZipFile(directory / "runtime.zip") as archive:
+                names = archive.namelist()
+                return all(
+                    names.count(name) == 1 and archive.getinfo(name).file_size > 0 for name in files
+                )
+        for name in files:
+            path = directory / name
+            if any((directory / parent).is_symlink() for parent in Path(name).parents):
+                return False
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or not info.st_size:
+                return False
+        return True
+    except (OSError, ValueError, zipfile.BadZipFile):
+        return False
+
+
+def _verify_release(part, directory, pin, *, stackset=False, warn_packages=True):
     directory = str(setup_path(directory).resolve())
     try:
         manifest, template = artifacts.load_release(directory, pin)
@@ -324,6 +351,25 @@ def _verify_release(part, directory, pin, *, stackset=False):
         )
         if stackset:
             stackset_deploy.require_core_retention(template)
+        if warn_packages and any(
+            isinstance(resource, dict)
+            and resource.get("Type") == "AWS::Events::Rule"
+            and isinstance(resource.get("Properties"), dict)
+            and resource["Properties"].get("State")
+            == "ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS"
+            for resource in resources.values()
+        ):
+            print_wrapped(
+                "This Core release can process matching read-only CloudTrail events. "
+                "Higher event volume can increase AWS costs. Trail logging settings stay unchanged."
+            )
+        if warn_packages and not _has_package_files(Path(directory), packaged=True):
+            print_wrapped(
+                "Guided detection package setup may be unavailable. The embedded catalog "
+                "or package handler was not found in this Core release. "
+                "Choose a newer reviewed release for that step.",
+                color="33",
+            )
     return directory, pin, manifest["version"]
 
 
@@ -355,6 +401,7 @@ def _nearby_repository(part):
     checkout = Path(__file__).resolve().parents[2]
     if checkout.name == "opencdr-deploy" and (checkout / ".git").exists():
         roots.append(checkout.parent)
+    fallback = None
     for root in dict.fromkeys(roots):
         for name in names:
             directory = root / name
@@ -366,8 +413,10 @@ def _nearby_repository(part):
                 and (directory / "pyproject.toml").is_file()
                 and (part != "core" or _supports_core(directory))
             ):
-                return str(directory)
-    return None
+                if part != "core" or _has_package_files(directory):
+                    return str(directory)
+                fallback = fallback or str(directory)
+    return fallback
 
 
 def _download_build(part, target, component):
@@ -407,6 +456,13 @@ def _local_release(part, target, component, *, found=None):
         source = local_release.inspect_repository(part, repository)
         _save_choice("repository", source["repository"])
         print(f"Build {component} from Git commit {source['commit']} in {source['repository']}.")
+        if part == "core" and not _has_package_files(Path(source["repository"])):
+            print_wrapped(
+                "This checkout lacks the embedded detection catalog or package handler. "
+                "Guided detection package setup may be unavailable. "
+                "Use /back to choose another Core checkout.",
+                color="33",
+            )
         if source["dirty"]:
             print("The build includes the reviewed working-tree changes.")
         if additions := source.get("untracked_source"):
@@ -460,7 +516,8 @@ def _artifact_release(part, component):
         if guide.matches(guide.SHA, pin):
             break
         print("Enter the 64-character SHA-256 of release.json, or /back to go back.")
-    result = _verify_release(part, manifest.parent, pin)
+    # Core is checked again with the final StackSet context before selection.
+    result = _verify_release(part, manifest.parent, pin, warn_packages=False)
     _save_choice("artifact-pin", pin)
     return result
 
@@ -1508,9 +1565,11 @@ def _used_fleet(result, reference):
 
 
 def _after_core(result, registry_path=None, *, fleet_reference=None):
-    if result.get("setup") not in {"complete", "partial"}:
+    if result.get("setup") not in {"complete", "partial"} or not all(
+        result.get(key) for key in ("plan", "plan_sha256", "targets")
+    ):
         return result
-    from . import fleet_wizard, regional_install
+    from . import fleet_wizard, guided_packages, regional_install
     from .guided_collection import offer_collection
 
     reference = fleet_reference
@@ -1521,10 +1580,13 @@ def _after_core(result, registry_path=None, *, fleet_reference=None):
             reference = None
     installed = reference if _used_fleet(result, reference) else None
     offer_collection(result, installed)
+    if result["setup"] == "paused":
+        return result
     if registry_path and installed:
         print_wrapped(
             "Optional · run ocdr install connect to connect this Fleet to the Control Plane."
         )
+    guided_packages.offer(result)
     return result
 
 
@@ -1901,17 +1963,19 @@ def workflow(args, config):
         phase = completed_status(args, config, account, member)
         if phase:
             return phase, context, extras
-    print("Core activation is verified for the reviewed installations.")
+    print("Core detection feed access is verified for the reviewed installations.")
     if fleet:
         print("Fleet registrations are verified. Polling and enrollment have separate state.")
     extras.append("save a local operator connection")
+    # Regional children share the parent plan's package selection and approval.
+    final_step = None if hasattr(args, "approved_member_profiles") else PACKAGES_ACTION
     if reused and organization:
         if getattr(args, "skip_enrollment_handoff", False):
-            return None, {}, extras
+            return final_step, {}, extras
         intent = guide.companion(args.plan, "fleet", "enrollment-intent.json")
         if not intent.exists():
             return "export enrollment intent", {}, extras
-        return None, {"fleet_handoff": _existing_fleet_handoff(args, config)}, extras
+        return final_step, {"fleet_handoff": _existing_fleet_handoff(args, config)}, extras
     part = "fleet" if fleet and not reused else "core"
     if not guide.companion(args.plan, part, "connection.json").exists():
         return f"export {part.title()} connection", {}, extras
@@ -1919,8 +1983,8 @@ def workflow(args, config):
         intent = guide.companion(args.plan, "fleet", "enrollment-intent.json")
         if not intent.exists():
             return "export enrollment intent", {}, extras
-        return None, {"fleet_handoff": fleet_handoff(args, config)}, extras
-    return None, {}, extras
+        return final_step, {"fleet_handoff": fleet_handoff(args, config)}, extras
+    return final_step, {}, extras
 
 
 def infrastructure_step(args, config, step):
@@ -2111,7 +2175,11 @@ def resume(args, config, *, registry_path=None):
             selected = choose("Choose the next verified installation step", options)
             if selected == "exit":
                 break
-            if selected == "save a local operator connection":
+            if selected == PACKAGES_ACTION:
+                from . import guided_packages
+
+                guided_packages.resume(args, config=config)
+            elif selected == "save a local operator connection":
                 display(save_operator_connection(args, config, registry_path))
             elif selected != "refresh progress":
                 result = installation_step(args, config, selected, context)

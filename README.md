@@ -99,12 +99,15 @@ in AWS after uninstall and can incur charges.
 Review the application changes before typing `yes`. At an infrastructure approval,
 type `details` to inspect the exact plan or change set. After approval, the
 installer monitors AWS, waits for Core's safety window, and guides the
-historical scan, detection activation and read-only Fleet registration.
-The final report separates deployment, active detections, Fleet registration
-and detection collection. For a new, dedicated Fleet the wizard offers to
-turn on polling after registration. You can skip it and resume later.
-Future account enrollment stays separate. See the
-[guided walkthrough](docs/regional-installation.md).
+indexing of retained detections, feed activation and read-only Fleet
+registration. For a new, dedicated Fleet the wizard offers to turn on polling
+after registration.
+
+The last step is to [choose a detection package](docs/regional-installation.md#choose-a-detection-package)
+for the verified Core installations. Choose Essential (11 rules), Standard
+(20) or Extended visibility (26), or defer setup. The wizard shows how many
+rules can notify, preserves existing rules and reports storage and evaluator
+status separately. Keep your original plan and runtime ZIP to resume later.
 
 ### List or remove installations
 

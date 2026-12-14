@@ -43,6 +43,44 @@ def parameter_rows(values):
     return [{"ParameterKey": key, "ParameterValue": value} for key, value in values.items()]
 
 
+def home_template(pin=forwarding.LEGACY_FORWARDER):
+    # Derive the two portable home rules separately from the regional union.
+    # The independent processor digests in Deploy detect any mismatch with Core.
+    props = forwarding._template(pin)["Resources"]["ForwardingRule"]["Properties"]
+    trail = props["EventPattern"]
+    if pin == forwarding.FORWARDER:
+        findings = trail["$or"].pop(0)
+    else:
+        findings = {
+            "source": [trail["source"].pop(0)],
+            "detail-type": [trail["detail-type"].pop(0)],
+        }
+    processor = "opencdr-${Stage}-processor"
+    resources = {
+        "ProcessorLambdaFunction": {
+            "Type": "AWS::Lambda::Function",
+            "Properties": {"FunctionName": {"Fn::Sub": processor}},
+        }
+    }
+    for index, pattern in enumerate((findings, trail), 1):
+        name = f"{processor}-rule-{index}"
+        resources[f"Opencdrdevprocessorrule{index}EventBridgeRule"] = {
+            "Type": "AWS::Events::Rule",
+            "Properties": {
+                "Name": {"Fn::Sub": name},
+                "State": props["State"] if index == 2 else "ENABLED",
+                "EventPattern": pattern,
+                "Targets": [
+                    {
+                        "Arn": {"Fn::GetAtt": ["ProcessorLambdaFunction", "Arn"]},
+                        "Id": {"Fn::Sub": name + "-target"},
+                    }
+                ],
+            },
+        }
+    return {"Resources": resources, "Parameters": {}}
+
+
 @pytest.fixture
 def native(monkeypatch):
     scope = {
@@ -138,8 +176,8 @@ def native(monkeypatch):
         "HomeEventBusArn": BUS,
         "HomeForwarderRoleArn": ROLE,
     }
-    template = forwarding._template()
-    state = {"prepared": False, "applied": False}
+    template = forwarding._template(forwarding.LEGACY_FORWARDER)
+    state = {"prepared": False, "applied": False, "template": template}
 
     def describe_stack(StackName):
         assert StackName in {NAME, FORWARDER}
@@ -167,7 +205,7 @@ def native(monkeypatch):
         assert kwargs["ChangeSetType"] == "CREATE"
         assert kwargs["OnStackFailure"] == "ROLLBACK"
         assert kwargs["Parameters"] == parameter_rows(params)
-        assert json.loads(kwargs["TemplateBody"]) == template
+        assert json.loads(kwargs["TemplateBody"]) == state["template"]
         state["prepared"] = True
         return {}
 
@@ -196,7 +234,7 @@ def native(monkeypatch):
                         "ResourceType": item["Type"],
                     },
                 }
-                for key, item in template["Resources"].items()
+                for key, item in state["template"]["Resources"].items()
             ],
         }
 
@@ -229,6 +267,185 @@ def native(monkeypatch):
         ]
     }
     return scope, state, source, home, source_events, iam
+
+
+def reviewed_home(native, *, current):
+    target, state, source, home, events, _ = native
+    pin = forwarding.FORWARDER if current else forwarding.LEGACY_FORWARDER
+    template = home_template(pin)
+    home.get_template.return_value = {"TemplateBody": template}
+    target.update(home_stack_id=HOME, home_template_sha256=deployment_template.digest(template))
+    state["template"] = source.get_template.return_value["TemplateBody"] = forwarding._template(pin)
+    props = state["template"]["Resources"]["ForwardingRule"]["Properties"]
+    events.describe_rule.return_value.update(
+        State=props["State"], EventPattern=json.dumps(props["EventPattern"])
+    )
+    receiver = boto3.Session.return_value.client("events", region_name=HOME_REGION)
+    rules, targets = {}, {}
+    processor = f"arn:aws:lambda:{HOME_REGION}:{ACCOUNT}:function:opencdr-{STAGE}-processor"
+    for index in (1, 2):
+        row = template["Resources"][f"Opencdrdevprocessorrule{index}EventBridgeRule"]["Properties"]
+        name = f"opencdr-{STAGE}-processor-rule-{index}"
+        rules[name] = {
+            "Arn": f"arn:aws:events:{HOME_REGION}:{ACCOUNT}:rule/{name}",
+            "State": row["State"],
+            "EventPattern": json.dumps(row["EventPattern"]),
+        }
+        targets[name] = {"Targets": [{"Id": name + "-target", "Arn": processor}]}
+    receiver.describe_rule.side_effect = lambda Name, EventBusName: rules[Name]
+    receiver.list_targets_by_rule.side_effect = lambda Rule, EventBusName: targets[Rule]
+    return receiver, rules, targets
+
+
+@pytest.mark.parametrize("member", [False, True])
+def test_selected_management_events_require_exact_reviewed_receiver(native, tmp_path, member):
+    target, _, source, home, _, _ = native
+    receiver, _, _ = reviewed_home(native, current=True)
+    if member:
+        target["home_stack_id"] = STACKSET_HOME
+        home.describe_stacks.return_value["Stacks"][0].update(
+            StackName="StackSet-fleet-1", StackId=STACKSET_HOME
+        )
+    receipt = tmp_path / "region.json"
+    plan = forwarding.prepare(target, receipt)
+    assert plan["state"] == "ready-to-apply"
+    assert plan["review"]["home_core"]["template_sha256"] == target["home_template_sha256"]
+    assert plan["review"]["template_sha256"] == forwarding.FORWARDER
+    sent = json.loads(source.create_change_set.call_args.kwargs["TemplateBody"])
+    rule = sent["Resources"]["ForwardingRule"]["Properties"]
+    assert rule["State"] == "ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS"
+    pattern = rule["EventPattern"]
+    assert len(json.dumps(pattern, separators=(",", ":"))) <= 2048
+    assert len(json.dumps(pattern)) <= 2048
+    assert set(pattern) == {"$or"}
+    assert all(branch["source"] and branch["detail-type"] for branch in pattern["$or"])
+    assert not any(
+        item["Type"].startswith("AWS::CloudTrail::") for item in sent["Resources"].values()
+    )
+    home.get_template.assert_called_once_with(StackName=target["home_stack_id"])
+    assert receiver.describe_rule.call_count == receiver.list_targets_by_rule.call_count == 2
+    outcome = forwarding.apply(target, receipt, expected_review_sha256=plan["review_sha256"])
+    assert outcome["state"] == "verified" and outcome["event_delivery"] == "not-observed"
+    source.execute_change_set.assert_called_once()
+
+
+@pytest.mark.parametrize("drift", ["none", "bad-substitution", "unresolved-live"])
+def test_portable_cloudtrail_source_substitutions_only_in_home_template(native, tmp_path, drift):
+    target, _, source, home, _, _ = native
+    _, rules, _ = reviewed_home(native, current=True)
+    template = home.get_template.return_value["TemplateBody"]
+    props = template["Resources"]["Opencdrdevprocessorrule2EventBridgeRule"]["Properties"]
+    pattern = props["EventPattern"]
+    sources = [
+        branch["detail"]["eventSource"]
+        for branch in pattern["$or"]
+        if "eventSource" in branch.get("detail", {})
+    ]
+    assert len(sources) == 5
+    for row in sources:
+        row[0] = {"Fn::Sub": row[0].replace("amazonaws.com", "${AWS::URLSuffix}")}
+    assert deployment_template.digest(pattern) == forwarding.PORTABLE_TRAIL_PATTERN
+    if drift == "bad-substitution":
+        sources[0][0] = {"Fn::Sub": "other.${AWS::URLSuffix}"}
+    elif drift == "unresolved-live":
+        rules[f"opencdr-{STAGE}-processor-rule-2"]["EventPattern"] = json.dumps(pattern)
+    target["home_template_sha256"] = deployment_template.digest(template)
+    result = forwarding.prepare(target, tmp_path / "region.json")
+    if drift == "none":
+        assert result["state"] == "ready-to-apply"
+        assert result["review"]["template_sha256"] == forwarding.FORWARDER
+    else:
+        assert result["state"] == "unavailable"
+        source.create_change_set.assert_not_called()
+
+
+def test_legacy_plan_and_approval_unchanged_after_home_pin_check(native, tmp_path):
+    target, _, source, _, events, _ = native
+    receipt = tmp_path / "region.json"
+    original = {**target, "home_stack_id": HOME}
+    plan = forwarding.prepare(original, receipt)
+    assert plan["review"]["template_sha256"] == forwarding.LEGACY_FORWARDER
+    receiver, _, _ = reviewed_home(native, current=False)
+    assert forwarding.status(target, receipt) == plan
+    assert (
+        forwarding.apply(target, receipt, expected_review_sha256=plan["review_sha256"])["state"]
+        == "verified"
+    )
+    receiver.describe_rule.assert_not_called()
+    receiver.list_targets_by_rule.assert_not_called()
+    source.execute_change_set.assert_called_once()
+    events.describe_rule.return_value["State"] = forwarding.READ_MANAGEMENT
+    assert forwarding.status(target, receipt)["state"] == "unavailable"
+
+
+@pytest.mark.parametrize("current", [True, False])
+def test_receiver_version_change_never_reuses_original_approval(native, tmp_path, current):
+    target, _, source, *_ = native
+    reviewed_home(native, current=current)
+    receipt = tmp_path / "region.json"
+    plan = forwarding.prepare(target, receipt)
+    reviewed_home(native, current=not current)
+    result = forwarding.apply(target, receipt, expected_review_sha256=plan["review_sha256"])
+    assert result["state"] == "unavailable" and "plan changed" in result["detail"]
+    source.create_change_set.assert_called_once()
+    source.execute_change_set.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "drift",
+    ["template", "unreviewed", "permission", "state", "filter", "finding", "target", "page"],
+)
+def test_incompatible_home_fences_new_forwarding(native, tmp_path, drift):
+    target, _, source, home, _, _ = native
+    receiver, rules, targets = reviewed_home(native, current=True)
+    trail = f"opencdr-{STAGE}-processor-rule-2"
+    if drift in ("template", "unreviewed"):
+        template = home.get_template.return_value["TemplateBody"]
+        props = template["Resources"]["Opencdrdevprocessorrule2EventBridgeRule"]["Properties"]
+        props["State"] = "ENABLED"
+        if drift == "unreviewed":
+            target["home_template_sha256"] = deployment_template.digest(template)
+    elif drift == "permission":
+        receiver.describe_rule.side_effect = errors("AccessDenied", "DescribeRule")
+    elif drift == "state":
+        rules[trail]["State"] = "ENABLED"
+    elif drift == "filter":
+        rules[trail]["EventPattern"] = json.dumps({"source": ["aws.dynamodb"]})
+    elif drift == "finding":
+        rules[f"opencdr-{STAGE}-processor-rule-1"]["State"] = "DISABLED"
+    elif drift == "target":
+        targets[trail]["Targets"][0]["Arn"] += ":old"
+    else:
+        targets[trail]["NextToken"] = "unknown"
+    receipt = tmp_path / "region.json"
+    result = forwarding.prepare(target, receipt)
+    assert result["state"] == ("blocked" if drift == "permission" else "unavailable")
+    assert not receipt.exists()
+    source.create_change_set.assert_not_called()
+
+
+@pytest.mark.parametrize("drift", ["state", "filter", "template", "mixed"])
+def test_source_must_match_pinned_contract(native, tmp_path, drift):
+    target, state, source, _, events, _ = native
+    reviewed_home(native, current=True)
+    state["applied"] = True
+    live = events.describe_rule.return_value
+    if drift == "state":
+        live["State"] = "ENABLED"
+    elif drift == "filter":
+        live["EventPattern"] = json.dumps({"source": ["aws.dynamodb"]})
+    elif drift == "template":
+        source.get_template.return_value["TemplateBody"] = forwarding._template(
+            forwarding.LEGACY_FORWARDER
+        )
+    else:
+        # A changed live template and matching broad rule still cannot substitute for the bundle.
+        props = state["template"]["Resources"]["ForwardingRule"]["Properties"]
+        props["EventPattern"] = {"source": ["aws.dynamodb"]}
+        live["EventPattern"] = json.dumps(props["EventPattern"])
+    assert forwarding.status(target, tmp_path / "region.json")["state"] == "unavailable"
+    source.create_change_set.assert_not_called()
+    source.execute_change_set.assert_not_called()
 
 
 def test_forwarding_review_approval_and_observed_routing(tmp_path, native):
@@ -385,7 +602,7 @@ def test_regional_cli_continues_to_available_forwarder_after_blocked_source(
     endpoint = f"https://fixtureabc.execute-api.{HOME_REGION}.amazonaws.com/{STAGE}"
     outputs = home.describe_stacks.return_value["Stacks"][0]["Outputs"]
     outputs.extend(output_rows({"CoreApiUrl": endpoint}))
-    core_template = {"Resources": {}, "Parameters": {}}
+    core_template = home_template()
     runtime = "a" * 64
     home.get_template.return_value = {"TemplateBody": json.dumps(core_template)}
     monkeypatch.setattr(

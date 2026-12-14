@@ -9,7 +9,7 @@ from test_guided_install import ACCOUNT, REGION, disallow_session, pinned_releas
 
 from opencdr_deploy import guided_execution as execution
 from opencdr_deploy import guided_install as guide
-from opencdr_deploy import guided_members, guided_organization
+from opencdr_deploy import guided_members, guided_organization, guided_packages, regional_wizard
 from opencdr_deploy import guided_wizard as wizard
 from opencdr_deploy import regional_install as regional
 from opencdr_deploy.fleet_api import FleetManagerError
@@ -123,9 +123,124 @@ def test_guided_flow_waits_and_bounds_one_job_then_resumes_without_replaying(
     ]
     assert len(approvals) == 2
     out = capsys.readouterr().out
-    assert "16:00 remaining" in out and "Core installation complete" in out
+    assert "16:00 remaining" in out and "Core infrastructure verified" in out
+    assert "Verified Core detection feeds · 1 of 1 planned" in out
+    assert "Core detections active" not in out and "Core installation complete" not in out
     assert "Choose a reviewed regional step" not in out
     assert "cloud_writes" not in out and "{" not in out
+
+
+@pytest.mark.parametrize("choice", ["core", "resume-core"])
+def test_independent_core_ends_with_one_package_offer(approved, monkeypatch, choice):
+    registry = approved.plan.parent / "registry.json"
+    result = {
+        "setup": "complete",
+        "plan": str(approved.plan),
+        "plan_sha256": approved.plan_sha256,
+        "targets": [{"account_id": ACCOUNT, "region": REGION, "collection": "not used"}],
+    }
+    start = Mock(return_value=result)
+    monkeypatch.setattr(regional_wizard, "start", start)
+    monkeypatch.setattr(wizard, "_welcome", lambda _: choice)
+    offer = Mock(side_effect=lambda summary: summary.update(setup="partial"))
+    monkeypatch.setattr(guided_packages, "offer", offer)
+
+    assert wizard.start(registry)["setup"] == "partial"
+    start.assert_called_once_with(
+        registry, None, core_only=True, resume_saved=choice == "resume-core"
+    )
+    offer.assert_called_once_with(result)
+
+
+def test_fleet_to_core_preserves_package_pause_without_reopening_fleet_menu(approved, monkeypatch):
+    fleet = {"deployment_verified": True, "plan": "fleet.json", "plan_sha256": "a" * 64}
+    summary = {
+        "setup": "complete",
+        "plan": str(approved.plan),
+        "plan_sha256": approved.plan_sha256,
+        "targets": [{"account_id": ACCOUNT, "region": REGION, "collection": "verified"}],
+    }
+    menu = Mock(side_effect=["core"])
+    monkeypatch.setattr(wizard, "choose", menu)
+    monkeypatch.setattr(wizard, "_used_fleet", lambda *_: True)
+    monkeypatch.setattr(regional_wizard, "start", Mock(return_value=summary))
+    offer = Mock(side_effect=lambda result: result.update(setup="paused"))
+    monkeypatch.setattr(guided_packages, "offer", offer)
+    result = wizard.offer_core(approved.plan.parent / "registry.json", fleet)
+    assert result["setup"] == "paused" and result["core"] is summary
+    offer.assert_called_once_with(summary)
+    menu.assert_called_once()
+
+
+def test_core_pause_and_legacy_handoffs_never_prompt_for_packages(monkeypatch):
+    offer = Mock()
+    monkeypatch.setattr(guided_packages, "offer", offer)
+    for result in (
+        {"setup": "complete", "plan": "old", "plan_sha256": "a" * 64},
+        {"setup": "partial", "targets": [{}]},
+        {"setup": "paused", "plan": "saved", "plan_sha256": "b" * 64, "targets": [{}]},
+    ):
+        assert wizard._after_core(result) is result
+    offer.assert_not_called()
+
+
+def test_manual_regional_resume_has_one_parent_action_and_read_only_status(approved, monkeypatch):
+    _, plan = regional.open_parent(approved)
+    child, config = regional.receipt_for(approved, plan, plan["cohorts"][0], create=True)
+    guide.private_write(
+        guide.companion(child.plan, "member", f"{ACCOUNT}.backfill-receipt.json"), {"job_id": "job"}
+    )
+    guide.private_write(guide.companion(child.plan, "core", "connection.json"), {})
+    monkeypatch.setattr(
+        guide, "status", lambda *_: {"parts": {"core": {"deployment_verified": True}}}
+    )
+    monkeypatch.setattr(wizard, "completed_status", lambda *_: None)
+    assert wizard.workflow(child, config)[0] is None
+
+    resume = Mock()
+    monkeypatch.setattr(guided_packages, "resume", resume)
+    approved.guided = False
+    approved.install_command = "status"
+    approved.output = None
+    assert regional.run_parent(approved, None) == 0
+    resume.assert_not_called()
+    approved.install_command = "resume"
+    choices = iter(["Check status", wizard.PACKAGES_ACTION, "Exit"])
+
+    def choose(_, options):
+        assert options.count(wizard.PACKAGES_ACTION) == 1
+        return next(choices)
+
+    monkeypatch.setattr(wizard, "choose", choose)
+    assert regional.run_parent(approved, None) == 0
+    resume.assert_called_once_with(approved, regional_plan=plan)
+
+
+def test_flat_resume_offers_packages_after_feed_and_handoff(approved, monkeypatch):
+    config = standalone(approved.plan.parent)
+    path = approved.plan.parent / "flat.json"
+    args = Namespace(plan=path, plan_sha256=guide.plan(config, path)["plan_sha256"])
+    monkeypatch.setattr(
+        guide, "status", lambda *_: {"parts": {"core": {"deployment_verified": True}}}
+    )
+    guide.private_write(
+        guide.companion(path, "member", f"{ACCOUNT}.backfill-receipt.json"), {"job_id": "job"}
+    )
+    assert wizard.workflow(args, config)[0] == "prepare activation"
+    monkeypatch.setattr(wizard, "completed_status", lambda *_: None)
+    assert wizard.workflow(args, config)[0] == "export Core connection"
+    guide.private_write(guide.companion(path, "core", "connection.json"), {})
+    resume = Mock()
+    monkeypatch.setattr(guided_packages, "resume", resume)
+    choices = iter([wizard.PACKAGES_ACTION, "exit"])
+
+    def choose(_, options):
+        assert options.count(wizard.PACKAGES_ACTION) == 1
+        return next(choices)
+
+    monkeypatch.setattr(wizard, "choose", choose)
+    wizard.resume(args, config)
+    resume.assert_called_once_with(args, config=config)
 
 
 def test_timeout_rechecks_original_operation_and_never_reapplies(approved, monkeypatch):
@@ -289,7 +404,11 @@ def test_guided_organization_continues_other_members_and_separates_collection(
     assert "Core installation needs attention" in out
     assert "{" not in out and "registration_revision" not in out
     assert "Review SHA-256" not in out
-    assert "Core installation complete" not in out
+    assert "Core infrastructure verified" not in out
+    offer = Mock()
+    monkeypatch.setattr(guided_packages, "offer", offer)
+    wizard._after_core(summary)
+    offer.assert_called_once_with(summary)
 
 
 @pytest.fixture
@@ -480,7 +599,7 @@ def test_excluded_regions_are_not_reported_as_installed(approved, monkeypatch, c
     message = capsys.readouterr().out
     assert "Excluded · 111111111111 · us-west-2" in message
     assert "separate plan" in message
-    assert "Core installation complete" not in message
+    assert "Core infrastructure verified" not in message
     assert "registration not used" not in message
 
 

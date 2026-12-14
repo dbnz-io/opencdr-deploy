@@ -258,7 +258,7 @@ def _member(args, config, row):
         if row["detection"] != "active" and step not in {"prepare activation", "apply activation"}:
             # completed_status requires a new authenticated feed read after activation.
             row["detection"] = "active"
-            wizard.print_wrapped("✓ Core detections active", color="32")
+            wizard.print_wrapped("✓ Core detection feed verified", color="32")
         if step is None:
             break
         guide.require(
@@ -324,20 +324,20 @@ def _table(plan):
 def _summary(data):
     ready = data["setup"] == "complete"
     title = {
-        "complete": "Core installation complete",
+        "complete": "Core infrastructure verified",
         "paused": "Core installation paused",
         "partial": "Core installation needs attention",
     }[data["setup"]]
     wizard.heading(title)
     active = sum(row["detection"] == "active" for row in data["targets"])
     wizard.print_wrapped(
-        f"Active Core agents · {active} of {len(data['targets'])} planned",
+        f"Verified Core detection feeds · {active} of {len(data['targets'])} planned",
         color="32" if ready else "33",
     )
     for row in data["targets"]:
         wizard.print_wrapped(f"{row['account_id']} · {row['region']}", color="36")
         wizard.print_wrapped(
-            f"Deployment {row['deployment']} · Detections {row['detection']}", indent="    "
+            f"Deployment {row['deployment']} · Detection feed {row['detection']}", indent="    "
         )
         if row["fleet_registration"] != "not used":
             wizard.print_wrapped(
