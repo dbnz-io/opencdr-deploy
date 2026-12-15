@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import zipfile
 from pathlib import Path
 
 import boto3
@@ -368,6 +369,24 @@ def _remove_packaging_bucket(path):
     path.write_text(json.dumps(template))
 
 
+def _verify_core_package_files(runtime, expected):
+    """The stable Core build must ship the reviewed catalog and management handler."""
+    try:
+        with zipfile.ZipFile(runtime) as archive:
+            names = archive.namelist()
+            for name, content in expected.items():
+                if (
+                    names.count(name) != 1
+                    or archive.getinfo(name).file_size != len(content)
+                    or archive.read(name) != content
+                ):
+                    raise FleetManagerError(
+                        f"Core runtime does not match the reviewed detection package file: {name}"
+                    )
+    except zipfile.BadZipFile:
+        raise FleetManagerError("Cannot verify the Core detection package files") from None
+
+
 def _private_cache(path):
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     entry = path.lstat()
@@ -421,6 +440,15 @@ def build_local_release(
                 or review["project_version"] != release_version
             ):
                 raise FleetManagerError("A stable build requires an exact clean release snapshot.")
+            package_files = {}
+            if release_version and part == "core":
+                from .detection_packages import ASSET
+
+                # Capture these before any commands run inside the build directory.
+                package_files = {
+                    path: (source / path).read_bytes()
+                    for path in (ASSET, "src/handlers/detection_packages.py")
+                }
             _verify_account(profile, account_id, region)
             version = release_version or review["version"]
             # The exporter substitutes the build stage throughout the template.
@@ -449,6 +477,15 @@ def build_local_release(
             )
             pin = result["sha256"]
             _, portable = load_release(release, pin)
+            if package_files:
+                from .core_console_observer import verify_native_observer
+
+                # load_release has already checked the feed guard against this runtime.
+                feed = portable["Resources"].get("DetectionFeedTable", {})
+                if feed.get("Type") != "AWS::DynamoDB::Table":
+                    raise FleetManagerError("The Core release lacks detection activation.")
+                verify_native_observer(portable)
+                _verify_core_package_files(release / "runtime.zip", package_files)
             if release_version and part == "fleet":
                 outputs = portable.get("Outputs", {})
                 if not all(role in outputs for role in FLEET_READ_ROLES):

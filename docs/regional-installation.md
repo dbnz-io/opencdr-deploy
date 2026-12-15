@@ -186,10 +186,12 @@ Otherwise the installer checks stable GitHub releases for the component.
 
 Source builds use the repository build tools, Serverless credentials and
 the selected AWS profile. Core also uses Docker for Linux dependencies.
-Core v1.3.0 lacks guided detection activation and the IAM observer.
-For internal testing, select **Review local Core** and verify that the source
-is `opencdr-internal` on `main`. Build a fresh package containing the catalog
-and management routes. Previously built ZIP files keep their original contents.
+For a fresh Core install, select **Latest release · v1.3.1**. The wizard
+downloads the reviewed [public Core source](https://github.com/dbnz-io/opencdr/releases/tag/v1.3.1)
+and builds it with detection activation, the IAM observer and all three
+detection packages. You can choose a package at the end of setup.
+Core v1.3.0 and earlier lack the required guided installation features.
+Resuming a saved plan keeps its original verified package.
 Fleet v0.2.0 supports the [separate workspace connection](#connect-a-workspace-later)
 when the installer verifies its IAM observer API. StackSet operation reporting
 requires a compatible newer build.

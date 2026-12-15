@@ -11,8 +11,7 @@ from .fleet_api import FleetManagerError
 from .guided_install import part_scope
 from .guided_release_index import PRODUCTS
 
-# Review both the public commit and inspect_repository's clean build snapshot.
-# Core can be added once its public source supports the guided installation contract.
+# Untagged development revisions only. Stable releases use the reviewed tag list below.
 _PINS = {
     "fleet": (
         "d76013b463357f8402947e514c4c4e7bbccf00a1",
@@ -36,26 +35,31 @@ class _Tag:
     warning: str = ""
 
 
-# Reviewed from the exact public tag objects. A published tag can be visible
-# without being eligible to build; only compatible entries carry a build pin.
+_LEGACY_CORE = {
+    "v1.3.0": "d5731178379c4bf2ba6054951a3a48449a4ce9c6",
+    "v1.2.2": "3a6bd26789bd9480482843b3de79e244eac9a8b1",
+    "v1.2.1": "af293908fd981a8b76e04196d307fc7e7374cb78",
+    "v1.2.0": "903c5942c5c038d66127e70df2a95ebd0668e011",
+    "v1.1.3": "b48a1199b2f4ff0077e0ebe18405a3612653da56",
+    "v1.1.2": "46eacb42e8a850cea2e5cc945380b39832700c6a",
+    "v1.1.1": "fb24d0efbfce3265f6247974b788f2f8ac4d45dc",
+    "v1.1.0": "80d4d9efdd9d253093f35cfa078f7bb596bc676d",
+    "v1.0.6": "c62de0b2f092efc77a4bdd31d0bde94739e7c30e",
+    "v1.0.5": "05f9a91b3bd4ee5a10f9bd8bf0108b1f3c1b305f",
+    "v1.0.4": "852275d3c586653c1cf1f10b6bb239e301f77fba",
+    "v1.0.1": "13cc2edd88f62f917a4bfc2148c5da27c956af27",
+    "v1.0.0": "378697657dfca1537bd224488b63db6caaf87332",
+}
+
+# Review both the public commit and inspect_repository's clean build snapshot.
+# Keep incompatible tags visible for diagnostics without authorizing a build.
 _TAGS = {
     "core": {
-        tag: _Tag(commit, blocked=_CORE_BLOCK)
-        for tag, commit in {
-            "v1.3.0": "d5731178379c4bf2ba6054951a3a48449a4ce9c6",
-            "v1.2.2": "3a6bd26789bd9480482843b3de79e244eac9a8b1",
-            "v1.2.1": "af293908fd981a8b76e04196d307fc7e7374cb78",
-            "v1.2.0": "903c5942c5c038d66127e70df2a95ebd0668e011",
-            "v1.1.3": "b48a1199b2f4ff0077e0ebe18405a3612653da56",
-            "v1.1.2": "46eacb42e8a850cea2e5cc945380b39832700c6a",
-            "v1.1.1": "fb24d0efbfce3265f6247974b788f2f8ac4d45dc",
-            "v1.1.0": "80d4d9efdd9d253093f35cfa078f7bb596bc676d",
-            "v1.0.6": "c62de0b2f092efc77a4bdd31d0bde94739e7c30e",
-            "v1.0.5": "05f9a91b3bd4ee5a10f9bd8bf0108b1f3c1b305f",
-            "v1.0.4": "852275d3c586653c1cf1f10b6bb239e301f77fba",
-            "v1.0.1": "13cc2edd88f62f917a4bfc2148c5da27c956af27",
-            "v1.0.0": "378697657dfca1537bd224488b63db6caaf87332",
-        }.items()
+        "v1.3.1": _Tag(
+            "82e8db7676f92862a8d938c66e21939a2eb9f879",
+            "931801f59ac6bcb4fb94096d312efd7ed2e0fd6be7208017cc6080ab9aa825bc",
+        ),
+        **{tag: _Tag(commit, blocked=_CORE_BLOCK) for tag, commit in _LEGACY_CORE.items()},
     },
     "fleet": {
         "v0.2.0": _Tag(

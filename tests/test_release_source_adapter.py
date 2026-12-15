@@ -2,6 +2,7 @@ import json
 import zipfile
 
 import pytest
+from test_core_console_observer import template as template
 
 from opencdr_deploy import component_source, local_release
 from opencdr_deploy.artifacts import load_release
@@ -9,7 +10,10 @@ from opencdr_deploy.fleet_api import FleetManagerError
 
 FLEET_TAG = "v0.2.0"
 FLEET_COMMIT = "371999f5217bebcc656f596ac614da845b289608"
-CORE_COMMIT = "d5731178379c4bf2ba6054951a3a48449a4ce9c6"
+CORE_TAG = "v1.3.1"
+CORE_COMMIT = "82e8db7676f92862a8d938c66e21939a2eb9f879"
+CORE_SNAPSHOT = "931801f59ac6bcb4fb94096d312efd7ed2e0fd6be7208017cc6080ab9aa825bc"
+LEGACY_CORE_COMMIT = "d5731178379c4bf2ba6054951a3a48449a4ce9c6"
 SNAPSHOT = "e6d639f733145141612972f784af4ac0036ce687258a71eb4aa3280c5125caf5"
 TARGET = {
     "profile": "fixture",
@@ -36,7 +40,7 @@ def package(monkeypatch):
 
     def build(part, root, **kwargs):
         builds.append((part, root, kwargs))
-        return "verified-directory", "a" * 64, "0.2.0"
+        return "verified-directory", "a" * 64, kwargs["release_version"]
 
     monkeypatch.setattr(component_source, "_git", git)
     monkeypatch.setattr(local_release, "inspect_repository", lambda *_: source)
@@ -53,16 +57,28 @@ def test_catalogue_displays_reviewed_compatibility_and_preserves_pins():
     fleet[FLEET_TAG]["commit"] = "different"
     assert component_source.tagged_releases("fleet")[FLEET_TAG]["commit"] == FLEET_COMMIT
     core = component_source.tagged_releases("core")
-    assert list(core)[:2] == ["v1.3.0", "v1.2.2"]
-    assert all(row["blocked"] for row in core.values())
+    assert list(core)[:3] == [CORE_TAG, "v1.3.0", "v1.2.2"]
+    assert core[CORE_TAG] == {"commit": CORE_COMMIT, "blocked": "", "warning": ""}
+    assert all(row["blocked"] for tag, row in core.items() if tag != CORE_TAG)
 
 
-def test_stable_build_fetches_only_exact_ref_and_passes_stable_version(package):
-    requests, builds, _, _ = package
-    assert component_source.build_tag("fleet", TARGET, FLEET_TAG, FLEET_COMMIT) == (
+@pytest.mark.parametrize(
+    ("part", "project", "tag", "commit", "snapshot"),
+    [
+        ("core", "opencdr", CORE_TAG, CORE_COMMIT, CORE_SNAPSHOT),
+        ("fleet", "opencdr-fleet-manager", FLEET_TAG, FLEET_COMMIT, SNAPSHOT),
+    ],
+)
+def test_stable_build_fetches_only_exact_ref_and_passes_stable_version(
+    package, part, project, tag, commit, snapshot
+):
+    requests, builds, source, remote = package
+    remote["commit"] = commit
+    source.update(commit=commit, snapshot_sha256=snapshot, project_version=tag[1:])
+    assert component_source.build_tag(part, TARGET, tag, commit) == (
         "verified-directory",
         "a" * 64,
-        "0.2.0",
+        tag[1:],
     )
     root = requests[0][0]
     assert requests[1:] == [
@@ -73,18 +89,18 @@ def test_stable_build_fetches_only_exact_ref_and_passes_stable_version(package):
                 "--depth=1",
                 "--no-tags",
                 "--no-recurse-submodules",
-                "https://github.com/dbnz-io/opencdr-fleet-manager.git",
-                "refs/tags/v0.2.0",
+                f"https://github.com/dbnz-io/{project}.git",
+                f"refs/tags/{tag}",
             ),
         ),
         (root, ("rev-parse", "--verify", "FETCH_HEAD^{commit}")),
-        (root, ("checkout", "--quiet", "--detach", FLEET_COMMIT, "--")),
+        (root, ("checkout", "--quiet", "--detach", commit, "--")),
     ]
     assert builds == [
         (
-            "fleet",
+            part,
             root,
-            {**TARGET, "expected_snapshot_sha256": SNAPSHOT, "release_version": "0.2.0"},
+            {**TARGET, "expected_snapshot_sha256": snapshot, "release_version": tag[1:]},
         )
     ]
     assert not root.exists()
@@ -93,7 +109,8 @@ def test_stable_build_fetches_only_exact_ref_and_passes_stable_version(package):
 @pytest.mark.parametrize(
     ("part", "tag", "commit"),
     [
-        ("core", "v1.3.0", CORE_COMMIT),
+        ("core", "v1.3.0", LEGACY_CORE_COMMIT),
+        ("core", CORE_TAG, LEGACY_CORE_COMMIT),
         ("fleet", "v0.1.0", "c00ada54d69b137e84a83a73810729aee92ea221"),
         ("fleet", "v99.0.0", FLEET_COMMIT),
         ("fleet", "refs/heads/main", FLEET_COMMIT),
@@ -183,3 +200,77 @@ def test_portable_manifest_preserves_stable_source_version(tmp_path, monkeypatch
             expected_snapshot_sha256=SNAPSHOT,
             release_version="0.2.0",
         )
+
+
+@pytest.mark.parametrize(
+    ("issue", "error"),
+    [
+        ("missing-catalog", "detection package file"),
+        ("changed-handler", "detection package file"),
+        ("no-observer", "native IAM observer"),
+        ("no-activation", "detection activation"),
+        ("no-guard", "guard bound"),
+        ("complete", None),
+    ],
+)
+def test_stable_core_checks_exported_runtime_before_caching(
+    tmp_path, monkeypatch, template, issue, error
+):
+    from opencdr_deploy.detection_packages import ASSET
+
+    handler = "src/handlers/detection_packages.py"
+    reviewed = {ASSET: b'{"profiles":[]}', handler: b"# reviewed handler"}
+    cache = tmp_path / "cache"
+
+    def snapshot(part, repository, destination):
+        for name, data in reviewed.items():
+            path = destination / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        return dict(
+            snapshot_sha256=CORE_SNAPSHOT, dirty=False, project_version="1.3.1", product="opencdr"
+        )
+
+    def package(part, root, *, version, **scope):
+        assert part == "core" and scope == TARGET and version == "1.3.1"
+        resources = template["Resources"]
+        props = resources["ManagementObserverLambdaFunction"]["Properties"]
+        props["Code"] = {"S3Bucket": "build", "S3Key": "source.zip"}
+        if issue != "no-guard":
+            props["Environment"]["Variables"]["DETECTION_ACTIVATION_REQUIRED"] = "true"
+        if issue != "no-activation":
+            resources["DetectionFeedTable"] = {"Type": "AWS::DynamoDB::Table"}
+        if issue == "no-observer":
+            del resources["ApiGatewayMethodManagementObserverProxyVarGet"]
+        compiled, runtime = root / "template.json", root / "runtime.zip"
+        compiled.write_text(json.dumps(template))
+        if issue == "changed-handler":
+            (root / handler).write_bytes(b"# modified handler")
+        with zipfile.ZipFile(runtime, "w") as archive:
+            for name in reviewed:
+                if name == ASSET and issue == "missing-catalog":
+                    continue
+                archive.write(root / name, name)
+        return compiled, runtime
+
+    monkeypatch.setattr(local_release, "_snapshot", snapshot)
+    monkeypatch.setattr(local_release, "_verify_account", lambda *_: None)
+    monkeypatch.setattr(local_release, "_package", package)
+
+    def build():
+        return local_release.build_local_release(
+            "core",
+            tmp_path,
+            **TARGET,
+            cache_root=cache,
+            expected_snapshot_sha256=CORE_SNAPSHOT,
+            release_version="1.3.1",
+        )
+
+    if error:
+        with pytest.raises(FleetManagerError, match=error):
+            build()
+        assert not list(cache.iterdir())
+    else:
+        path, pin, version = build()
+        assert load_release(path, pin)[0]["version"] == version == "1.3.1"

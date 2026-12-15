@@ -28,7 +28,7 @@ class SourceError(RuntimeError):
 
 def validate_version(version: str) -> str:
     if not VERSION_RE.fullmatch(version):
-        raise SourceError("Core versions must be immutable tags such as v1.2.1")
+        raise SourceError("Core versions must be immutable tags such as v1.3.1")
     return version
 
 

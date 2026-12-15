@@ -98,9 +98,9 @@ for Organization StackSets because it allows storage deletion.
 
 The candidate build workflow requires the `release-build` GitHub environment,
 `OPENCDR_RELEASE_BUILD_ROLE_ARN` variable and Serverless license secret. It uploads
-review artifacts without publishing a public release. The IAM-capable Core must
-first pass the existing internal-to-public promotion process; older public Core
-tags do not become compatible merely by upgrading this CLI.
+review artifacts without publishing a public release. Core v1.3.1 supports
+[guided source builds](regional-installation.md#choose-a-version). The
+prebuilt path separately requires verified deployment assets.
 
 ### Prepare component assets for the pip release
 

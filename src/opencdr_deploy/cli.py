@@ -1406,7 +1406,7 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("name")
     source = add.add_mutually_exclusive_group()
     source.add_argument("--repository", help="existing local Core checkout")
-    source.add_argument("--core-version", help="managed immutable Core tag, e.g. v1.2.1")
+    source.add_argument("--core-version", help="managed immutable Core tag, e.g. v1.3.1")
     add.add_argument("--core-repository-url", default=DEFAULT_CORE_REPOSITORY)
     add.add_argument("--source-root", default=str(DEFAULT_SOURCE_ROOT))
     add.add_argument("--stage", required=True)

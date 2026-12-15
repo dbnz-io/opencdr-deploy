@@ -71,6 +71,34 @@ def test_invalid_discovery_stays_offline(monkeypatch, payload):
     assert releases.published("core") is None
 
 
+@pytest.mark.parametrize(
+    ("published", "label"),
+    [
+        (["v1.3.1", "v1.3.0"], "Latest release"),
+        (["v1.4.0", "v1.3.1", "v1.3.0"], "Latest compatible release"),
+        (None, "Latest listed release"),
+    ],
+)
+@pytest.mark.parametrize("stackset", [False, True])
+def test_core_defaults_to_pinned_public_tag(clean, monkeypatch, capsys, published, label, stackset):
+    if published is not None:
+        serve(monkeypatch, json.dumps([row(tag) for tag in published]).encode())
+    monkeypatch.setattr(wizard, "_nearby_repository", lambda *_: pytest.fail("Local discovery"))
+    monkeypatch.setattr("builtins.input", lambda _: "")
+    result = ("verified", "c" * 64, "1.3.1")
+    build, verify = Mock(return_value=result), Mock(return_value=result)
+    monkeypatch.setattr(component_source, "build_tag", build)
+    monkeypatch.setattr(wizard, "_verify_release", verify)
+    with Draft.open(clean / "registry") as draft, wizard.recording(draft):
+        assert wizard.release("core", TARGET, stackset=stackset) == result[:2]
+        assert wizard.saved_answer("release-source") == "v1.3.1"
+    build.assert_called_once_with(
+        "core", TARGET, "v1.3.1", "82e8db7676f92862a8d938c66e21939a2eb9f879"
+    )
+    verify.assert_called_once_with("core", *result[:2], **({"stackset": True} if stackset else {}))
+    assert f"{label} · v1.3.1" in " ".join(capsys.readouterr().out.split())
+
+
 def test_unknown_release_never_grants_build_permission(clean, monkeypatch, capsys):
     monkeypatch.setattr(releases, "published", lambda _: ["v19.0.0", "v1.3.0"])
     monkeypatch.setattr(component_source, "build_tag", lambda *_: pytest.fail("Unverified source"))

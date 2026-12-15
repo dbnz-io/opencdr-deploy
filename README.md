@@ -7,10 +7,9 @@ computer. It also installs and operates optional
 in security accounts. Each installation can use a different Core checkout/version, AWS
 profile or account, region, stage, and feature set.
 
-For a new multi-account Core deployment in one AWS Organization, use the
-[reviewed StackSet workflow](docs/stacksets-deployments.md). The single-account
-release path and an explicit `apply --deploy --per-account` remain available
-for independent installations.
+For Core v1.3.1, run `ocdr install core` for a single account or an AWS
+Organization. Multi-account installs use the
+[reviewed StackSet workflow](docs/stacksets-deployments.md).
 
 Use the [draft implementation guidelines](docs/stacksets-implementation-guidelines.md)
 for the initial AWS permissions, manual or GitHub rollout, member activation and
@@ -85,12 +84,13 @@ Regions and eligible Organization targets. It checks for a verified package
 before setting up deployment storage. With an approved signed catalogue or
 pinned official package it selects the matching component automatically.
 You can configure [`OCDR_RELEASE_INDEX_URL`](docs/manual-installation.md) once
-for your organization's signed index. Otherwise, select **Latest release**,
-**Choose another version** or **Build from a local checkout**. The wizard
-checks GitHub versions against the installer’s reviewed releases. A version
-without the required deployment features is unavailable. If no Core tag is
-compatible, **Review local Core** lets you inspect a detected checkout and
-approve a fresh build.
+for your organization's signed index. Otherwise, a new Core setup defaults
+to **Latest release · v1.3.1**. Press Enter to download the verified public
+source and build it with Serverless, Docker and Python 3.12. The wizard
+offers **Choose another version** when other compatible tags are available
+and **Build from a local checkout** for patches. Saved plans keep their
+verified package. If no Core tag is compatible, **Review local Core** lets
+you inspect a detected checkout and approve a fresh build.
 
 After installation access is authorized, OpenCDR automatically sets up or
 reuses private regional S3 storage for deployment packages. The bucket stays
@@ -394,7 +394,10 @@ python3 -m venv .venv
 python -m pip install -e '.[dev]'
 ```
 
-## Install Core and register installations
+## Register Core source locally
+
+Use `ocdr install core` to deploy Core v1.3.1. The registry commands below
+manage source checkouts. They do not run the required activation steps.
 
 The registry defaults to `~/.config/opencdr/deployments.json`, is mode `0600`,
 and contains no credentials. Override its location with `--registry` or
@@ -406,7 +409,7 @@ version:
 
 ```bash
 ocdr installations add customer-production \
-  --core-version v1.2.1 \
+  --core-version v1.3.1 \
   --stage prod \
   --region eu-west-1 \
   --aws-profile customer-production \
@@ -416,10 +419,6 @@ ocdr installations add customer-production \
   --xray true
 
 ocdr installations versions customer-production
-# Upgrade or roll back by selecting another published tag.
-ocdr installations upgrade customer-production \
-  --core-version v1.2.0 \
-  --prepare
 
 # Local checkouts remain supported for development and forks.
 ocdr installations add customer-staging \
@@ -436,7 +435,7 @@ ocdr installations show customer-production
 Managed releases default to `https://github.com/dbnz-io/opencdr.git` and
 `~/.local/share/opencdr-deploy/core`. Override those with
 `--core-repository-url` and `--source-root`. Only version-shaped immutable tags
-such as `v1.2.1` are accepted. Old versions are retained, so rollback means
+such as `v1.3.1` are accepted. Old versions are retained, so rollback means
 running `installations upgrade` with the previous tag. Removing a registry
 entry does not delete managed source or AWS resources.
 
@@ -454,7 +453,7 @@ declared in one TOML file. Start from
 version = 1
 
 [defaults]
-core_version = "v1.2.1"
+core_version = "v1.3.1"
 region = "us-east-1"
 
 [defaults.features]
@@ -478,7 +477,7 @@ expected_account_id = "222222222222"
 archive = false
 ```
 
-Reconcile all entries, or select one:
+Register all entries, or add `--select customer-a-production` for one account.
 
 ```bash
 # Validate and show intended source operations without writing state.
@@ -486,13 +485,6 @@ ocdr apply --file fleet.toml --dry-run
 
 # Download Core versions and update the local registry.
 ocdr apply --file fleet.toml
-
-# Explicit exception: deploy independent stacks, for example across customer organizations.
-ocdr apply --file fleet.toml --prepare --deploy --per-account
-
-ocdr apply --file fleet.toml \
-  --select customer-a-production \
-  --prepare --deploy
 ```
 
 `[features]` provides typed values for `archive`, `xray`, and
@@ -500,18 +492,22 @@ ocdr apply --file fleet.toml \
 `[parameters]`. Do not put credentials or API keys in the file; secret-shaped
 parameter names are rejected.
 
-`apply --deploy` requires a 12-digit `expected_account_id` for each selected
-deployment. The CLI checks the configured profile with STS before packaging and
+For Core v1.3.1, use `ocdr install core` and choose one account or an AWS
+Organization. Core requires a guarded deployment with detection activation.
+The legacy `apply --deploy` and `deploy` commands reject these packages.
+
+For legacy releases, `apply --deploy` requires a 12-digit
+`expected_account_id` for each selected deployment. The CLI checks the configured profile with STS before packaging and
 deploying. Local registration and dry runs can omit the ID. With
 `--continue-on-error`, the CLI reports unpinned targets as failures and attempts
 the remaining targets. For independent stacks, a later failure does not roll back
 targets that already succeeded. Use the reviewed StackSet path to deploy a
 new fleet within one AWS Organization.
 
-## Install dependencies and deploy
+## Install dependencies and deploy legacy sources
 
 ```bash
-DEPLOY=(ocdr --deployment customer-production)
+DEPLOY=(ocdr --deployment existing-legacy-installation)
 
 "${DEPLOY[@]}" doctor
 "${DEPLOY[@]}" prepare
