@@ -496,8 +496,8 @@ further action. Keep the plan and its receipts.
 The guided installer skips package setup for agents awaiting registration.
 It checks for previously stored packages on resume. The final summary
 reports registration, collection and package status separately. After
-registration, sync the connected Fleet in the Control Plane to refresh
-the account list.
+registration, [sync the connected Fleet in the Control Plane](#sync-accounts-in-the-control-plane)
+to refresh the account list.
 
 ## Get agent.json from an existing Core
 
@@ -521,9 +521,7 @@ also run `ocdr install` and choose **Connect an existing Core to Fleet Manager**
    leaves writes and triage disabled. A matching registration needs no new
    submission. If the result is uncertain, rerun the wizard with the same
    registry and Fleet to check the original attempt.
-5. In the Control Plane, go to **Fleet → Setup → Sync accounts**.
-   Open the full setup guide if needed. Registration and detection collection
-   have separate checks.
+5. Once Fleet confirms the registration, [sync accounts in the Control Plane](#sync-accounts-in-the-control-plane).
 
 Discovery requires access to STS caller identity, CloudFormation
 `DescribeStacks` and `DescribeStackResource`, and the Core observer status
@@ -535,6 +533,21 @@ For a new named Fleet connection, run `ocdr fleet connect --help` and use
 `ocdr fleet agents register --fleet <saved-name> --file agent.json`
 submits it without the wizard or an approval prompt. Use the Core agent
 file for that command. The workspace connection JSON is for the Control Plane.
+
+## Sync accounts in the Control Plane
+
+1. Open **Control Plane → Fleet → Deployments**.
+2. In **Fleet Managers**, find the verified manager that matches the AWS account,
+   Region and stage shown in your terminal.
+3. Select **Sync accounts** next to **Add AWS accounts**.
+4. Check the linked account count. Open **Accounts & groups** to find your Core account.
+
+On older versions, select **Add AWS accounts** on the same row. Choose
+**Continue to Install Core**, **Continue to Register Core**, then
+**Continue to Sync accounts**. Select **Sync accounts**. These steps move
+through the guide. You can leave your existing installation in place.
+
+Check detection collection separately in Fleet Manager.
 
 ## Turn on collection after registration
 

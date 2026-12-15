@@ -111,6 +111,7 @@ def test_discover_and_generate_without_a_fleet_or_install_plan(flow, capsys):
     assert f.aws.calls == ["/status", f.aws.feed]
     out = capsys.readouterr().out
     assert "Your agent file is ready" in out and str(f.export) in out
+    assert "Sync accounts" not in out
     assert "never-export" not in out and "Fleet registration verified" not in out
     previous = f.export.stat().st_mtime_ns
     assert f.run("search", "1", "save") == 0
@@ -140,16 +141,30 @@ def test_bad_feed_does_not_generate_or_register(flow):
     assert not flow.export.exists() and not flow.posted
 
 
+def assert_sync_steps(output):
+    text = " ".join(output.split())
+    assert "Control Plane → Fleet → Deployments → Fleet Managers" in text
+    assert f"Find the verified manager · {FLEET['account_id']} · {REGION} · prod" in text
+    assert "Select Sync accounts next to Add AWS accounts" in text
+    assert "Check the linked account count" in text
+    assert "Fleet → Setup" not in text
+
+
 def test_existing_stack_no_plan_registers_once_and_reads_back(flow, capsys):
     f = flow
     f.manager()
     assert f.run("search", "1", "review", "1", "no") == 0
     assert f.export.exists() and not f.posted
+    assert "Sync accounts" not in capsys.readouterr().out
     assert f.run("search", "1", "review", "yes", options=["--fleet", "central"]) == 0
     assert f.posted == [AGENT]
-    assert "Fleet registration verified" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "Fleet registration verified" in out
+    assert_sync_steps(out)
     assert f.run("search", "1", "review", "1") == 0
-    assert f.posted == [AGENT] and "Already registered" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert f.posted == [AGENT] and "Already registered" in out
+    assert_sync_steps(out)
 
 
 def test_recheck_trust_and_export_after_approval(flow):
@@ -190,7 +205,9 @@ def test_uncertain_write_is_never_repeated_with_another_output(flow, tmp_path, c
 
     f.api.request.side_effect = lost
     assert f.run("search", "1", "review", "1", "yes") == 1
-    assert "Registration is unconfirmed" in capsys.readouterr().err
+    result = capsys.readouterr()
+    assert "Registration is unconfirmed" in result.err
+    assert "Sync accounts" not in result.out
     assert (
         f.run("search", "1", "review", "1", options=["--output", str(tmp_path / "other.json")]) == 1
     )
@@ -259,7 +276,8 @@ def test_saved_stackset_uses_sso_and_writes_original_review(guided, capsys):
     assert f.run("1", "review", saved=True, options=["--fleet", "fleet-123"]) == 0
     assert f.posted == [AGENT]
     out = capsys.readouterr().out
-    assert "Already registered" in out and "Sync accounts" in out and SSO not in out
+    assert "Already registered" in out and SSO not in out
+    assert_sync_steps(out)
 
 
 def test_already_registered_core_keeps_exact_observation(guided):

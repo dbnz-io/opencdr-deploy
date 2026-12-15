@@ -304,8 +304,11 @@ def run(registry_path, *, fleet=None, core_profile=None, region=None, output=Non
         original = _original(records, item)
         target = _fleet(data, records, fleet, original)
         _register(profile, item, body, path, pin, folder, target, original)
-        say("In the Control Plane, open Fleet → Setup for this manager.")
-        say("Choose Sync accounts. Open the full setup guide if the button is hidden.")
+        wizard.heading("4 · Refresh the account list")
+        say("1. Open Control Plane → Fleet → Deployments → Fleet Managers.")
+        say(f"2. Find the verified manager · {_scope(target)}")
+        say("3. Select Sync accounts next to Add AWS accounts.")
+        say("4. Check the linked account count.")
         if original:
             say("To check detection collection, run ocdr install core and choose Continue setup.")
         else:
