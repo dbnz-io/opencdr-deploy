@@ -52,20 +52,32 @@ when providing the bundle.
 
 ## Approved release catalogue
 
-For a CLI release that includes official component pins, download and verify
-the required artifacts without AWS access:
+### Official releases
+
+A CLI distribution with the official public signer checks for signed releases
+when you start a new installation. Use OpenSSH with `ssh-keygen -Y verify`.
+To refresh and download packages in advance without AWS access, run one of
+these commands.
 
 ```sh
 ocdr release sync --official --component core
-# For a new Fleet Manager and its member Cores:
+ocdr release sync --official --component fleet
 ocdr release sync --official
 ```
 
-The CLI uses exact component tags and manifest digests shipped in its wheel.
-Each manifest pins its CloudFormation template and Lambda runtime. Reusing an
-existing Fleet Manager requires no Fleet download. `ocdr install` offers the
-official artifact during setup. Candidate wheels without official pins can use
-the signed or offline options below.
+The last command checks both components. A signed response reports
+`source: signed-official`, the sequence number, expiry in Unix seconds and
+verified versions. Sync leaves AWS, existing installations, drafts and any
+administrator catalogue unchanged. A new setup downloads only the component
+you select. If you reuse Fleet Manager, you can skip the Fleet download.
+
+If GitHub cannot be reached, the wizard can use a previously verified, unexpired
+catalogue. An offline install also needs the matching cached package. Explicit
+sync requires a successful refresh. If verification fails, keep your saved plan
+and check your system clock, OpenSSH and access to GitHub before retrying.
+Never delete the catalogue to bypass a rollback warning.
+
+### Organization releases
 
 Provision the independent trust file below, then run `ocdr release sync` with
 the HTTPS URL of `approved-releases.json` from your release administrator. The

@@ -755,7 +755,9 @@ def configure_parser(commands):
     source = sync.add_mutually_exclusive_group(required=True)
     source.add_argument("url", nargs="?", help="HTTPS URL for your signed approved-releases.json")
     source.add_argument(
-        "--official", action="store_true", help="download releases pinned in this CLI build"
+        "--official",
+        action="store_true",
+        help="refresh the signed official catalogue and fetch its latest compatible packages",
     )
     sync.add_argument(
         "--component",

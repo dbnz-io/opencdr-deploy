@@ -2,6 +2,12 @@
 
 ## 0.15.0 (unreleased)
 
+- Discover compatible prebuilt Core and Fleet Manager versions from an
+  independently signed catalogue. Keep saved plans and administrator choices.
+  The official channel needs a trusted public key and a first approved pair.
+- Add release review, signing, renewal and publication to GitHub Actions.
+  Component updates within the supported contract can ship independently of the CLI.
+
 - Add `ocdr rules` for package comparison, status, coverage and sample tests
   across standalone Core and Fleet selections. Review edits, preserve custom
   rules and alert preferences, and resume an interrupted owner review.

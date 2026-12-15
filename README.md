@@ -7,7 +7,7 @@ computer. It also installs and operates optional
 in security accounts. Each installation can use a different Core checkout/version, AWS
 profile or account, region, stage, and feature set.
 
-For Core v1.3.1, run `ocdr install core` for a single account or an AWS
+Run `ocdr install core` for a single account or an AWS
 Organization. Multi-account installs use the
 [reviewed StackSet workflow](docs/stacksets-deployments.md).
 
@@ -126,16 +126,19 @@ Use `NO_COLOR=1` for no color or `OCDR_SIMPLE_TERMINAL=1` for linear output.
 
 The installer checks the selected AWS profiles and discovers the account IDs,
 Regions and eligible Organization targets. It checks for a verified package
-before setting up deployment storage. With an approved signed catalogue or
-pinned official package it selects the matching component automatically.
-You can configure [`OCDR_RELEASE_INDEX_URL`](docs/manual-installation.md) once
-for your organization's signed index. Otherwise, a new Core setup defaults
-to **Latest release · v1.3.1**. Press Enter to download the verified public
-source and build it with Serverless, Docker and Python 3.12. The wizard
-offers **Choose another version** when other compatible tags are available
-and **Build from a local checkout** for patches. Saved plans keep their
-verified package. If no Core tag is compatible, **Review local Core** lets
-you inspect a detected checkout and approve a fresh build.
+before setting up deployment storage. Saved plans keep their original
+package. Your organization's [approved catalogue](docs/manual-installation.md#approved-release-catalogue)
+takes priority on new installations.
+
+With the official signer installed, press Enter on **Latest compatible release**
+to download a verified prebuilt package. Select **Choose another version** for
+an earlier signed release or **Build from a local checkout** for patches.
+Run `ocdr release sync --official` to check both components without deploying.
+The [release workflow](docs/prebuilt-releases.md#signed-official-catalogue)
+lets maintainers update Core and Fleet Manager independently.
+
+Development builds without the official signer still offer reviewed source
+versions. Those builds may need Serverless, Docker and Python 3.12.
 
 AWS identity checks are read-only. OpenCDR reuses verified regional S3
 storage automatically. When storage changes are required, review the
@@ -792,15 +795,16 @@ Releases use PyPI Trusted Publishing through GitHub OIDC.
    pending PyPI publisher for project `ocdr`, owner `dbnz-io`, repository
    `opencdr-deploy`, workflow `publish.yml`, and environment `pypi-ocdr`.
    [Create a PyPI project with a Trusted Publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
-2. Publish the reviewed [Core and Fleet deployment assets](docs/prebuilt-releases.md#prepare-component-assets-for-the-pip-release)
-   and commit both verified manifest pins.
+2. Confirm the [signed official catalogue](docs/prebuilt-releases.md#signed-official-catalogue)
+   is current and the approved public signer is in the wheel. A routine
+   component release only needs a catalogue update.
 3. Set `project.version` and `opencdr_deploy.__version__` to the same version.
    The `ocdr` alias inherits that version and requires the exact matching
    `opencdr-deploy` distribution.
 4. Merge after CI passes and publish the GitHub Release with tag `v<version>`.
 
 The workflow builds both distributions, installs the CLI through the alias,
-and downloads and verifies the pinned deployment files. It uploads
+and verifies both packages from the signed catalogue. It uploads
 `opencdr-deploy` to PyPI first and then publishes `ocdr`. If only the alias
 job fails, rerun the failed job after resolving its publishing error.
 

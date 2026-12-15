@@ -1,0 +1,113 @@
+name: Review and publish signed release catalogue
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [discover, bootstrap, update, renew]
+        required: true
+        default: discover
+        description: Bootstrap with both tested releases, update one or both, or renew unchanged
+      core_tag:
+        description: Tested Core stable tag for bootstrap or update
+      core_sha256:
+        description: Independently reviewed SHA-256 of the Core release.json
+      fleet_tag:
+        description: Tested Fleet Manager stable tag for bootstrap or update
+      fleet_sha256:
+        description: Independently reviewed SHA-256 of the Fleet release.json
+
+# Provision the reserved prerelease and the protected release-catalogue environment first.
+# Only its required reviewers may authorize a pair after checking deployment evidence.
+permissions:
+  contents: read
+concurrency:
+  group: ocdr-release-catalogue-v1
+  cancel-in-progress: false
+env:
+  CATALOGUE_INPUTS: ${{ toJSON(inputs) }}
+  AWS_EC2_METADATA_DISABLED: "true"
+
+jobs:
+  review:
+    if: >-
+      github.repository == 'dbnz-io/opencdr-deploy' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || vars.OCDR_CATALOGUE_AUTOMATION == 'true')
+    runs-on: ubuntu-latest
+    outputs:
+      payload: ${{ steps.plan.outputs.payload }}
+      baseline: ${{ steps.plan.outputs.baseline }}
+      issued: ${{ steps.plan.outputs.issued }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with: {python-version: '3.12'}
+      - run: python -m pip install .
+      - id: plan
+        name: Verify artifacts and show the exact pair for approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/release_catalogue_workflow.py plan
+
+  sign:
+    needs: review
+    if: needs.review.outputs.payload != ''
+    runs-on: ubuntu-latest
+    environment: release-catalogue
+    outputs:
+      signature: ${{ steps.sign.outputs.signature }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - name: Recheck the previous signed catalogue after approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASELINE: ${{ needs.review.outputs.baseline }}
+          PAYLOAD: ${{ needs.review.outputs.payload }}
+        run: python3 -I -S scripts/release_catalogue_workflow.py check
+      - id: sign
+        name: Sign only the approved payload
+        env:
+          OCDR_CATALOGUE_SIGNING_KEY: ${{ secrets.OCDR_CATALOGUE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          payload="$RUNNER_TEMP/catalogue-payload"
+          python3 -I -S - "$payload" <<'PY'
+          import os, subprocess, sys, tempfile
+          secret = os.environ.pop("OCDR_CATALOGUE_SIGNING_KEY")
+          if not secret:
+              raise SystemExit("Missing protected environment signing key.")
+          with tempfile.NamedTemporaryFile(mode="w", dir=os.environ["RUNNER_TEMP"]) as key:
+              print(secret.rstrip(), file=key)
+              key.flush()
+              subprocess.run(["ssh-keygen", "-Y", "sign", "-n", "ocdr-catalogue-v1",
+                              "-f", key.name, sys.argv[1]], check=True, stdin=subprocess.DEVNULL)
+          PY
+          unset OCDR_CATALOGUE_SIGNING_KEY
+          ssh-keygen -Y verify -n ocdr-catalogue-v1 -I ocdr-official \
+            -f src/opencdr_deploy/data/official-allowed-signers -s "$payload.sig" < "$payload"
+          echo "signature=$(base64 < "$payload.sig" | tr -d '\n')" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: [review, sign]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with: {python-version: '3.12'}
+      - run: python -m pip install .
+      - name: Rebuild and verify the exact signed pair, then append one asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASELINE: ${{ needs.review.outputs.baseline }}
+          PAYLOAD: ${{ needs.review.outputs.payload }}
+          ISSUED: ${{ needs.review.outputs.issued }}
+          SIGNATURE: ${{ needs.sign.outputs.signature }}
+        run: python scripts/release_catalogue_workflow.py publish

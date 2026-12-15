@@ -39,16 +39,14 @@ ocdr="$smoke_root/venv/bin/ocdr"
 "$smoke_root/venv/bin/opencdr-deploy" fleet agents --help
 if [[ "${3:-}" == "--official" ]]; then
     mkdir -m 700 "$smoke_root/release-home"
-    HOME="$smoke_root/release-home" "$ocdr" release sync --official
-    HOME="$smoke_root/release-home" "$smoke_python" - <<'PY'
-from opencdr_deploy import notification_support, official_releases
+    HOME="$smoke_root/release-home" "$ocdr" release sync --official > release-receipt.json
+    "$smoke_python" - <<'PY'
+import json
+from pathlib import Path
 
-entries = official_releases.catalogue()
-for part in ("core", "fleet"):
-    directory, pin, version = official_releases.fetch_component(part, entries[part])
-    status, _ = notification_support.package(part, directory, pin)
-    if status != "present":
-        raise SystemExit(f"Cannot publish with {part} {version}. Notification components {status}.")
-    print(f"Checked {part} {version} notification package.")
+receipt = json.loads(Path("release-receipt.json").read_bytes())
+if receipt["source"] != "signed-official" or set(receipt["versions"]) != {"core", "fleet"}:
+    raise SystemExit("Publication requires a signed, compatible Core and Fleet release pair.")
+print("Verified official catalogue", receipt["sequence"], receipt["versions"])
 PY
 fi

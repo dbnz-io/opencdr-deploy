@@ -163,33 +163,35 @@ separate review in Fleet Manager.
 
 ## Choose a version
 
-A saved installation resumes with its verified package. A signed catalogue
-or an official package pinned in the CLI can supply a prebuilt release.
-Otherwise the installer checks stable GitHub releases for the component.
+A saved installation resumes with its verified package. For a new installation,
+your organization's approved package takes priority.
 
-- The newest compatible release is the default. Press Enter to download and
-  build it. **Choose another version** appears only when earlier compatible
-  releases are available. Without GitHub discovery, the list comes from the
-  installed CLI.
-- A tag by itself cannot authorize running code. OpenCDR verifies the exact
-  commit, build input checksum, project version and portable package.
-  If the newest version is unavailable, the installer explains why.
-- If no compatible Core tag is available, **Review local Core** appears
-  when the installer detects a nearby source tree with the required features.
-  You can also choose a different checkout. Review the directory, commit
-  and included working-tree changes before confirming the build.
-  Use **Build from a local checkout** to select a patched version.
-- A reviewed package directory needs an independently verified SHA-256
-  for `release.json`. You can also use a
-  [signed catalogue](manual-installation.md). The separate pinned development
-  source option for Fleet uses the commit shown before download.
+**Official signed releases**
+
+1. Start `ocdr install core` or `ocdr install fleet`.
+2. Press Enter on **Latest compatible release** for the displayed version.
+   **Choose another version** lists earlier signed packages when available.
+3. The installer checks and downloads your selected package. Review the AWS
+   plan before approving deployment. Existing stacks stay unchanged until then.
+
+A signed package needs no local compilation. You can still choose
+**Build from a local checkout** for a patch or supply a reviewed directory
+and the approved SHA-256 of its `release.json`. See the
+[manual installation guide](manual-installation.md#approved-release-catalogue)
+for offline use and organization catalogues.
+
+**Source builds**
+
+Development builds without the official signer or bundled pins use reviewed
+GitHub source tags. The installer verifies the commit, build inputs, project
+version and output package. A newly published tag alone cannot authorize a build.
+The installer can also offer **Review local Core** for a detected checkout.
+Review its directory, commit and working-tree changes before confirming.
 
 Source builds use the repository build tools, Serverless credentials and
 the selected AWS profile. Core also uses Docker for Linux dependencies.
-For a fresh Core install, select **Latest release · v1.3.1**. The wizard
-downloads the reviewed [public Core source](https://github.com/dbnz-io/opencdr/releases/tag/v1.3.1)
-and builds it with detection activation, the IAM observer and all three
-detection packages. You can choose a package at the end of setup.
+The [Core v1.3.1 source](https://github.com/dbnz-io/opencdr/releases/tag/v1.3.1)
+includes detection activation, the IAM observer and all three detection packages.
 Core v1.3.0 and earlier lack the required guided installation features.
 Resuming a saved plan keeps its original verified package.
 Fleet v0.2.0 supports the [separate workspace connection](#connect-a-workspace-later)

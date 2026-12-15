@@ -587,7 +587,7 @@ def _release_context(part, target):
 
 
 def release(part, target=None, *, stackset=False):
-    from . import component_source, official_releases, release_choices
+    from . import catalogue_client, component_source, official_releases, release_choices
 
     component = "Core" if part == "core" else "Fleet Manager"
     verify = partial(_verify_release, stackset=True) if stackset else _verify_release
@@ -616,17 +616,43 @@ def release(part, target=None, *, stackset=False):
             return directory, pin
 
     product = guide.PRODUCTS[part]
+    admin_error = False
     try:
         approved = guided_releases.reviewed_release(part, product)
     except (FleetManagerError, OSError, ValueError, TypeError, AttributeError, KeyError):
         approved = None
-        manual = True
+        manual = admin_error = True
         print(f"The approved {component} catalogue is unavailable or could not be verified.")
-    try:
-        entry = official_releases.catalogue().get(part)
-    except FleetManagerError:
-        entry = None
-        print(f"The pinned official {component} catalogue could not be verified.")
+
+    entry = None
+    releases = {}
+    cached = False
+    signed_mode = False
+    if not approved and not admin_error:
+        try:
+            root = guided_releases.home_directory()
+            signed_mode = catalogue_client.configured(root)
+            if signed_mode:
+                print_wrapped(f"Checking signed {component} releases…")
+                document, cached = catalogue_client.refresh(root, allow_cached=True)
+                if cached:
+                    print_wrapped(
+                        "GitHub is unavailable. Using the last verified catalogue. "
+                        "Newer releases may exist.",
+                        color="33",
+                    )
+                for item in document["releases"][part]:
+                    version = official_releases._version(part, item["url"])
+                    releases[f"Official {component} v{version}"] = item
+            else:
+                entry = official_releases.catalogue().get(part)
+        except FleetManagerError as error:
+            manual = signed_mode = True
+            print_wrapped(str(error), color="33")
+            print_wrapped(
+                "No official version selected. Run ocdr release sync --official "
+                "to retry or choose a reviewed package."
+            )
 
     options = {}
     tags = component_source.tagged_releases(part) if target is not None else {}
@@ -647,6 +673,8 @@ def release(part, target=None, *, stackset=False):
     if entry:
         preferred = preferred or official
         options[official] = lambda: official_releases.fetch_component(part, entry)
+    for label, item in releases.items():
+        options[label] = partial(official_releases.fetch_selected, document, part, item, root)
     options["Use a reviewed release directory"] = lambda: _artifact_release(part, component)
 
     detected = None
@@ -656,7 +684,9 @@ def release(part, target=None, *, stackset=False):
         heading(f"{component} package")
         if manual:
             print_wrapped("Choose a trusted package source to continue.")
-        if target is not None:
+        if signed_mode:
+            choice = release_choices.pick_official(component, releases, options, cached)
+        elif target is not None:
             choice, detected = release_choices.pick(part, component, options)
         else:
             choice = choose(f"{component} release source", [*options, "Back", "Save and exit"])
@@ -688,7 +718,7 @@ def release(part, target=None, *, stackset=False):
             source = select()
             forget_answer("release-auto")
             _save_choice("release-source", source)
-        if entry and source == official:
+        if source in releases or (entry and source == official):
             print_wrapped(f"Checking the official {component} package and downloading if needed…")
         try:
             if source == local and detected:

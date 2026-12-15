@@ -1,4 +1,4 @@
-"""Download the component releases pinned in the installed Deploy distribution."""
+"""Download verified prebuilt components from signed catalogues or legacy CLI pins."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import json
 import re
 import stat
 from errno import EEXIST, ENOTEMPTY
+from http.client import HTTPException
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.error import URLError
@@ -25,7 +26,7 @@ ASSET_HOST = "release-assets.githubusercontent.com"
 TAG = r"v(\d+\.\d+\.\d+(?:-[A-Za-z0-9][A-Za-z0-9.-]*)?)"
 UNAVAILABLE = (
     "This CLI build has no pinned official Core and Fleet release set. "
-    "Supply an approved signed catalogue or an independently reviewed artifact."
+    "Use an ocdr build with the official signer or an approved administrator catalogue."
 )
 
 
@@ -103,7 +104,12 @@ def _verify_component(directory, part, pin, version):
     return str(directory), pin, version
 
 
-def fetch_component(part, entry, root=None):
+def fetch_component(part, entry, root=None, *, signed=False):
+    verify = _verify_component
+    if signed:
+        from .catalogue_publish import verify_component
+
+        verify = verify_component
     url, pin = entry["url"], entry["manifest_sha256"]
     version = _version(part, url)
     root = root or home_directory()
@@ -118,14 +124,14 @@ def fetch_component(part, entry, root=None):
             with TemporaryDirectory(prefix=".download-", dir=cache) as temporary:
                 staged = Path(temporary) / part
                 artifacts.download_release(url, pin, staged, opener=_open_asset)
-                _verify_component(staged, part, pin, version)
+                verify(staged, part, pin, version)
                 try:
                     staged.rename(destination)
                 except OSError as error:
                     if error.errno not in {EEXIST, ENOTEMPTY}:
                         raise
-        return _verify_component(destination, part, pin, version)
-    except (URLError, TimeoutError):
+        return verify(destination, part, pin, version)
+    except (URLError, TimeoutError, HTTPException):
         raise FleetManagerError(f"Could not download the pinned official {part} release") from None
     except (OSError, ValueError):
         raise FleetManagerError(
@@ -133,7 +139,33 @@ def fetch_component(part, entry, root=None):
         ) from None
 
 
+def fetch_selected(document, part, entry, root):
+    """Recheck time after the operator has chosen a version in the wizard."""
+    from .signed_catalogue import require_current
+
+    require_current(document)
+    if entry not in document["releases"][part]:
+        raise FleetManagerError("This version is outside the signed catalogue.")
+    return fetch_component(part, entry, root, signed=True)
+
+
 def sync_official(parts=None, root=None):
+    from . import catalogue_client
+
+    root = root or home_directory()
+    if catalogue_client.configured(root):
+        document, _ = catalogue_client.refresh(root)
+        versions = {}
+        for part in dict.fromkeys(parts or PRODUCTS):
+            entry = document["releases"][part][0]
+            _, _, versions[part] = fetch_selected(document, part, entry, root)
+        return {
+            "source": "signed-official",
+            "sequence": document["sequence"],
+            "expires_at": document["expires_at"],
+            "versions": versions,
+        }
+
     entries = catalogue()
     if not entries:
         raise FleetManagerError(UNAVAILABLE)

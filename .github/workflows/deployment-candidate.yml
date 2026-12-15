@@ -112,6 +112,21 @@ jobs:
           result = json.loads(Path('candidate.json').read_text())
           Path('release/MANIFEST.sha256').write_text(result['sha256'] + '  release.json\n')
           PY
+      - name: Check signed catalogue eligibility
+        if: inputs.security_profile == 'automatic' && !contains(inputs.source_tag, '-')
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from opencdr_deploy.catalogue_publish import verify_component
+
+          part = {"opencdr": "core", "opencdr-fleet-manager": "fleet"}[os.environ["PRODUCT"]]
+          pin = json.loads(Path("candidate.json").read_bytes())["sha256"]
+          version = os.environ["SOURCE_TAG"].removeprefix("v")
+          verify_component(Path("release"), part, pin, version)
+          print(f"Verified {part} v{version} release.json SHA-256 {pin}")
+          PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: ${{ inputs.product }}-${{ inputs.source_tag }}-${{ env.SECURITY_PROFILE }}-candidate

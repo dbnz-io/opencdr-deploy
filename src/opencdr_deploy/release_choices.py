@@ -58,6 +58,35 @@ def _reason(info):
     return info["blocked"] if info else "Update ocdr to verify this release before building it."
 
 
+def pick_official(component, releases, options, cached):
+    """Keep the saved choice tied to a version even as the default changes."""
+    from . import guided_wizard as ui
+
+    menu = {}
+    if releases:
+        latest = next(iter(releases))
+        label = "Latest in saved catalogue" if cached else "Latest compatible release"
+        menu[latest] = f"{label} · {latest.rsplit(' ', 1)[1]}"
+        if len(releases) > 1:
+            menu[OTHER] = OTHER
+        ui.print_wrapped("Official packages are ready to install. No local build is needed.")
+    if LOCAL in options:
+        menu[LOCAL] = "Build from a local checkout"
+    menu.update({DIRECTORY: DIRECTORY, BACK: BACK, EXIT: EXIT})
+    while True:
+        choice = ui.choose(f"{component} release source", menu, "1" if releases else None)
+        if choice != OTHER:
+            return choice
+        previous = {key: key.rsplit(" ", 1)[1] for key in list(releases)[1:]}
+        previous[BACK] = BACK
+        try:
+            chosen = ui.choose(f"{component} version", previous)
+        except ui.Back:
+            continue
+        if chosen != BACK:
+            return chosen
+
+
 def pick(part, component, options):
     """Return the exact release choice and an optional local path to review."""
     from . import guided_wizard as ui

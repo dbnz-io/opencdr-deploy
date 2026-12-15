@@ -5,11 +5,10 @@ using Python and AWS credentials. Customers do not need Node, Docker, Serverless
 Framework or a Core source checkout for this path.
 
 A release directory contains `release.json`, `template.json` and `runtime.zip`.
-Obtain the manifest SHA-256 from the reviewed release channel. The installer
-checks it and both artifact hashes before contacting AWS. These hashes provide
-integrity against the pinned release; they are not an independent publisher
-signature. HTTPS downloads do not follow redirects. Download GitHub release assets
-through an authenticated release channel first when it requires redirects.
+The [official catalogue](#signed-official-catalogue) authenticates the manifest
+digest. For manual installations, obtain that SHA-256 through your reviewed
+release channel. The installer checks the manifest and both artifact hashes.
+Only the official GitHub path allows a redirect to the GitHub release asset host.
 
 If the account has no artifact bucket, prepare one using the same CLI. Review and
 execute the returned change set, then wait for the bootstrap stack to reach
@@ -102,45 +101,93 @@ review artifacts without publishing a public release. Core v1.3.1 supports
 [guided source builds](regional-installation.md#choose-a-version). The
 prebuilt path separately requires verified deployment assets.
 
-### Prepare component assets for the pip release
+### Signed official catalogue
 
-After clean-install and retained-stack verification, attach each component's
-`release.json`, `template.json` and `runtime.zip` to the exact reviewed tag in
-its GitHub repository (`dbnz-io/opencdr` and `dbnz-io/opencdr-fleet-manager`).
-Record the SHA-256 of each reviewed `release.json` from the build evidence.
-Review and commit the pins in
-`src/opencdr_deploy/data/official-release-set.json`. Use the same
-`opencdr.release-set/v1` / `guided-install/1` schema as the administrator's
-[signed release catalogue](manual-installation.md#approved-release-catalogue).
-Use both `core` and `fleet` entries, the corresponding versioned GitHub
-`release.json` asset URLs, and their reviewed manifest digests.
+The public installer reads a signed list of compatible prebuilt Core and
+Fleet Manager releases. The public verification key ships in the CLI once.
+Routine component releases require no CLI edits, rebuild or PyPI upload.
+A different signer, deployment format or installer contract needs a coordinated
+installer update. New releases never upgrade installed AWS stacks automatically.
 
-To prepare that file offline, run the following command from the Deploy checkout.
-Supply both exact tags and the approved manifest digests from the independent
-build evidence. The command validates the local files and prints a candidate
-catalogue only after both packages pass the installer's compatibility checks.
+#### Prepare a component
+
+1. Run **Build deployment candidate** on Deploy main with the immutable service
+   tag `vMAJOR.MINOR.PATCH` and **automatic** profile. The stable candidate step
+   checks the same package requirements as the catalogue publisher.
+2. Test a clean install and a retained-stack upgrade. Verify IAM, notifications,
+   Core detection packages, activation and Fleet registration as applicable.
+   Keep the build's `MANIFEST.sha256` and approval evidence.
+3. Attach the exact `release.json`, `template.json` and `runtime.zip` to that
+   stable public GitHub release in `dbnz-io/opencdr` or
+   `dbnz-io/opencdr-fleet-manager`. Keep all three files accessible without
+   a GitHub login. A source tag or SBOM alone is insufficient. Corrections
+   require a new version. Never overwrite previously signed assets.
+
+#### Start the official channel once
+
+1. Establish a dedicated Ed25519 signing key under your release team's control.
+   Confirm its public fingerprint independently. Commit **only the public key**
+   in `src/opencdr_deploy/data/official-allowed-signers` on Deploy main.
+   Use one OpenSSH allowed-signers line in the form
+   `ocdr-official ssh-ed25519 BASE64_PUBLIC_KEY`. Keep it a regular file with
+   mode 0644 or stricter. The installer never downloads a trust key.
+2. Protect the GitHub environment `release-catalogue` with required reviewers
+   and restrict deployments to main. Store the corresponding private OpenSSH
+   key as the environment secret `OCDR_CATALOGUE_SIGNING_KEY` only. The signing
+   runner requires a key usable without an interactive passphrase. Do not
+   put the key in workflow inputs, repository files or build artifacts.
+3. With the workflow changes on main, create one public, non-draft **prerelease**
+   on `dbnz-io/opencdr-deploy` tagged `ocdr-catalogue-v1`. Leave its assets
+   empty for bootstrap. It must allow appending new assets. Reserve this
+   prerelease for catalogue entries. It is excluded from PyPI publication.
+4. Prepare both components. Run **Review and publish signed release catalogue**
+   on main in **bootstrap** mode with `core_tag`, `core_sha256`, `fleet_tag`
+   and `fleet_sha256`. Each digest is the lowercase 64-character SHA-256 of
+   the corresponding reviewed `release.json`.
+5. Compare the review summary against the build digests and deployment evidence
+   before approving the signing job. Verify `ocdr release sync --official`
+   using a fresh installation with the approved signer. Expect both versions
+   and sequence 1. The PyPI release workflow repeats this check on the installed
+   wheel. Distribute the catalogue-aware CLI once.
+
+#### Publish further versions
+
+Set the repository variable `OCDR_CATALOGUE_AUTOMATION=true` for daily discovery,
+or run **discover** manually. The workflow proposes the newest complete stable
+version of each component. Check the proposed tags and checksums against
+independent test evidence. Discovery alone grants no approval.
+
+Use **update** to supply a specific newer tag and digest for one or both
+components. The unchanged component is rechecked. Each approval signs the
+exact candidate using the `ocdr-catalogue-v1` namespace. Publication checks
+the baseline again, validates the signed pair and appends a unique asset
+such as `catalogue-00000000000000000002.json`. If another publication won the
+race or readback is uncertain, inspect that original asset and run a new review.
+
+The catalogue lasts 90 days. When no release is pending, discovery proposes
+renewal on Mondays during the last 30 days. Use **renew** to request it earlier
+or recover from expiry. Renewal rechecks both packages and advances the
+sequence without changing their versions. Approve it before expiry to avoid
+interrupting new installs.
+
+#### Verification and recovery
+
+The signed payload uses `opencdr.official-catalogue/v1` and `guided-install/1`.
+It binds exact GitHub release URLs and manifest digests for up to 20 versions
+per component. The installer verifies the latest sequence against its private
+cache at `~/.config/opencdr/official-catalogue-v1.json`. It rejects conflicting
+pins, rollback, invalid signatures and expired catalogues. A new machine relies
+on the bundled signer, the current public listing and the signed validity period
+until it has a local history. Keep the cache when troubleshooting.
+
+For release practice, run the catalogue tests in the Deploy checkout. They use
+temporary test keys, synthetic deployment packages and simulated GitHub transport.
 
 ```sh
-PYTHONPATH=src python -m opencdr_deploy.official_releases \
-  --core "$CORE_DIRECTORY" "$CORE_TAG" "$CORE_APPROVED_SHA256" \
-  --fleet "$FLEET_DIRECTORY" "$FLEET_TAG" "$FLEET_APPROVED_SHA256" \
-  > candidate-release-set.json
+python -m pytest tests/test_signed_catalogue.py tests/test_catalogue_client.py \
+  tests/test_catalogue_publish.py tests/test_release_catalogue_workflow.py
 ```
 
-Review the candidate and copy it to the path above before building the wheel.
-The offline check cannot establish whether the assets have been published.
-
-Before committing the pair for CLI 0.15, run the offline
-[notification package checks](notifications.md#offline-developer-checks)
-against both directories. The official wheel smoke test checks both pinned
-packages for notification components and their template configuration.
-Older packages remain available for installations that skip this feature.
-
-Test the installed wheel in a clean environment with
-`ocdr release sync --official`. The pip publication workflow runs this
-download and verification against both reviewed releases before either PyPI
-upload. Uploading the Python CLI and publishing the component deployment assets
-are separate release steps.
 ## Deploy across multiple AWS accounts
 
 Use the [StackSet workflow](stacksets-deployments.md) for a new installation
