@@ -290,7 +290,7 @@ def test_fleet_finishes_from_its_original_plan_and_core_can_continue(
                 ("Fleet Manager release source", "Use a reviewed release directory"),
                 ("Fleet Manager release directory", str(release)),
                 ("Approved SHA-256", pin),
-                ("Confirm this exact action", "/exit"),
+                ("Choose an action", "/exit"),
             ],
         )
         assert "Core runs detections" in " ".join(first.split())
@@ -311,8 +311,8 @@ def test_fleet_finishes_from_its_original_plan_and_core_can_continue(
         ["fleet"],
         [
             ("Fleet installation", "Continue saved Fleet installation"),
-            ("Confirm this exact action", "yes"),
-            ("Confirm this exact action", "/exit"),
+            ("Choose an action", "yes"),
+            ("Choose an action", "/exit"),
         ],
     )
     cfn.create_change_set.assert_called_once()
@@ -328,7 +328,7 @@ def test_fleet_finishes_from_its_original_plan_and_core_can_continue(
     monkeypatch.setattr(fleet_wizard.time, "sleep", pause)
     run(
         [],
-        [("Choose an installation", "Resume Fleet Manager"), ("Confirm this exact action", "yes")],
+        [("What would you like to do?", "Resume Fleet Manager"), ("Choose an action", "yes")],
     )
     cfn.execute_change_set.assert_called_once()
     assert plan.read_bytes() == original
@@ -404,10 +404,10 @@ def test_verified_package_minimal_fleet_and_automatic_monitor(tmp_path, monkeypa
             ("Fleet Manager deployment Region", "/stage"),
             ("Environment name", "pilot"),
             ("Fleet Manager deployment Region", ""),
-            ("Confirm this exact action", "/back"),
+            ("Choose an action", "/back"),
             ("Fleet Manager deployment Region", ""),
-            ("Confirm this exact action", "yes"),
-            ("Confirm this exact action", "yes"),
+            ("Choose an action", "yes"),
+            ("Choose an action", "yes"),
             ("What next?", "Finish for now"),
         ]
     )

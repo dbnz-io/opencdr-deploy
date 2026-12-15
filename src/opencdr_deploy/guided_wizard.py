@@ -7,7 +7,6 @@ import shutil
 import stat
 import subprocess
 import sys
-import textwrap
 from argparse import Namespace
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -41,6 +40,7 @@ _section = ContextVar("install_section", default="setup")
 _history = ContextVar("install_history", default=None)
 _profile_consents = ContextVar("install_profile_consents", default=None)
 _storage_target = ContextVar("install_storage_target", default=None)
+_storage_regions = ContextVar("install_storage_regions", default=None)
 FLEET_STAGE_PROMPT = "Stage name for the Fleet Manager installation (one word)"
 CORE_STAGE_PROMPT = "Stage name for the OpenCDR Core installation (one word)"
 PACKAGES_ACTION = "Configure detection packages"
@@ -150,12 +150,44 @@ def ask(label, default=None):
     return answer or (default or "")
 
 
-def ask_yes_no(label, default="no"):
+class ApprovalDeclined(FleetManagerError):
+    """The operator chose the safe action. No authority was granted."""
+
+
+def _decision(question, action, cancel, *, details=False):
+    """Keep cancel first in both modes. No answers are saved or reused."""
+    titles = [cancel, "View details", action] if details else [cancel, action]
+    rich = terminal_ui.interactive()
     while True:
-        answer = ask(label, default).casefold()
-        if answer in {"yes", "no"}:
-            return answer
-        print("Type yes or no, or enter /back to go back.")
+        if rich:
+            value = terminal_ui.menu(question, titles, decision=True)
+            if value == "/back":
+                raise Back
+        else:
+            print_choices(titles)
+            terminal_ui.fresh_input()
+            value = ask(question, "1").casefold()
+        # Older line-oriented workflows may still enter the words explicitly.
+        if value in {"", "1", "no"}:
+            selected = 0
+        elif value in {str(len(titles)), "yes"}:
+            selected = len(titles) - 1
+        elif details and value in {"2", "details"}:
+            return "details"
+        else:
+            print_wrapped(f"Choose 1 to {len(titles)}. Press Enter to {cancel.lower()}.")
+            continue
+        print_wrapped(titles[selected], color="36")
+        return "yes" if selected else "no"
+
+
+def decide(question, action, *, cancel="Pause setup"):
+    return _decision(question, action, cancel) == "yes"
+
+
+def ask_yes_no(label, *, action=None, cancel="Cancel"):
+    """Compatibility with wizard steps that store a yes/no value in a draft."""
+    return _decision(label, action or label.rstrip("?"), cancel)
 
 
 def _style(text, code):
@@ -165,8 +197,8 @@ def _style(text, code):
 def heading(title):
     separator = "─" if sys.stdout.encoding and "utf" in sys.stdout.encoding.lower() else "-"
     width = max(24, min(shutil.get_terminal_size().columns - 1, 72))
-    print("\n" + _style(separator * width, "34"))
-    print(f"{_style('==>', '1;34')} {_style(title, '1')}")
+    print("\n" + _style(separator * width, "36"))
+    print_wrapped(title, indent="==> ", continuation="    ", color="1")
 
 
 def _menu_read(label, titles, *, multiple=False):
@@ -180,22 +212,24 @@ def _menu_read(label, titles, *, multiple=False):
 
 def print_wrapped(text, *, indent="  ", continuation=None, color=None):
     columns = shutil.get_terminal_size(fallback=(80, 24)).columns
-    wrapped = textwrap.fill(
+    for line in terminal_ui.lines(
         text,
-        width=max(20, columns),
-        initial_indent=indent,
-        subsequent_indent=indent if continuation is None else continuation,
-        break_long_words=False,
-        break_on_hyphens=False,
-    )
-    print(_style(wrapped, color) if color else wrapped)
+        max(20, columns - 1),
+        indent=indent,
+        continuation=indent if continuation is None else continuation,
+        split_long=False,
+    ):
+        print(_style(line, color) if color else line)
 
 
-def confirmation_instructions(phrase, *, details, cancel):
+def confirmation_instructions(phrase, *, details=None, cancel="cancel"):
     """Separate required input from explanations and optional review/cancel actions."""
-    print_wrapped("Type exactly:", color="1")
+    print_wrapped("To confirm, enter the full line below.", color="1")
     print_wrapped(phrase, indent="    ", color="1;36")
-    print_wrapped(f"Type details to {details}. Press Enter to {cancel}.")
+    if details:
+        print_wrapped(details.capitalize(), indent="  details   ")
+    print_wrapped(cancel.capitalize(), indent="  Enter     ")
+    terminal_ui.fresh_input()
 
 
 def print_choices(labels):
@@ -436,7 +470,7 @@ def _download_build(part, target, component):
         "using Git, Node.js, npm, Python 3.12+ and Serverless. The build runs code and "
         "can read the selected AWS account. Use /back for other sources."
     )
-    if ask_yes_no("Download and build this pinned source? Type yes") != "yes":
+    if ask_yes_no("Download and build this release?", action="Download and build") != "yes":
         raise Back
     return component_source.build(part, target)
 
@@ -481,7 +515,7 @@ def _local_release(part, target, component, *, found=None):
             "Continue only if you trust this source."
         )
         try:
-            approved = ask_yes_no("Build this local source? Type yes")
+            approved = ask_yes_no("Build this local source?")
         except Back:
             if suggested:
                 raise
@@ -762,7 +796,7 @@ def _login_sso(flag, source, retry):
         f"The AWS CLI opens the sign-in flow. After you complete it, "
         f"OpenCDR checks {retry} again in this terminal."
     )
-    if ask_yes_no(f"Open AWS sign-in for {label} now? Type yes") != "yes":
+    if ask_yes_no(f"Open AWS sign-in for {label} now?", action="Open AWS sign-in") != "yes":
         return False
     try:
         options = {}
@@ -780,12 +814,10 @@ def _login_sso(flag, source, retry):
 
 def deployment_storage_notice():
     print_wrapped(
-        "For each deployment Region, OpenCDR automatically reuses a verified S3 bucket "
-        "or creates a private, encrypted bucket in the deployment profile's account."
+        "For each deployment Region, OpenCDR reuses a verified S3 bucket "
+        "or prepares a private, encrypted bucket in your deployment account."
     )
-    print_wrapped(
-        "For StackSets, OpenCDR also updates a verified legacy OpenCDR bucket policy if needed."
-    )
+    print_wrapped("You review any storage changes first, including policy updates for StackSets.")
     print_wrapped(
         "New buckets are versioned and kept after uninstall. S3 storage and requests "
         "may incur charges. You review Fleet and Core deployments separately."
@@ -793,8 +825,100 @@ def deployment_storage_notice():
 
 
 def storage_setup_authorized(profile, account):
-    """Only the currently verified deployment profile may set up storage in this run."""
+    """Eligibility only. The first storage write requires a separate scoped review."""
     return _draft.get() is not None and _storage_target.get() == (profile, account)
+
+
+@contextmanager
+def storage_regions(profile, account, regions):
+    """Share a single review per change type in this exact regional planning pass."""
+    token = _storage_regions.set((_draft.get(), profile, account, tuple(regions), set()))
+    try:
+        yield
+    finally:
+        _storage_regions.reset(token)
+
+
+def review_storage(target, *, upgrade):
+    profile, account = target.profile, target.account_id
+    group = _storage_regions.get()
+    regions = (target.region,)
+    reviewed = set()
+    if group is not None:
+        draft, owner, expected, regions, reviewed = group
+        guide.require(
+            draft is _draft.get()
+            and profile == owner
+            and account == expected
+            and target.region in regions,
+            "Deployment storage has changed. Review the selected account and Regions again.",
+        )
+    guide.require(
+        storage_setup_authorized(profile, account)
+        and target.bucket == artifacts._artifact_bucket_name(account, target.region),
+        "Review the original deployment account and storage again.",
+    )
+    if upgrade in reviewed:
+        return
+    heading("Review deployment storage")
+    print_wrapped(f"AWS account {account} · profile {profile}")
+    if upgrade:
+        print_wrapped(
+            "Update only verified legacy OpenCDR bucket policies that need "
+            "write protection for StackSets."
+        )
+    else:
+        print_wrapped(
+            "OpenCDR will create missing private, encrypted buckets for deployment packages. "
+            "Existing verified buckets will be reused."
+        )
+    for region in regions:
+        print_wrapped(f"{region} · {artifacts._artifact_bucket_name(account, region)}")
+    print_wrapped(
+        "Storage and requests can incur charges. Buckets and saved versions remain after uninstall."
+    )
+    print_wrapped("You will review the application deployment separately.")
+    if not decide(
+        "Prepare deployment storage in the listed Regions?",
+        "Update required bucket policies" if upgrade else "Prepare deployment storage",
+    ):
+        raise EOFError
+    reviewed.add(upgrade)
+
+
+def storage_receipt(draft):
+    """Report only installer observations. Never suggest an automatic rollback."""
+    records = []
+    for key, state in sorted(draft.answers.items()):
+        if not key.startswith("deployment-storage/"):
+            continue
+        parts = key.split("/")
+        if len(parts) != 3:
+            continue
+        _, account, region = parts
+        if guide.matches(r"\d{12}", account) and guide.matches(guide.REGION, region):
+            label = "Access verified during setup" if state == "verified" else "Change unconfirmed"
+            records.append(f"{label} · {artifacts._artifact_bucket_name(account, region)}")
+    if records:
+        heading("Deployment storage")
+        for record in records:
+            print_wrapped(record)
+        print_wrapped(
+            "Pausing does not remove AWS storage. Buckets and versions may still incur charges."
+        )
+
+
+def paused_setup(draft, command):
+    print()
+    if draft.plan:
+        print_wrapped("Setup paused. Your installation plan is saved.")
+        print_wrapped(draft.plan["plan"])
+    elif draft.answers:
+        print_wrapped("Setup paused. Your completed choices are saved.")
+    else:
+        print_wrapped("Setup paused before any choices were saved.")
+    storage_receipt(draft)
+    print_wrapped(f"To continue, run {command}.")
 
 
 def remember_verified_profile(profile, account, *, deployment_storage):
@@ -819,14 +943,21 @@ def identity_input(
     if consents is None or binding not in consents:
         if deployment_storage:
             heading("AWS access and deployment storage")
-            print_wrapped("OpenCDR checks your AWS identity, Regions and installation access.")
+            print_wrapped("These read-only checks verify your identity, Regions and access.")
             deployment_storage_notice()
-            prompt = f"Allow AWS checks and automatic S3 setup using profile {profile}? Type yes"
+            prompt = f"Allow AWS checks using profile {profile}?"
         else:
             heading("AWS permission check")
             print_wrapped("OpenCDR checks AWS identity and access with read-only calls.")
-            prompt = f"Allow AWS checks using profile {profile}? Type yes"
-        if ask_yes_no(prompt) != "yes":
+            prompt = f"Allow AWS checks using profile {profile}?"
+        if (
+            ask_yes_no(
+                prompt,
+                action="Check AWS access",
+                cancel="Cancel checks" if required else "Skip AWS checks",
+            )
+            != "yes"
+        ):
             guide.require(not required, "The selected profile needs AWS identity verification")
             return None, None
     while True:
@@ -839,10 +970,10 @@ def identity_input(
         except (BotoCoreError, ClientError, FleetManagerError) as error:
             if _refresh_sso(profile, error):
                 continue
+            print_wrapped(regional_preflight.identity_message(error, profile), color="33")
             if not required:
-                print("AWS identity is unavailable. Verify access or enter the exact account.")
+                print_wrapped("Enter the exact account to continue offline.")
                 return None, None
-            print(f"AWS could not verify {profile}. Check access before retrying this profile.")
         else:
             if expected is None or account == expected:
                 if consents is not None:
@@ -866,7 +997,8 @@ def identity_input(
                 f"Profile {profile} resolved to account {account}. {scope} is scoped to {expected}."
             )
         guide.require(
-            ask_yes_no(f"Retry AWS identity verification with {profile}? Type yes") == "yes",
+            ask_yes_no(f"Retry AWS identity verification with {profile}?", action="Check again")
+            == "yes",
             "The selected AWS profile could not be verified",
         )
 
@@ -876,7 +1008,7 @@ def artifact_bucket_choice(account, region):
 
 
 def _artifact_bucket_input(profile, session, account, region, *, stackset):
-    """Recheck saved names and provide required deployment storage without another prompt."""
+    """Reuse verified storage. Review changes only when preparation is needed."""
     from . import guided_bucket_setup
 
     draft = _draft.get()
@@ -921,10 +1053,6 @@ def _artifact_bucket_input(profile, session, account, region, *, stackset):
 
     heading("Deployment storage")
     print_wrapped(f"Account {account} · Region {region} · profile {profile}")
-    print_wrapped(
-        "OpenCDR stores deployment packages in S3 in this Region. "
-        "Storage and requests can incur charges."
-    )
     if pending:
         print_wrapped("Checking the original CloudFormation operation.")
     try:
@@ -1320,12 +1448,22 @@ def org_input(core, session, mode, profiles, *, fleet=None, streamlined=False):
     admin = {}
     if call_as == "delegated-admin":
         print_wrapped(
-            f"If this account still needs StackSet delegation, type yes to select a profile "
-            f"for the Organization management account {management}. Press Enter to continue "
-            "with existing delegation. The installer verifies access before deployment."
+            f"Use existing delegation or select a profile for management account {management}. "
+            "OpenCDR checks access before deployment."
         )
         label = "Select an AWS management-account profile for delegation? Type yes"
-        if saved(label, lambda: ask_yes_no(label), lambda value: value in {"yes", "no"}) == "yes":
+        if (
+            saved(
+                label,
+                lambda: ask_yes_no(
+                    "How should OpenCDR check delegation?",
+                    action="Select a management profile",
+                    cancel="Use existing delegation",
+                ),
+                lambda value: value in {"yes", "no"},
+            )
+            == "yes"
+        ):
             management_profile = saved(
                 "organizations-management-profile",
                 lambda: selected_profile([name for name in profiles if name != core["profile"]]),
@@ -1479,7 +1617,8 @@ def _read_bootstrap(path):
     if (
         original.st_mode & 0o077
         and ask_yes_no(
-            "Restrict the bootstrap file to its owner (chmod 600)? Type yes",
+            "Restrict the bootstrap file to its owner (chmod 600)?",
+            action="Restrict file access",
         )
         == "yes"
     ):
@@ -1521,25 +1660,27 @@ def display_organization_roles(config):
 
 
 def _welcome(registry_path):
+    from . import fleet_wizard
     from .wizard_draft import Draft
 
     heading(f"OpenCDR installation (ocdr {__version__})")
-    print_wrapped(
-        "Fleet Manager manages Core agents. OpenCDR Core runs detections in your AWS accounts."
-    )
-    print_wrapped(
-        "For multiple accounts, start with Fleet Manager. For one independent account, choose Core."
-    )
-    choices = {"fleet": "Fleet Manager installation", "core": "OpenCDR Core installation"}
+    print_wrapped("For several AWS accounts, start with Fleet Manager.")
+    print_wrapped("For one independent account, start with Core.")
+    choices = {
+        "fleet": "Install Fleet Manager · manage agents across accounts",
+        "core": "Install OpenCDR Core · run detections in AWS",
+    }
     for part, name in (("fleet", "Fleet Manager"), ("core", "OpenCDR Core")):
         try:
             if Draft.has_progress(registry_path, fleet=part == "fleet"):
                 choices[f"resume-{part}"] = f"Resume {name}"
+                if part == "fleet" and fleet_wizard.last_installation(registry_path):
+                    choices["connect"] = "Connect saved Fleet to the Control Plane"
         except FleetManagerError as error:
             print_wrapped(_setup_error(error), color="33")
     choices["agent"] = "Connect an existing Core to Fleet Manager"
     choices["exit"] = "Exit"
-    return choose("Choose an installation", choices)
+    return choose("What would you like to do?", choices)
 
 
 def _connect(reference):
@@ -1622,6 +1763,10 @@ def start(registry_path, requested_enrollment_mode=None, *, phase=None):
             choice = phase or _welcome(registry_path)
             if choice == "exit":
                 return {"setup": "exited"}
+            if choice == "connect":
+                reference = fleet_wizard.last_installation(registry_path)
+                guide.require(reference, "Reopen the original Fleet installation to check it.")
+                return _connect(reference)
             if choice == "agent":
                 from . import guided_agent
 
@@ -1709,7 +1854,7 @@ def offer_core(registry_path, result, requested_enrollment_mode=None):
     return {"fleet": result, "core": core, "setup": core.get("setup")}
 
 
-def confirm(path, pin, action, *, digest=None, show_review=True, native_path=None):
+def confirm(path, pin, summary, *, digest=None, show_review=True, native_path=None, action=None):
     from . import guided_review
 
     def pinned():
@@ -1726,25 +1871,23 @@ def confirm(path, pin, action, *, digest=None, show_review=True, native_path=Non
         return document, native
 
     document, native = pinned()
-    print_wrapped(action, color="1;36")
+    print_wrapped(summary, color="1;36")
     if show_review:
         guided_review.summarize(document, native)
     while True:
-        confirmation_instructions(
-            "yes", details="inspect the full review", cancel="pause without approving"
+        reply = _decision(
+            "Choose an action", action or summary.rstrip("?"), "Pause setup", details=True
         )
-        reply = ask("Confirm this exact action", "no").casefold()
         if reply == "details":
             print_wrapped(f"Review SHA-256 · {pin}")
             display(document)
             if native is not None:
                 display(native)
-        elif reply in {"yes", "no"}:
-            guide.require(reply == "yes", "No approval recorded for this step")
-            pinned()
-            return
-        else:
-            print_wrapped("Type yes, no, details, /back or /exit.", color="33")
+            continue
+        if reply != "yes":
+            raise ApprovalDeclined("No approval recorded for this step")
+        pinned()
+        return
 
 
 def step_args(args, **fields):
@@ -2024,14 +2167,20 @@ def infrastructure_step(args, config, step):
         confirm(
             review,
             pin,
-            "Apply the exact reviewed AWS trusted access or delegation",
+            "Review AWS trusted access and StackSets delegation",
+            action="Apply the reviewed AWS permissions",
             native_path=native,
         )
         return guided_organization.apply(step_args(args, review_sha256=pin), config)
     command, part = step.lower().split()
     if command == "prepare":
         if part == "fleet" or config["mode"] == "standalone":
-            confirm(args.plan, args.plan_sha256, f"Prepare {part} artifacts and change set")
+            confirm(
+                args.plan,
+                args.plan_sha256,
+                f"Upload the {part.title()} package and prepare an AWS change set.",
+                action=f"Prepare {part.title()} deployment",
+            )
         return guide.prepare(step_args(args, part=part), config)
     review = guide.companion(args.plan, part, "review.json")
     native = None
@@ -2045,7 +2194,13 @@ def infrastructure_step(args, config, step):
         guided_review._permissions(plan)
         guided_review._roles(config[part].get("principal_arns", []))
     pin = existing_pin(review)
-    confirm(review, pin, f"Apply {part} infrastructure", native_path=native)
+    confirm(
+        review,
+        pin,
+        f"Review the {part.title()} deployment",
+        native_path=native,
+        action=f"Deploy {part.title()}",
+    )
     return guide.apply(step_args(args, part=part, review_sha256=pin), config)
 
 
@@ -2067,7 +2222,9 @@ def members_step(args, config, step, context):
             confirm(
                 args.plan,
                 args.plan_sha256,
-                f"Advance one bounded retained-source backfill batch for {account}",
+                f"Index up to 10 retained detections for {account}. "
+                "This does not replay past events.",
+                action="Index one batch",
                 show_review=False,
             )
         return guided_members.backfill(
@@ -2100,6 +2257,7 @@ def members_step(args, config, step, context):
             activation,
             digest,
             "Activate the reviewed Core detection feed",
+            action="Activate the feed",
             digest=detection_activation.digest,
         )
         result = guide.activate(
@@ -2128,7 +2286,12 @@ def members_step(args, config, step, context):
             f"Fleet Manager · {fleet['account_id']} · {fleet['region']} · {fleet['stage']}",
             color="36",
         )
-        confirm(registration, pin, "Register this Core with Fleet Manager for read-only access")
+        confirm(
+            registration,
+            pin,
+            "Give Fleet Manager read-only access to this Core.",
+            action="Register Core",
+        )
     action = guided_registration.apply if approved else guided_registration.status
     return action(
         step_args(args, registration_review=registration, registration_sha256=pin), config

@@ -284,8 +284,8 @@ def _approval(review):
         color="1;33",
     )
     phrase = "DELETE FAILED CORE " + " ".join(review["failed"])
-    wizard.print_wrapped(phrase, color="1;36")
-    return wizard.ask("Type the exact line to confirm, or press Enter to cancel") == phrase
+    wizard.confirmation_instructions(phrase)
+    return wizard.ask("Confirmation") == phrase
 
 
 def _bind(agent, review):
@@ -452,7 +452,7 @@ def _run(row, recheck, dry_run):
                 "This review counts stored data and compares content hashes for nonempty tables. "
                 "Rows and object keys stay out of review files. AWS read charges may apply."
             )
-            if wizard.ask_yes_no("Inspect the listed storage? Type yes") != "yes":
+            if wizard.ask_yes_no("Inspect the listed storage?") != "yes":
                 return 0
             review["reset"] = _snapshot(agent, review, recheck=False)
         if not _approval(review):

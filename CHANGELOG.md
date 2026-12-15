@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.14.0 (unreleased)
+
+- Use named guided approvals with a safe initial selection. Keep exact
+  target confirmations for destructive AWS operations.
+- Ask for workspace values directly, label website and terminal steps,
+  and reveal the saved connection JSON only on request.
+- Review storage changes for the selected account and Regions before writes.
+  Show storage observations and the original plan on pause.
+- Compare packaged rules, notification flags and required event sources.
+  Report deployment, activation, rule storage, evaluation and collection
+  separately. Retained detection indexing does not replay past events.
+- Check earlier Fleet registration and removal attempts before further action.
+  Keep feature dry runs and failed Core preparations from changing local settings.
+- Keep command help local. Run `ocdr doctor` for offline checks and
+  `ocdr --deployment NAME doctor` for a specific deployment.
+- Distinguish AWS identity read failures and support `install preflight
+  --require-all` for scripts that need every requested Region to pass.
+
 ## 0.13.0 (unreleased)
 
 - Default guided Core source builds to the verified public v1.3.1 release.

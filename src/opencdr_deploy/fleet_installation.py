@@ -103,23 +103,19 @@ def present_connection(saved, bundle):
     from . import guided_wizard as wizard
 
     wizard.heading("Control Plane connection file ready")
-    wizard.print_wrapped("✓ Verified in AWS and saved privately", color="32")
+    wizard.print_wrapped("OpenCDR verified the AWS export and saved it privately.", color="32")
     print(f"  {saved}")
-    wizard.print_wrapped(
-        "In the same workspace, open Fleet → Setup. Select this file or paste its entire "
-        "JSON into “Paste Fleet connection JSON”, then select Connect Fleet Manager."
-    )
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        return
-    wizard.print_wrapped("Anyone viewing your terminal can see the private JSON.", color="33")
+    reveal = False
     try:
-        action = wizard.choose(
-            "Control Plane connection",
-            {"show": "Show private JSON to copy now", "skip": "Keep the file private and continue"},
-        )
-        if action != "show" or not (sys.stdin.isatty() and sys.stdout.isatty()):
-            return
-        # Verify again after the prompt. Never echo arbitrary file contents or a local plan.
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            wizard.print_wrapped(
+                "If you show the JSON, others can see it. Terminal scrollback may retain it.",
+                color="33",
+            )
+            reveal = wizard.decide(
+                "Show the private connection JSON here?", "Show private JSON", cancel="Keep private"
+            )
+        # Verify again before display or import guidance, even when keeping the file private.
         guide.read_pinned_json(
             Path(saved), guide.artifacts.sha256(guide.encode(bundle)), private=True
         )
@@ -132,9 +128,18 @@ def present_connection(saved, bundle):
             color="33",
         )
         return
-    wizard.heading("Copy this JSON into Fleet → Setup")
-    print(guide.encode(bundle).decode(), end="")
-    wizard.print_wrapped("Select Connect Fleet Manager in the Control Plane to finish.", color="36")
+    if reveal and sys.stdin.isatty() and sys.stdout.isatty():
+        wizard.heading("Copy the complete connection JSON")
+        print(guide.encode(bundle).decode(), end="")
+    print()
+    wizard.print_wrapped(
+        "Back in the Control Plane website", indent="3  ", continuation="   ", color="1"
+    )
+    wizard.print_wrapped(
+        "Return to Fleet Manager → Setup in the same workspace. Paste the complete file "
+        "contents into “Paste Fleet connection JSON” and select Connect Fleet Manager. "
+        "The website will check access to this Fleet."
+    )
 
 
 def export_hosted(args, config, *, present=False):

@@ -291,8 +291,8 @@ def test_confirmed_aws_removal_requires_exact_event_and_retained_storage(setup):
     env = setup
     out = env.invoke(*env.command, "--aws", replies=["details", env.phrase])
     assert "WorkerA" in out and "retained" in out
-    assert "Type exactly: " + env.phrase in out
-    assert "Type details to inspect every resource. Press Enter to cancel." in out
+    assert "To confirm, enter the full line below. " + env.phrase in out
+    assert "details Inspect every resource Enter Cancel" in out
     env.cfn.delete_stack.assert_called_once()
     env.cfn.describe_stack_events.assert_called_with(StackName=env.stack_id)
     env.ddb.delete_table.assert_not_called()
@@ -328,9 +328,14 @@ def test_unapproved_or_unverified_stack_cannot_pause_workers_or_disappear(setup,
     assert env.ref in env.invoke("list")
 
 
+@pytest.mark.parametrize("setup", ["core", "fleet"], indirect=True)
 @pytest.mark.parametrize("missing", ["event", "retained-table"])
 def test_lost_ack_observes_only_original_token_and_keeps_entry_without_proof(setup, missing):
+    import shlex
+
     env = setup
+    check = [*env.command, "--aws", "--dry-run"]
+    command = shlex.join(["ocdr", "--registry", str(env.registry), *check])
 
     def lost(**kwargs):
         env.delete(**kwargs)
@@ -339,26 +344,97 @@ def test_lost_ack_observes_only_original_token_and_keeps_entry_without_proof(set
         )
 
     env.cfn.delete_stack.side_effect = lost
-    env.invoke(*env.command, "--aws", replies=[env.phrase], expected=1)
+    out = env.invoke(*env.command, "--aws", replies=[env.phrase], expected=1)
+    assert "AWS removal outcome unknown" in out and "Submission attempt recorded locally" in out
+    assert "failed" not in out.lower() and command in out
+    assert "Workers may be paused" in out and "No new deletion" in out
     assert env.journal("submit").exists() and env.ref in env.invoke("list")
     env.invoke(*env.command, "--local", expected=1)
     menu = env.invoke(*env.command, replies=["Cancel"])
     assert "Review the existing AWS removal" in menu and "Remove local record only" not in menu
     event = env.cfn.describe_stack_events.return_value["StackEvents"][0]
     original = event["ClientRequestToken"]
+    assert f"Original operation · {original}" in out and f"Original stack · {env.stack_id}" in out
     if missing == "event":
         event["ClientRequestToken"] = "unrelated"
     else:
         env.ddb.describe_table.side_effect = ClientError(
             {"Error": {"Code": "ResourceNotFoundException"}}, "DescribeTable"
         )
-    env.invoke(*env.command, "--aws", expected=1)
-    assert not env.journal("done").exists() and env.ref in env.invoke("list")
+    for args in (check, [*env.command, "--aws"]):
+        out = env.invoke(*args, tty=args != check, expected=1)
+        assert command in out and original in out and "failed" not in out.lower()
+        if missing == "event":
+            assert "AWS removal outcome unknown" in out
+        else:
+            assert "AWS confirmed stack deletion. Retained storage is unverified" in out
+        assert not env.journal("done").exists() and env.ref in env.invoke("list")
     event["ClientRequestToken"] = original
     env.ddb.describe_table.side_effect = None
+    before = {p: p.read_bytes() for p in env.registry.parent.iterdir() if p.is_file()}
+    out = env.invoke(*check, tty=False)
+    assert "Read-only check" in out and "AWS confirmed the original removal" in out
+    assert before == {p: p.read_bytes() for p in env.registry.parent.iterdir() if p.is_file()}
+    assert not env.journal("done").exists() and env.ref in env.invoke("list")
     env.invoke(*env.command, "--aws")
     assert env.ref not in env.invoke("list") and env.journal("done").exists()
     assert env.workers.writes == [PREFIX + "first"]
+    env.cfn.delete_stack.assert_called_once()
+
+
+@pytest.mark.parametrize("error", [TimeoutError, KeyboardInterrupt])
+def test_interrupt_after_claim_cannot_replay_even_if_the_stack_is_unchanged(setup, error):
+    env = setup
+    env.cfn.delete_stack.side_effect = error
+    out = env.invoke(*env.command, "--aws", replies=[env.phrase], expected=1)
+    token = guide.read_json(env.journal("review"), private=True)["token"]
+    assert "AWS removal outcome unknown" in out and token in out
+    assert env.stack["StackStatus"] == "CREATE_COMPLETE"
+    assert env.journal("submit").exists() and not env.journal("done").exists()
+    env.cfn.delete_stack.side_effect = AssertionError
+    for dry_run in (True, False):
+        extra = ["--dry-run"] if dry_run else []
+        out = env.invoke(*env.command, "--aws", *extra, tty=not dry_run, expected=1)
+        assert "AWS removal outcome unknown" in out and token in out
+    env.cfn.describe_stacks.side_effect = TimeoutError("private error")
+    out = env.invoke(*env.command, "--aws", "--dry-run", tty=False, expected=1)
+    assert "AWS removal outcome unknown" in out and token in out
+    assert env.ref in env.invoke("list") and not env.journal("done").exists()
+    env.cfn.delete_stack.assert_called_once()
+    assert env.workers.writes == [PREFIX + "first"]
+
+
+def test_orphaned_submission_marker_blocks_local_and_aws_removal(setup):
+    env = setup
+    guide.private_write(env.journal("submit"), {"review_sha256": "a" * 64})
+    env.invoke(*env.command, "--local", expected=1)
+    env.invoke(*env.command, "--aws", expected=1)
+    assert env.ref in env.invoke("list")
+    env.factory.assert_not_called()
+
+
+def test_terminal_failure_requires_the_original_stack_and_request_token(setup):
+    env = setup
+    env.cfn.delete_stack.side_effect = TimeoutError
+    env.invoke(*env.command, "--aws", replies=[env.phrase], expected=1)
+    token = guide.read_json(env.journal("review"), private=True)["token"]
+    env.stack["StackStatus"] = "DELETE_IN_PROGRESS"
+    check = [*env.command, "--aws", "--dry-run"]
+    assert "deletion in progress" in env.invoke(*check, tty=False, expected=1)
+    env.stack["StackStatus"] = "DELETE_FAILED"
+    event = {
+        "StackId": env.stack_id,
+        "PhysicalResourceId": env.stack_id,
+        "ResourceType": "AWS::CloudFormation::Stack",
+        "ResourceStatus": "DELETE_FAILED",
+        "ClientRequestToken": "unrelated",
+    }
+    env.cfn.describe_stack_events.return_value = {"StackEvents": [event]}
+    assert "outcome unknown" in env.invoke(*check, tty=False, expected=1)
+    event["ClientRequestToken"] = token
+    out = env.invoke(*check, tty=False, expected=1)
+    assert "original removal failed" in out and token in out
+    assert env.ref in env.invoke("list") and not env.journal("done").exists()
     env.cfn.delete_stack.assert_called_once()
 
 
@@ -378,7 +454,9 @@ def test_interrupted_worker_drain_requires_fresh_approval_and_reuses_review(setu
     env = setup
     with monkeypatch.context() as patch:
         patch.setattr(uninstall.time, "sleep", Mock(side_effect=KeyboardInterrupt))
-        env.invoke(*env.command, "--aws", replies=[env.phrase], expected=1)
+        out = env.invoke(*env.command, "--aws", replies=[env.phrase], expected=1)
+        assert "Stack deletion was not submitted" in out and "Workers may be paused" in out
+        assert "Submission attempt recorded" not in out
     assert env.workers.writes == [PREFIX + "first"]
     review = guide.read_json(env.journal("review"), private=True)
     assert review["plan"]["workers"][0]["concurrency"] is None
@@ -434,8 +512,9 @@ def test_registry_only_core_cannot_bypass_original_dependency_review(setup):
 stackset_setup = stackset.installed
 
 
+@pytest.mark.parametrize("missing_ack", [False, True])
 def test_cli_single_stackset_member_rechecks_fleet_and_claims_before_delete(
-    setup, request, monkeypatch
+    setup, request, monkeypatch, missing_ack
 ):
     env = setup
     release = stackset.release
@@ -558,10 +637,19 @@ def test_cli_single_stackset_member_rechecks_fleet_and_claims_before_delete(
         admin.instances.clear()
         admin.cfn.describe_stack_instance.side_effect = stackset.cf_error("StackInstanceNotFound")
         env.stack["StackStatus"] = "DELETE_COMPLETE"
+        if missing_ack:
+            raise TimeoutError("private error")
         return {"OperationId": token}
 
     admin.cfn.delete_stack_instances.side_effect = delete
-    env.invoke(*command, replies=[f"uninstall {account} {REGION} {member.stage} core"])
+    phrase = f"uninstall {account} {REGION} {member.stage} core"
+    out = env.invoke(*command, replies=[phrase], expected=1 if missing_ack else 0)
+    if missing_ack:
+        assert "AWS removal outcome unknown" in out and member.stack_id in out
+        assert admin.cfn.delete_stack_instances.call_args.kwargs["OperationId"] in out
+        assert "Read-only check" in env.invoke(*command, "--dry-run", tty=False)
+        assert ref in env.invoke("list")
+        env.invoke(*command)
     admin.cfn.delete_stack_instances.assert_called_once()
     admin.cfn.delete_stack_set.assert_not_called()
     env.cfn.delete_stack.assert_not_called()

@@ -93,6 +93,91 @@ def _private_folder(registry_path, agent_id):
     return root / agent_id
 
 
+def _claim(folder, fleet):
+    # Both entry points verify this Fleet identity. Names, AWS profiles, output paths
+    # and management URL aliases must not give the same agent another submission.
+    scope = [
+        fleet.get("security_account_id", fleet.get("account_id")),
+        fleet["region"],
+        fleet["stage"],
+    ]
+    return folder / (guide.artifacts.sha256(guide.encode(scope)) + ".registration.json")
+
+
+def _pending(claim, body):
+    if not claim.exists() and not claim.is_symlink():
+        return False
+    try:
+        prior = guide.read_json(claim, private=True)
+    except (OSError, FleetManagerError):
+        raise FleetManagerError(
+            "The original registration record could not be verified. Check this agent in Fleet."
+        ) from None
+    guide.require(
+        prior
+        == {
+            "agent_id": body["agent_id"],
+            "registration_sha256": guide.artifacts.sha256(guide.encode(body)),
+        },
+        "A different registration was attempted for this Fleet and agent. "
+        "Check the original request in Fleet Manager before changing it.",
+    )
+    return True
+
+
+def _legacy_attempt(registry_path, registry, folder, fleet, agent_id):
+    """Recognize earlier wizard attempts that predate the common reservation."""
+    # A 0.13 standalone claim stores only a hash of the physical stack ARN.
+    # File mode has no verified ARN. Never guess a match or request new AWS access.
+    if any(folder.glob("*.attempt.json")):
+        return True
+    for row in installation_commands._visible(registry_path, registry):
+        if row.part != "core" or row.source not in {"guided", "stackset"}:
+            continue
+        claim = guide.companion(row.path, agent_id, "register-started.json")
+        if claim.exists() or claim.is_symlink():
+            original = guide.read_plan(row.path, row.plan_sha256)
+            if "fleet" in original and _claim(folder, original["fleet"]) == _claim(folder, fleet):
+                return True
+    return False
+
+
+def file_attempt(registry_path, registry, fleet, api, body):
+    """Keep the first noninteractive POST unchanged. A retry can only reconcile."""
+    existing = registry_path.parent / "agents" / body["agent_id"]
+    previous = existing.exists()
+    folder = _private_folder(registry_path, body["agent_id"])
+    claim = _claim(folder, fleet)
+    if not _pending(claim, body) and not (
+        previous and _legacy_attempt(registry_path, registry, folder, fleet, body["agent_id"])
+    ):
+        return claim, None
+    try:
+        observed = registration.check_agent(api, body)
+        if observed["state"] == "registered":
+            registration.require_existing_member(api, body, observed["registration_revision"])
+            return claim, {"agent_id": body["agent_id"], "reconciled": True, **observed}
+    except FleetManagerError as error:
+        raise FleetManagerError(
+            f"{error} Check the original registration in Fleet Manager. No registration was sent."
+        ) from error
+    raise FleetManagerError(
+        "The earlier registration is unconfirmed. Check the original agent in Fleet Manager. "
+        "No request was repeated."
+    )
+
+
+def submit_file(api, claim, body):
+    registration.reserve_agent(claim, body, guide.artifacts.sha256(guide.encode(body)))
+    try:
+        return api.request("POST", "/v1/agents", body)
+    except FleetManagerError as error:
+        raise FleetManagerError(
+            "Registration is unconfirmed. Rerun the original command with this Fleet and file "
+            "to check its status. OpenCDR will not resend it."
+        ) from error
+
+
 def _export(folder, output, body):
     path = output.expanduser().absolute() if output is not None else folder / "agent.json"
     pin = guide.artifacts.sha256(guide.encode(body))
@@ -234,7 +319,9 @@ def _register(profile, item, body, path, pin, folder, fleet, original):
         return read(fleet["profile"], reuse.verify, fleet)[2]
 
     api = recheck()
-    claim = folder / (guide.artifacts.sha256(fleet["stack_id"].encode()) + ".attempt.json")
+    claim = _claim(folder, fleet)
+    pending = _pending(claim, body)
+    legacy = folder / (guide.artifacts.sha256(fleet["stack_id"].encode()) + ".attempt.json")
     if original:
         review, status = _review(original, item, body)
     else:
@@ -244,17 +331,23 @@ def _register(profile, item, body, path, pin, folder, fleet, original):
         say("Already registered with this Fleet. No new registration was sent.", color="32")
         return
     guide.require(
-        not claim.exists() and not claim.is_symlink(),
+        not pending and not legacy.exists() and not legacy.is_symlink(),
         "An earlier attempt is unconfirmed. Check this agent in Fleet Manager before continuing.",
     )
     registration.require_unique_member(api, body)
     say(f"Agent · {body['agent_id']}")
     say("This lets Fleet request Core status and detections. Writes and triage stay off.")
     say("This adds one agent. It leaves the Core stack and Fleet polling schedule unchanged.")
-    wizard.confirm(path, pin, "Register this Core with Fleet Manager?", show_review=False)
+    wizard.confirm(
+        path,
+        pin,
+        "Register this Core with Fleet Manager?",
+        action="Register Core",
+        show_review=False,
+    )
     api = recheck()
     if original:
-        registration.apply(review, original[1])
+        registration.apply(review, original[1], agent_claim=claim)
     else:
         try:
             registration.register_once(api, body, claim, pin)
@@ -317,8 +410,6 @@ def run(registry_path, *, fleet=None, core_profile=None, region=None, output=Non
     except (EOFError, KeyboardInterrupt, wizard.Back):
         say("Stopped. Any agent file already saved is still available.")
         return 0
-    except FleetManagerError as error:
-        if str(error) == "No approval recorded for this step":
-            say("Kept the file. No registration sent.")
-            return 0
-        raise
+    except wizard.ApprovalDeclined:
+        say("Kept the file. No registration sent.")
+        return 0

@@ -344,6 +344,14 @@ def _apply(cfn, session, target, draft, key, operation, change, template, stacks
 
 
 def run(profile, account, region, *, stackset, draft, key):
+    receipt = f"deployment-storage/{account}/{region}"
+    result = _setup(profile, account, region, stackset=stackset, draft=draft, key=key)
+    if result and receipt in draft.answers:
+        draft.remember(receipt, "verified")
+    return result
+
+
+def _setup(profile, account, region, *, stackset, draft, key):
     """Use only the authorized install scope and its original storage operation."""
     guide.require(draft is not None, "Run the guided installer to track the bucket operation")
     guide.require(
@@ -392,16 +400,6 @@ def run(profile, account, region, *, stackset, draft, key):
         )
         if existing:
             wizard.print_wrapped("Found an existing AWS bucket change set. Checking its contents.")
-        else:
-            wizard.heading("Configuring required deployment storage")
-            wizard.print_wrapped(
-                f"{target.bucket} · account {account} · Region {region} · profile {profile}"
-            )
-            wizard.print_wrapped(
-                "The bucket is private, encrypted, versioned, and retained. "
-                "S3 storage and requests can incur charges."
-            )
-            wizard.print_wrapped("This step only configures storage for deployment packages.")
         operation = {
             "name": existing or "opencdr-bootstrap-" + uuid.uuid4().hex,
             "upgrade": upgrade,
@@ -420,6 +418,7 @@ def run(profile, account, region, *, stackset, draft, key):
             color="33",
         )
         return None
+    prepared_here = False
     if not change:
         guide.require(
             not stack or operation["upgrade"],
@@ -433,6 +432,9 @@ def run(profile, account, region, *, stackset, draft, key):
             return target.bucket
         if raw:
             wizard.print_wrapped("Resuming preparation with the original request token.")
+        wizard.review_storage(target, upgrade=operation["upgrade"])
+        draft.remember(f"deployment-storage/{account}/{region}", "unconfirmed")
+        prepared_here = True
         wizard.heading("Preparing the AWS bucket change set")
         target.upgrade_existing = operation["upgrade"]
         result = artifacts.prepare_bootstrap(
@@ -466,4 +468,9 @@ def run(profile, account, region, *, stackset, draft, key):
         "AWS could not prepare or apply the bucket change set. "
         f"Check {target.stack} in {region} before resuming the installation.",
     )
+    if not prepared_here:
+        # Never ask for permission on an unverified, foreign change set.
+        _review(cfn, target, operation, change, template)
+        wizard.review_storage(target, upgrade=operation["upgrade"])
+        draft.remember(f"deployment-storage/{account}/{region}", "unconfirmed")
     return _apply(cfn, session, target, draft, key, operation, change, template, stackset)

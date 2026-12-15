@@ -312,7 +312,7 @@ def _prepare(summary, fleet, cfn, stack, scope):
             "AWS has no record of the original preparation. A retry uses the same request "
             "and cannot execute it."
         )
-        if wizard.ask_yes_no("Retry preparing the original change? Type yes") != "yes":
+        if wizard.ask_yes_no("Retry preparing the original change?") != "yes":
             return None
         create = True
     if create:
@@ -513,7 +513,7 @@ def activate(summary, reference):
         )
         if (
             _get(summary, "attempt") is None
-            and wizard.ask_yes_no("Prepare the polling change for review? Type yes") != "yes"
+            and wizard.ask_yes_no("Prepare the polling change for review?") != "yes"
         ):
             say("Polling stays paused. " + RESUME)
             return
@@ -531,6 +531,7 @@ def activate(summary, reference):
             _path(summary, "review"),
             digest(review),
             "Enable detection collection for the entire Fleet?",
+            action="Enable collection",
             digest=digest,
             show_review=False,
         )

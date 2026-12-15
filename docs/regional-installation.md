@@ -1,8 +1,8 @@
 # Regional installation and AWS preflight
 
 Run `ocdr install` in a terminal with access to your named AWS profiles.
-For multiple AWS accounts, start with **Fleet Manager installation**. For one
-independent account, go straight to **OpenCDR Core installation**. Fleet
+For multiple AWS accounts, start with **Install Fleet Manager**. For one
+independent account, go straight to **Install OpenCDR Core**. Fleet
 Manager manages Core agents. Core runs detections in the accounts and Regions
 you select.
 
@@ -76,8 +76,8 @@ To check a profile independently, run
 Review the missing changes. Enabling trusted access lets CloudFormation use
 Organizations. Registering the Fleet account as a delegated administrator
 gives it [StackSets authority across the Organization](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/stacksets-orgs-delegated-admin.html).
-The Core target list is separate. Type `details` to see the full review
-and `yes` only if authorized. While confirmation is pending, the installer
+The Core target list is separate. Select **View details** to see the
+full review. Choose the named action only if authorized. While confirmation is pending, the installer
 shows elapsed time and checks AWS every five seconds, then every 30 seconds
 after five minutes. Press Ctrl+C to pause and use `ocdr install delegate`
 to resume. Checks never resubmit an accepted change. If Fleet runs in
@@ -137,7 +137,7 @@ partial, only the verified accounts shown can be selected.
 
 StackSets deploys Core centrally. The installer also needs
 [member permissions](stacksets-implementation-guidelines.md#member-account-roles)
-to check each target, verify the deployed code, backfill events and activate
+to check each target, verify the deployed code, index retained detections and activate
 detections. With a named AWS CLI v2 IAM Identity Center session you can do
 this without setting up a local profile for each account.
 
@@ -196,7 +196,20 @@ Fleet v0.2.0 supports the [separate workspace connection](#connect-a-workspace-l
 when the installer verifies its IAM observer API. StackSet operation reporting
 requires a compatible newer build.
 
+### Require every selected Region to pass preflight
+
+By default, a partial preflight can return exit code 0. Use
+`ocdr install preflight --profile team --region us-east-1 --region us-west-2 --require-all`
+to keep the same JSON report and return 1 unless both Regions are available.
+This requires at least one explicit Region. Write permissions remain advisory.
+
 ## Set up the deployment bucket
+
+After read-only identity checks, OpenCDR reuses verified storage automatically.
+Before a required write, review the selected account and bucket names. One
+review covers the listed Regions for this preparation pass. Policy changes
+require separate approval. Choosing **Pause setup** leaves earlier changes in
+place. Keep the draft and resume the same installation to check pending changes.
 
 Automatic setup uses a small CloudFormation stack in the deployment account.
 It creates a private encrypted versioned bucket before the Lambda ZIP and
@@ -255,9 +268,9 @@ keep their original settings. Activation and registration remain per account.
 
 ### Core ZIP access for member accounts
 
-When a new StackSet needs cross-account access, **Apply core infrastructure**
-shows the exact ZIP, member accounts, Organization and role pattern. Enter
-`details` to inspect the full change. Approval lets CloudFormation update the
+When a new StackSet needs cross-account access, **Deploy Core**
+shows the exact ZIP, member accounts, Organization and role pattern. Select
+**View details** to inspect the full change. Approval lets CloudFormation update the
 policy on the original OpenCDR deployment bucket before Core rolls out.
 Use a deployment profile that can inspect the stack and bucket, create and
 execute change sets and update the bucket policy. Leave other changes to
@@ -390,8 +403,8 @@ administrator. Do not recreate tags, delete storage or start a new plan to
 bypass this check. A resource name or a DELETE_SKIPPED event alone cannot
 prove ownership.
 
-**Review the changes.** Enter `details` for the exact review, `yes` to
-approve, or press Enter to pause. The approval lasts 24 hours. An eligible
+**Review the changes.** Select **View details** for the exact review.
+Approve the named recovery action or keep **Pause setup** selected. The approval lasts 24 hours. An eligible
 recovery keeps every account on `prod` and performs these steps.
 
 1. Verify both immutable deployment objects. If needed, update the managed
@@ -462,7 +475,8 @@ you defer rule setup. The installer leaves your trail selectors unchanged.
    changes to trusted access or delegated administration. The installer
    checks deployment and saves the StackSet receipt before activating members.
 2. **Index retained detections.** Core gives older functions 16 minutes from the
-   last deployment change to finish. The timer shows only the time remaining.
+   last deployment change to finish. The timer shows the remaining time and
+   the next check. Indexing existing detections does not replay old AWS events.
    The installer checks the same job again when the wait ends. Each approval
    covers up to 100 calls for that job in one account and Region, processing
    at most 10 items per batch. If more batches are needed, resume the plan
@@ -578,7 +592,9 @@ decision to the Fleet administrator.
 This is the last step in guided Core installation. Choose once for all verified
 Core accounts and Regions with an empty rule catalog. A forwarding Region uses
 the package on its home Core. Review the affected targets and profiles before
-you approve. **Set up later** leaves the rule catalog unchanged.
+you approve. **Set up later** leaves the rule catalog unchanged. Select
+**Compare rules and required event sources** for the bundled rules,
+their notification settings and their input requirements.
 
 | Package | Enabled rules | Rules configured to notify | Focus |
 | --- | ---: | ---: | --- |
@@ -607,7 +623,7 @@ the displayed IAM identity as sole reviewer with self-approval and grants
 30 minutes of access for the selected package only. Every session of that
 IAM role shares this access. The policy remains after the grant expires.
 This approval leaves AWS IAM unchanged. The installer then asks you to
-approve the actual package. Type `details` to inspect the exact rules.
+approve the actual package. Select **View details** to inspect the exact rules.
 
 **Existing review policy.** The installer keeps existing grants and approval
 requirements. If another reviewer is required, share the displayed review ID
@@ -623,16 +639,19 @@ are reported separately for each account and Region.
 
 ## Connect a workspace later
 
-For Fleet Manager installed here, choose **Connect to Control Plane** after
-installation or run `ocdr install connect` later. Download the installer input
-from your workspace and supply its private local path. If **I don’t see
-this output** shows two values, type `/paste` to enter
-`PlatformBootstrapRoleArn` and `PlatformExternalId` privately. Review the
-requested AWS changes. After verification, import `*.fleet.connection.json`
-into that workspace or select **Show private JSON to copy now** in a private
-terminal. Choose **View Control Plane connection JSON** in **What next?** to
-verify the connection again and copy it. Never paste the local Core setup file
-`*.fleet.installation.json`.
+1. **Control Plane website.** Open **Fleet Manager → Setup** in this workspace.
+   Find the Role ARN (`PlatformBootstrapRoleArn`) and External ID
+   (`PlatformExternalId`). Older pages may show them under **I don’t see
+   this output**.
+2. **Terminal.** Choose **Connect to Control Plane** or run `ocdr install connect`.
+   Enter both values, one at a time. The fields are visible. If you need
+   hidden input, enter `/paste` at Role ARN. You can also enter the path to
+   the private installer input there. Review the AWS changes. After verification
+   the installer saves `*.fleet.connection.json`. Choose **Show private JSON**
+   only if the screen and scrollback are private.
+3. **Control Plane website.** Return to the same workspace, paste the entire
+   connection JSON, select **Connect Fleet Manager** and check the result.
+   Keep `*.fleet.installation.json` for the local Core setup only.
 
 ### Connecting Fleet v0.2.0
 

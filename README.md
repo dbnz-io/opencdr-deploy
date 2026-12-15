@@ -37,7 +37,8 @@ ocdr --version
 Python 3.11 or newer is required. The [prebuilt release workflow](docs/prebuilt-releases.md)
 uses Python and AWS credentials for Core and Fleet installation. Source builds require the tools used by
 that Core release: AWS CLI, Node/npm, Serverless Framework, Docker, `jq`, and
-Python 3.12. `ocdr doctor` checks the selected installation.
+Python 3.12. Run `ocdr doctor` for a local check of tools and profiles.
+Use `ocdr --deployment NAME doctor` to check a registered installation in AWS.
 In each new terminal, run `. "$HOME/.opencdr-tools/bin/activate"` to use the
 installed tool. These shell commands apply to macOS/Linux or Windows WSL.
 
@@ -79,10 +80,29 @@ and Esc or `/back` to go back during setup. Type `/exit` to pause.
 `NO_COLOR=1` turns off colors. Type `/stage` at a Region prompt to
 change the default environment name, `prod`.
 
-Review steps display **Type exactly:** followed by the required confirmation on
-its own indented line in bold cyan. Explanations and the `details` / Enter
-options stay separate. The label and spacing remain when color is disabled;
-only the requested confirmation approves the action.
+### Review a change
+
+Each guided review shows its scope and the action it authorizes. For example,
+
+```text
+Review the Core deployment
+  AWS account 123456789012 · us-east-1 · prod
+
+  Choose an action
+ > 1. Pause setup
+   2. View details
+   3. Deploy Core
+```
+
+Use the arrows or a number to move the pointer. Press Enter to choose.
+Returning from **View details** puts the pointer back on **Pause setup**.
+In simple mode enter the number and press Enter. Blank Enter takes the
+first, safe option on an approval. Removal of AWS resources still requires
+the displayed line identifying the target. Typing `yes` cannot delete them.
+
+The default uses your terminal palette. Set `OCDR_THEME=dark` or
+`OCDR_THEME=light` for the Uninvited accent on a true-color terminal.
+Use `NO_COLOR=1` for no color or `OCDR_SIMPLE_TERMINAL=1` for linear output.
 
 The installer checks the selected AWS profiles and discovers the account IDs,
 Regions and eligible Organization targets. It checks for a verified package
@@ -97,12 +117,14 @@ and **Build from a local checkout** for patches. Saved plans keep their
 verified package. If no Core tag is compatible, **Review local Core** lets
 you inspect a detected checkout and approve a fresh build.
 
-After installation access is authorized, OpenCDR automatically sets up or
-reuses private regional S3 storage for deployment packages. The bucket stays
-in AWS after uninstall and can incur charges.
+AWS identity checks are read-only. OpenCDR reuses verified regional S3
+storage automatically. When storage changes are required, review the
+deployment account and Regions before OpenCDR creates missing buckets
+or updates verified legacy policies. Buckets and versions remain after
+uninstall and can incur charges. Pausing keeps previous AWS changes.
 
-Review the application changes before typing `yes`. At an infrastructure approval,
-type `details` to inspect the exact plan or change set. After approval, the
+Select **View details** to inspect the plan or change set. Approve
+preparation and deployment separately. After approval, the
 installer monitors AWS, waits for Core's safety window, and guides the
 indexing of retained detections, feed activation and read-only Fleet
 registration. For a new, dedicated Fleet the wizard offers to turn on polling
@@ -140,13 +162,19 @@ See
 
 ### Optional workspace connection
 
-Fleet saves a private local configuration for Core. To connect the verified
-Fleet to the Control Plane, select **Connect to Control Plane** after installation
-or run `ocdr install connect` later. Supply the installer input from the workspace,
-or use `/paste` for the two workspace bootstrap values. Review the read-only
-observer role and connection secret. Import the saved `*.fleet.connection.json`
-or select **Show private JSON to copy now**. The separate
-`*.fleet.installation.json` is only for Core setup. Keep both files private.
+1. **Control Plane website.** In your workspace, open **Fleet Manager → Setup**.
+   Find **PlatformBootstrapRoleArn** and **PlatformExternalId**. Older pages
+   may list them under **I don’t see this output**.
+2. **Terminal.** Choose **Connect saved Fleet to the Control Plane** in
+   `ocdr install` or run `ocdr install connect`. Paste the Role ARN and External ID
+   into their visible fields. Enter `/paste` at Role ARN for hidden input,
+   or enter a private installer input file path. Review the proposed observer
+   access and AWS changes. After verification, keep the saved file private
+   or choose **Show private JSON** in a private terminal.
+3. **Control Plane website.** Return to the same workspace, paste the
+   full `*.fleet.connection.json` contents and choose **Connect Fleet Manager**.
+   Check the website result. The local `*.fleet.installation.json` is for
+   Core setup. Keep both files private.
 
 For a standalone Core that requires its own Control Plane observer, use
 the [manual standalone setup](docs/manual-installation.md) with the workspace
@@ -268,6 +296,10 @@ with the file only or review registration with Fleet Manager. See the
 [existing Core guide](docs/regional-installation.md#get-agentjson-from-an-existing-core).
 
 For manual registration, `--file` submits the document without a confirmation prompt.
+If the response is lost, keep the original registry directory and agent file.
+Retrying with the same Fleet and agent checks the recorded attempt. Switching
+to the guided command cannot safely start a second registration. This protection
+depends on the same local records. It cannot coordinate separate workstations.
 Copy the [agent example](https://github.com/dbnz-io/opencdr-deploy/blob/main/examples/fleet-agent.json) to `agent.json`. Set its actual
 AWS account, region, Core stage and API URL. Start with `allow_writes: false`.
 The reviewed file contains no credentials.
@@ -452,8 +484,10 @@ ocdr installations show customer-production
 Managed releases default to `https://github.com/dbnz-io/opencdr.git` and
 `~/.local/share/opencdr-deploy/core`. Override those with
 `--core-repository-url` and `--source-root`. Only version-shaped immutable tags
-such as `v1.3.1` are accepted. Old versions are retained, so rollback means
-running `installations upgrade` with the previous tag. Removing a registry
+such as `v1.3.1` are accepted. Use `installations upgrade` with the previous
+tag to select the older source locally. With `--prepare` the selection changes
+only after successful preparation. This command leaves the deployed AWS runtime
+unchanged. Removing a registry
 entry does not delete managed source or AWS resources.
 
 AWS credentials remain in the normal AWS configuration or IAM Identity Center
@@ -569,6 +603,11 @@ duplicate registrations for the same known AWS deployment before source changes.
 
 ## Manage features
 
+Use `features set --dry-run` to inspect the proposed settings without
+saving them. With `--deploy`, OpenCDR saves the new settings locally only
+after deployment succeeds. A failed response can still require checking
+the original AWS deployment before trying again.
+
 ```bash
 "${DEPLOY[@]}" features show
 
@@ -587,6 +626,9 @@ Serverless parameters can be registered without upgrading this tool:
 ```
 
 ## Operate Core
+
+Use `ocdr manage --help` for the local command guide. To forward help
+to the selected Core script, use `ocdr --deployment NAME manage -- --help`.
 
 `ocdr` is the supported operator interface. It selects the correct
 Core release, AWS profile, account, region, and stage before invoking a

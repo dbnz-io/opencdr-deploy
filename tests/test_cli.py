@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import json
 import subprocess
 from pathlib import Path
@@ -796,3 +797,403 @@ def test_multi_account_apply_requires_stacksets_plan_unless_explicitly_independe
 
     assert deploy.main([*argv, "--per-account"]) == 0
     assert attempted == ["111111111111", "222222222222"]
+
+
+@pytest.fixture
+def feature_registry(tmp_path):
+    path = tmp_path / "registry.json"
+    item = dict(deployment(), expected_account_id="111111111111")
+    deploy.save_registry(path, {"version": 1, "deployments": {"one": item, "two": deployment()}})
+    return path, ["--registry", str(path), "--deployment", "one", "features", "set"]
+
+
+def _snapshot(path):
+    stat = path.stat()
+    return path.read_bytes(), stat.st_mode, stat.st_mtime_ns, stat.st_ino
+
+
+@pytest.mark.parametrize("options", [[], ["--deploy"]])
+def test_feature_preview_never_saves_or_runs_commands(
+    feature_registry, options, monkeypatch, capsys
+):
+    path, command = feature_registry
+    before = _snapshot(path)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("external command"))
+    monkeypatch.setattr(deploy, "save_registry", lambda *a: pytest.fail("unexpected save"))
+    args = [*command, "archiveEnabled=true", "custom=private-data", *options, "--dry-run"]
+    assert deploy.main(args) == 0
+    preview = capsys.readouterr().out
+    assert "archiveEnabled  false -> true" in preview and "Nothing saved" in preview
+    assert "private-data" not in preview and "custom" in preview
+    assert _snapshot(path) == before
+
+
+@pytest.mark.parametrize("failure", ["invalid", "mismatch", "package", "deploy", "interrupted"])
+def test_feature_failures_leave_desired_state_untouched(feature_registry, failure, monkeypatch):
+    path, command = feature_registry
+    before = _snapshot(path)
+
+    def account(*_):
+        assert failure != "invalid"
+        return {"Account": "222222222222" if failure == "mismatch" else "111111111111"}
+
+    def package(*a, **kwargs):
+        assert failure in {"package", "deploy", "interrupted"}
+        if failure == "package":
+            raise deploy.DeployError("Package rejected")
+
+    def submit(*a, **kwargs):
+        assert failure in {"deploy", "interrupted"}
+        if failure == "interrupted":
+            raise KeyboardInterrupt
+        raise deploy.DeployError("Deploy rejected")
+
+    monkeypatch.setattr(deploy, "aws_json", account)
+    monkeypatch.setattr(deploy, "package_deployment", package)
+    monkeypatch.setattr(deploy, "deploy_artifact", submit)
+    monkeypatch.setattr(deploy, "save_registry", lambda *a: pytest.fail("unexpected save"))
+    value = "invalid" if failure == "invalid" else "true"
+    with pytest.raises(KeyboardInterrupt if failure == "interrupted" else SystemExit) as exc:
+        deploy.main([*command, "other=value", f"archiveEnabled={value}", "--deploy"])
+    if failure != "interrupted":
+        assert exc.value.code == 2
+    assert _snapshot(path) == before
+
+
+@pytest.mark.parametrize("should_deploy", [True, False])
+def test_feature_save_once_after_success(feature_registry, should_deploy, monkeypatch):
+    path, command = feature_registry
+    original = deploy.read_registry(path)
+    events = []
+    save = deploy.save_registry
+
+    def checked_save(path, proposed):
+        events.append("save")
+        assert deploy.read_registry(path) == original
+        save(path, proposed)
+
+    def package(name, item, *_args, **_kwargs):
+        assert name == "one" and item["parameters"]["archiveEnabled"] == "true"
+        events.append("package")
+        return "artifact"
+
+    def submit(name, item, artifact, **_kwargs):
+        assert name == "one" and item["parameters"]["archiveEnabled"] == "true"
+        assert artifact == "artifact"
+        events.append("deploy")
+
+    monkeypatch.setattr(deploy, "save_registry", checked_save)
+    monkeypatch.setattr(deploy, "verify_expected_account", lambda _: events.append("verify"))
+    monkeypatch.setattr(deploy, "package_deployment", package)
+    monkeypatch.setattr(deploy, "deploy_artifact", submit)
+    flags = ["--deploy"] if should_deploy else []
+    assert deploy.main([*command, "archiveEnabled=true", *flags]) == 0
+    assert events == (["verify", "package", "deploy", "save"] if should_deploy else ["save"])
+    original["deployments"]["one"]["parameters"]["archiveEnabled"] = "true"
+    assert deploy.read_registry(path) == original
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_feature_save_retains_concurrent_registry_check(feature_registry, monkeypatch, capsys):
+    path, command = feature_registry
+    concurrent = deploy.read_registry(path)
+    concurrent["deployments"]["two"]["stage"] = "changed"
+    monkeypatch.setattr(deploy, "verify_expected_account", lambda _: None)
+    monkeypatch.setattr(deploy, "package_deployment", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        deploy, "deploy_artifact", lambda *a, **kw: deploy.save_registry(path, concurrent)
+    )
+    with pytest.raises(SystemExit) as exc:
+        deploy.main([*command, "archiveEnabled=true", "--deploy"])
+    assert exc.value.code == 2
+    assert "local save was not confirmed" in capsys.readouterr().err
+    assert deploy.read_registry(path) == concurrent
+
+
+def test_feature_save_interrupted_before_replace(feature_registry, monkeypatch):
+    path, command = feature_registry
+    before = _snapshot(path)
+    files = set(path.parent.iterdir())
+
+    def interrupt(fd):
+        raise OSError("write interrupted")
+
+    monkeypatch.setattr(deploy.os, "fsync", interrupt)
+    assert deploy.main([*command, "archiveEnabled=true"]) == 1
+    assert _snapshot(path) == before
+    assert set(path.parent.iterdir()) == files
+
+
+def _help_paths(parser, prefix=()):
+    yield prefix
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for name, child in action.choices.items():
+                yield from _help_paths(child, (*prefix, name))
+
+
+@pytest.mark.parametrize("flag", ["-h", "--help"])
+def test_every_help_path_is_local(flag, monkeypatch, tmp_path, capsys):
+    registry = tmp_path / "bad-registry"
+    registry.write_text("broken")
+    parser = deploy.build_parser()
+    monkeypatch.setattr(deploy, "build_parser", lambda: parser)
+    monkeypatch.setattr(deploy, "load_registry", lambda _: pytest.fail("registry read"))
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("external command"))
+    for path in _help_paths(parser):
+        with pytest.raises(SystemExit) as exc:
+            deploy.main([f"--registry={registry}", *path, flag])
+        output = capsys.readouterr()
+        assert exc.value.code == 0, (path, output.err)
+        assert output.out and not output.err
+        if not path:
+            assert output.out.index("Start here") < output.out.index("Commands")
+            assert "ocdr install connect" in output.out
+        if path == ("coverage", "accounts"):
+            assert "-- --help" in output.out
+
+
+@pytest.mark.parametrize("width", [32, 40, 80, 120])
+def test_root_help_keeps_tasks_readable(width, monkeypatch):
+    monkeypatch.setenv("COLUMNS", str(width))
+    tasks = deploy.build_parser().format_help().split("Start here\n")[1].split("\n\n")[0]
+    assert "ocdr install connect" in tasks
+    assert all(len(row) <= width for row in tasks.splitlines())
+
+
+@pytest.mark.parametrize("command", [["test", "local"], ["manage"], ["coverage", "accounts"]])
+def test_explicit_delegated_help_preserves_arguments(command, monkeypatch, tmp_path):
+    registry = tmp_path / "registry"
+    deploy.save_registry(registry, {"version": 1, "deployments": {"uninstall": deployment()}})
+    calls = []
+
+    def workflow(_item, _script, args, **_kwargs):
+        calls.append(deploy.child_arguments(args))
+        return 0
+
+    monkeypatch.setattr(deploy, "run_operational_workflow", workflow)
+    argv = [f"--registry={registry}", "--deployment", "uninstall", *command]
+    assert deploy.main([*argv, "--", "--help"]) == 0
+    assert deploy.main([*argv, "--some-option", "--help"]) == 0
+    assert calls == [["--help"], ["--some-option", "--help"]]
+
+
+@pytest.mark.parametrize("verb", ["uninstall", "uninstal", "un-install"])
+def test_uninstall_points_only_to_safe_help(verb, monkeypatch, capsys):
+    monkeypatch.setattr(deploy, "load_registry", lambda _: pytest.fail("registry read"))
+    with pytest.raises(SystemExit) as exc:
+        deploy.main(["--registry", "test", verb, "core", "--aws"])
+    assert exc.value.code == 2
+    message = capsys.readouterr().err
+    assert "ocdr remove --help" in message and "install" not in message
+
+
+def test_upgrade_suggests_named_checkout_help(capsys):
+    with pytest.raises(SystemExit) as exc:
+        deploy.main(["upgrade"])
+    assert exc.value.code == 2
+    assert "ocdr installations upgrade --help" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("source", ["file", "adopted", "configured"])
+def test_iam_http_timeout_covers_identity_and_request(source, monkeypatch, tmp_path):
+    from io import BytesIO
+    from unittest.mock import Mock
+
+    from botocore.credentials import Credentials
+
+    session = Mock()
+    session.get_credentials.return_value = Credentials("test-id", "test-secret", "test-session")
+    monkeypatch.setattr("opencdr_deploy.core_api.open_session", lambda **kw: session)
+    observed = []
+    identity = {"account_id": "111111111111", "home_region": "us-east-1", "stage": "dev"}
+
+    def transport(request, timeout):
+        observed.append((request.full_url.rsplit("/", 1)[-1], timeout))
+        status = {
+            "deployment": identity,
+            "product": "OpenCDR Core",
+            "management_contract_version": "2.0",
+            "capabilities": {"iam_management": True},
+        }
+        reply = BytesIO(json.dumps(status if len(observed) == 1 else {}).encode())
+        reply.code = 200
+        return reply
+
+    monkeypatch.setattr("opencdr_deploy.core_api.open_request", transport)
+    url = "https://abc.execute-api.us-east-1.amazonaws.com/dev"
+    argv = ["api", "request", "GET", "/rules", "--timeout", "2.5"]
+    item = {
+        "api_url": url,
+        "expected_account_id": identity["account_id"],
+        "region": identity["home_region"],
+        "stage": identity["stage"],
+        "aws_profile": "one",
+        "access": "operator",
+    }
+    if source == "file":
+        file = tmp_path / "connection.json"
+        file.write_text(json.dumps({"auth_mode": "iam", "url": url, "deployment": identity}))
+        argv.extend(["--connection", str(file)])
+        item = None
+    elif source == "adopted":
+        item["prebuilt"] = {}
+    else:
+        env = {"OPENCDR_AUTH_MODE": "iam", "OPENCDR_API_URL": url}
+        monkeypatch.setattr(deploy, "api_environment", lambda _: env)
+    assert deploy.api_request(deploy.build_parser().parse_args(argv), item) == 0
+    assert observed == [("status", 2.5), ("rules", 2.5)]
+
+
+@pytest.mark.parametrize("failure", ["exit", "interrupt", "incomplete"])
+def test_managed_upgrade_switches_only_after_prepare_succeeds(
+    failure, tmp_path, monkeypatch, capsys
+):
+    registry = tmp_path / "deployments.json"
+    old = deployment()
+    old["source"] = {"version": "v1.2.0", "repository_url": "https://example.org/core.git"}
+    deploy.save_registry(registry, {"version": 1, "deployments": {"one": old}})
+    before = _snapshot(registry)
+    saves = []
+    save = deploy.save_registry
+    argv = [
+        "--registry",
+        str(registry),
+        "installations",
+        "upgrade",
+        "one",
+        "--core-version",
+        "v1.3.0",
+        "--prepare",
+    ]
+
+    def install(**kwargs):
+        return ROOT, {**old["source"], "version": kwargs["version"]}
+
+    def prepare(item, **kwargs):
+        assert item["source"]["version"] == "v1.3.0"
+        assert _snapshot(registry) == before
+        if failure == "exit":
+            raise subprocess.CalledProcessError(7, "package")
+        if failure == "interrupt":
+            raise KeyboardInterrupt
+        if failure == "incomplete":
+            item["repository"] = str(tmp_path / "incomplete")
+
+    def publish(path, proposal):
+        saves.append(proposal["deployments"]["one"]["source"]["version"])
+        save(path, proposal)
+
+    monkeypatch.setattr(deploy, "install_core_source", install)
+    monkeypatch.setattr(deploy, "prepare_deployment", prepare)
+    monkeypatch.setattr(deploy, "save_registry", publish)
+    if failure == "exit":
+        assert deploy.main(argv) == 7
+    elif failure == "interrupt":
+        with pytest.raises(KeyboardInterrupt):
+            deploy.main(argv)
+    else:
+        with pytest.raises(SystemExit) as exc:
+            deploy.main(argv)
+        assert exc.value.code == 2
+    failed = capsys.readouterr()
+    assert "No new selection was saved" in failed.err
+    assert "Selected Core" not in failed.out
+    assert _snapshot(registry) == before
+    assert saves == []
+
+    failure = None
+    assert deploy.main(argv) == 0
+    success = capsys.readouterr()
+    assert "Selected Core v1.3.0 locally" in success.out
+    assert "AWS runtime was not checked or updated" in success.out
+    assert saves == ["v1.3.0"]
+    assert deploy.read_registry(registry)["deployments"]["one"]["source"]["version"] == "v1.3.0"
+
+
+@pytest.mark.parametrize("configuration", ["none", "configured", "malformed"])
+def test_local_doctor_reads_no_deployment_or_provider(configuration, tmp_path, monkeypatch, capsys):
+    from botocore.session import Session
+
+    def no_access(*args, **kwargs):
+        pytest.fail("Local diagnosis must not run a tool, open a client or resolve credentials")
+
+    config = tmp_path / "config"
+    if configuration == "configured":
+        config.write_text(
+            "[profile internal-account]\nregion=us-east-1\ncredential_process = blocked\n"
+        )
+    if configuration == "malformed":
+        config.write_text("[malformed\n")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "credentials"))
+    monkeypatch.setenv("COLUMNS", "80")
+    monkeypatch.setattr(Session, "create_client", no_access)
+    monkeypatch.setattr(Session, "get_credentials", no_access)
+    monkeypatch.setattr(subprocess, "Popen", no_access)
+    monkeypatch.setattr(deploy, "load_registry", no_access)
+    monkeypatch.setattr(deploy.shutil, "which", lambda _: None)
+    before = set(tmp_path.iterdir())
+    assert deploy.main(["doctor"]) == (1 if configuration == "malformed" else 0)
+    report = capsys.readouterr().out
+    assert f"ocdr {opencdr_deploy.__version__}" in report
+    assert "No AWS calls" in report and "AWS CLI missing" in report
+    assert "Prebuilt releases do not require these build tools" in report
+    assert "internal-account" not in report and "blocked" not in report
+    assert "ocdr --deployment NAME doctor" in report
+    if configuration == "malformed":
+        assert "Could not read local AWS profiles" in report
+    else:
+        count = int(configuration == "configured")
+        assert f"Configured AWS profiles · {count}" in report
+    assert set(tmp_path.iterdir()) == before
+
+
+def test_doctor_preserves_named_target_and_guides_flag_placement(
+    feature_registry, monkeypatch, capsys
+):
+    path, _ = feature_registry
+    checked = []
+
+    def scoped(item):
+        checked.append(item)
+        return 1
+
+    monkeypatch.setattr(deploy, "cmd_doctor", scoped)
+    monkeypatch.setattr(deploy, "cmd_local_doctor", lambda: pytest.fail("unrequested fallback"))
+    args = ["--registry", str(path)]
+    assert deploy.main([*args, "--deployment", "one", "doctor"]) == 1
+    with pytest.raises(SystemExit) as exc:
+        deploy.main([*args, "--deployment", "missing", "doctor"])
+    assert exc.value.code == 2
+    assert "Unknown deployment" in capsys.readouterr().err
+    with pytest.raises(SystemExit) as exc:
+        deploy.main([*args, "doctor", "--deployment", "one"])
+    assert exc.value.code == 2
+    assert "ocdr --deployment NAME doctor" in capsys.readouterr().err
+    assert checked == [deploy.read_registry(path)["deployments"]["one"]]
+
+
+@pytest.mark.parametrize(
+    ("path", "phrases"),
+    [
+        (["install", "plan"], ["Local only", "No AWS calls", "ocdr install prepare"]),
+        (
+            ["install", "prepare"],
+            ["uploads files to S3", "change set", "StackSets preparation reads AWS"],
+        ),
+        (["install", "apply"], ["Submits the reviewed changes", "ocdr install status"]),
+        (
+            ["release", "plan"],
+            ["uploads files to S3", "change set", "StackSet targets", "ocdr release execute"],
+        ),
+    ],
+)
+def test_help_distinguishes_local_and_remote_planning(path, phrases, capsys):
+    with pytest.raises(SystemExit) as exc:
+        deploy.main([*path, "--help"])
+    assert exc.value.code == 0
+    output = " ".join(capsys.readouterr().out.split())
+    for phrase in phrases:
+        assert phrase in output

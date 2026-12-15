@@ -21,6 +21,11 @@ def configure(actions):
     command = actions.add_parser(
         "preflight", help="discover available AWS Regions and check installation permissions"
     )
+    command.add_argument(
+        "--require-all",
+        action="store_true",
+        help="exit 1 unless every explicitly requested Region passes preflight",
+    )
     command.add_argument("--profile", required=True, help="named local AWS CLI profile")
     command.add_argument("--account-id", help="expected AWS account ID")
     command.add_argument("--seed-region", default="us-east-1", help="Region for AWS discovery")
@@ -64,6 +69,8 @@ def configure(actions):
 def run(args, _registry_path):
     from . import regional_preflight as preflight
 
+    strict = getattr(args, "require_all", False)
+    guide.require(not strict or args.region, "Select at least one --region with --require-all.")
     buckets = {}
     for assignment in args.artifact_bucket:
         region, separator, bucket = assignment.partition("=")
@@ -75,27 +82,43 @@ def run(args, _registry_path):
             "Use one REGION=BUCKET entry for each exact Region being checked",
         )
         buckets[region] = bucket
-    discovery = None
-    account = args.account_id
-    if not args.region or not account:
-        discovery = preflight.discover(args.profile, account, args.seed_region)
-        account = (discovery.get("identity") or {}).get("account_id")
-    if args.region and account:
-        report = preflight.check(
-            args.profile,
-            account,
-            args.region,
-            kind=args.kind,
-            artifact_buckets=buckets,
-            seed_region=args.seed_region,
-            stage=args.stage,
-            simulate=not args.no_simulation,
-            call_as=args.call_as,
-            stack_set_name=args.stack_set_name,
-        )
-    else:
-        report = discovery
+    try:
+        discovery = None
+        account = args.account_id
+        if not args.region or not account:
+            discovery = preflight.discover(args.profile, account, args.seed_region)
+            account = (discovery.get("identity") or {}).get("account_id")
+        if args.region and account:
+            report = preflight.check(
+                args.profile,
+                account,
+                args.region,
+                kind=args.kind,
+                artifact_buckets=buckets,
+                seed_region=args.seed_region,
+                stage=args.stage,
+                simulate=not args.no_simulation,
+                call_as=args.call_as,
+                stack_set_name=args.stack_set_name,
+            )
+        else:
+            report = discovery
+    except (ClientError, BotoCoreError) as error:
+        if preflight.sign_in_expired(error):
+            raise FleetManagerError(
+                "AWS sign-in is missing or expired. Sign in again and repeat this read-only check."
+            ) from None
+        raise FleetManagerError(
+            "AWS could not complete this read-only preflight. Check the profile and Region."
+        ) from None
     print(json.dumps(report, indent=2))
+    if strict:
+        rows = (report or {}).get("regions", [])
+        return int(
+            (report or {}).get("state") != "complete"
+            or len(rows) != len(args.region)
+            or {r["region"] for r in rows if r["state"] == "available"} != set(args.region)
+        )
     return int((report or {}).get("state") in {"unavailable", "identity-mismatch"})
 
 
@@ -517,7 +540,13 @@ def _resume_forward(args, plan, row, *, attempted=None):
         if action == "ready-to-prepare"
         else f"Apply reviewed forwarding change set {digest}"
     )
-    guided_wizard.confirm(args.plan, args.plan_sha256, f"{label} for {scope}", show_review=False)
+    guided_wizard.confirm(
+        args.plan,
+        args.plan_sha256,
+        f"{label} for {scope}",
+        show_review=False,
+        action="Prepare forwarding" if action == "ready-to-prepare" else "Apply forwarding",
+    )
     guide.require(
         forward_target(args, plan, row) == (target, receipt),
         "The home Core changed during forwarding review",

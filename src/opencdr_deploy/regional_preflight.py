@@ -9,13 +9,18 @@ from botocore.config import Config
 from botocore.exceptions import (
     BotoCoreError,
     ClientError,
+    ConnectionError,
+    NoCredentialsError,
+    PartialCredentialsError,
+    ProfileNotFound,
+    ReadTimeoutError,
     SSOTokenLoadError,
     TokenRetrievalError,
     UnauthorizedSSOTokenError,
 )
 
 from .fleet_api import FleetManagerError
-from .sso_access import open_session
+from .sso_access import display_profile, open_session
 from .stacksets import STACK_SET_NOT_FOUND_CODES
 
 SCHEMA = "opencdr.regional-preflight/v1"
@@ -106,6 +111,37 @@ def sign_in_expired(error):
     )
 
 
+def identity_message(error, profile):
+    """Explain an identity read using only classified causes, never provider payloads."""
+    name = display_profile(profile) if _matches(PROFILE, profile) else "the selected profile"
+    prefix = f"Identity check · {name} · sts:GetCallerIdentity. "
+    code = error.response.get("Error", {}).get("Code") if isinstance(error, ClientError) else ""
+    if sign_in_expired(error):
+        reason = "AWS sign-in is missing or expired. Sign in again, then repeat this check."
+    elif code in DENIED_CODES:
+        reason = "AWS denied the identity check. Check access for this profile and role."
+    elif code in {
+        "Throttling",
+        "ThrottlingException",
+        "TooManyRequestsException",
+        "RequestLimitExceeded",
+    }:
+        reason = "AWS limited requests. Wait a moment, then repeat this check."
+    elif code in {"InvalidClientTokenId", "UnrecognizedClientException", "InvalidToken"}:
+        reason = "AWS rejected the session token. Check the credentials for this profile."
+    elif code in {"SignatureDoesNotMatch", "InvalidSignatureException", "RequestTimeTooSkewed"}:
+        reason = "AWS could not verify the signature. Check the clock and signing credentials."
+    elif isinstance(error, ProfileNotFound):
+        reason = "This profile was not found. Choose a configured AWS profile."
+    elif isinstance(error, (NoCredentialsError, PartialCredentialsError)):
+        reason = "AWS credentials are missing or incomplete. Check the profile's source."
+    elif isinstance(error, (ConnectionError, ReadTimeoutError)):
+        reason = "Could not reach AWS. Check the network and Region, then repeat this check."
+    else:
+        reason = "AWS identity is unverified. Check the profile and Region before continuing."
+    return prefix + reason
+
+
 def _identity(profile, account_id, seed_region, fallback_regions=()):
     if (
         not _matches(PROFILE, profile)
@@ -113,16 +149,12 @@ def _identity(profile, account_id, seed_region, fallback_regions=()):
         or not _valid_region(seed_region)
     ):
         raise FleetManagerError("Use a named AWS profile, valid account and commercial seed Region")
-    message = (
-        "Could not verify the AWS profile with sts:GetCallerIdentity. "
-        "Check the selected profile, its sign-in and its seed Region."
-    )
     try:
         session = open_session(profile_name=profile)
     except (BotoCoreError, ClientError) as exc:
         if sign_in_expired(exc):
             raise
-        raise FleetManagerError(message) from exc
+        raise FleetManagerError(identity_message(exc, profile)) from None
     seeds = tuple(
         dict.fromkeys(
             region
@@ -130,16 +162,18 @@ def _identity(profile, account_id, seed_region, fallback_regions=()):
             if _valid_region(region)
         )
     )
+    last_error = None
     for active_seed in seeds:
         try:
             identity = _client(session, "sts", active_seed).get_caller_identity()
         except (BotoCoreError, ClientError) as exc:
             if sign_in_expired(exc):
                 raise
+            last_error = exc
             continue
         break
     else:
-        raise FleetManagerError(message)
+        raise FleetManagerError(identity_message(last_error, profile)) from None
     observed_account = identity.get("Account")
     arn = identity.get("Arn")
     if (

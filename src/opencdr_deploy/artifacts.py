@@ -738,7 +738,20 @@ def configure_parser(commands):
     download.add_argument("directory", type=Path)
     download.add_argument("--sha256", required=True)
     plan = actions.add_parser(
-        "plan", help="upload verified artifacts and prepare an AWS change set"
+        "plan",
+        help="prepare an AWS change set or read the proposed StackSet scope",
+        usage=(
+            "%(prog)s DIRECTORY\n"
+            "       --sha256 SHA --profile PROFILE --account-id ID\n"
+            "       --stage STAGE --artifact-bucket BUCKET [options]"
+        ),
+        description=(
+            "For a single stack, this uploads files to S3 and creates a CloudFormation "
+            "change set in AWS. S3 charges may apply. Review it before running ocdr "
+            "release execute. With StackSet targets, this reads AWS and returns a rollout "
+            "plan without uploading files or deploying. Use ocdr install plan for a "
+            "local installation plan with no AWS calls."
+        ),
     )
     plan.add_argument("directory", type=Path)
     plan.add_argument("--sha256", required=True)

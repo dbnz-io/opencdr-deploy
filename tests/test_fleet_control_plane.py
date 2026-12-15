@@ -482,6 +482,166 @@ def test_already_connected_fleet_exports_without_preparing_an_update(setup):
     ctx.cfn.execute_change_set.assert_not_called()
 
 
+@pytest.mark.parametrize("width", [32, 36, 40, 80, 120])
+def test_visible_workspace_fields_validate_independently(tmp_path, monkeypatch, capsys, width):
+    monkeypatch.setenv("COLUMNS", str(width))
+    monkeypatch.setenv("NO_COLOR", "1")
+    role = BOOTSTRAP["bootstrap_role_arn"] + "-long" * 75
+    wrong_role = "arn:aws:iam::123:role/incomplete"
+    wrong_external = EXTERNAL_ID[:-2]
+    answers = iter([wrong_role, role, wrong_external, EXTERNAL_ID])
+    prompts = []
+
+    def answer(prompt):
+        prompts.append(prompt)
+        return next(answers)
+
+    monkeypatch.setattr("builtins.input", answer)
+    monkeypatch.setattr(link.getpass, "getpass", lambda _: pytest.fail("Unexpected hidden input"))
+    draft = Mock()
+    with wizard.recording(draft):
+        selected = link._workspace_input(wizard, tmp_path)
+    draft.remember.assert_not_called()
+    assert prompts == ["Role ARN: ", "Role ARN: ", "External ID: ", "External ID: "]
+    path = Path(selected["platform_connection_file"])
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert guide.platform_input_file(path, selected["platform_connection_sha256"])[0] == {
+        "bootstrap_role_arn": role,
+        "external_id": EXTERNAL_ID,
+    }
+    out = capsys.readouterr()
+    assert not out.err and "\x1b" not in out.out
+    output = " ".join(out.out.split())
+    assert "Check Role ARN" in output and "Check External ID" in output
+    for value in (role, wrong_role, wrong_external, EXTERNAL_ID):
+        assert value not in out.out
+        assert value not in json.dumps(selected)
+
+
+@pytest.mark.parametrize("hidden", [True, False])
+def test_workspace_back_replaces_the_role_without_reusing_old_values(tmp_path, monkeypatch, hidden):
+    old_role = BOOTSTRAP["bootstrap_role_arn"] + "-wrong"
+    answers = iter([old_role, "/back", BOOTSTRAP["bootstrap_role_arn"], "invalid", EXTERNAL_ID])
+    if hidden:
+        monkeypatch.setattr("builtins.input", lambda _: "/paste")
+        monkeypatch.setattr(link.getpass, "getpass", lambda _: next(answers))
+    else:
+        monkeypatch.setattr("builtins.input", lambda _: next(answers))
+    selected = link._workspace_input(wizard, tmp_path)
+    assert guide.read_json(selected["platform_connection_file"], private=True) == BOOTSTRAP
+    assert next(answers, None) is None
+
+
+def test_workspace_file_errors_never_echo_the_input(tmp_path, monkeypatch, capsys):
+    answers = iter([str(tmp_path / EXTERNAL_ID), ""])
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+    assert link._workspace_input(wizard, tmp_path) is None
+    output = capsys.readouterr()
+    assert "Check the private installer input file path" in " ".join(output.out.split())
+    assert EXTERNAL_ID not in output.out + output.err
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        [""],
+        ["/back"],
+        [BOOTSTRAP["bootstrap_role_arn"], "/exit"],
+        [BOOTSTRAP["bootstrap_role_arn"], ""],
+        [BOOTSTRAP["bootstrap_role_arn"], EXTERNAL_ID, ""],
+    ],
+)
+def test_workspace_pause_never_prepares_an_update(setup, monkeypatch, capsys, answers):
+    ctx = setup
+    monkeypatch.setattr(wizard, "terminal", lambda: None)
+    monkeypatch.setenv("OCDR_SIMPLE_TERMINAL", "1")
+    inputs = iter(answers)
+    monkeypatch.setattr("builtins.input", lambda _: next(inputs))
+    result = link.connect({"plan": str(ctx.args.plan), "plan_sha256": ctx.args.plan_sha256})
+    assert result == {"control_plane": "setup-paused"}
+    assert next(inputs, None) is None
+    output = capsys.readouterr().out
+    assert EXTERNAL_ID not in output and "ocdr install connect" in output
+    assert not link._path(ctx.args, "attempt").exists()
+    ctx.cfn.create_change_set.assert_not_called()
+    ctx.cfn.execute_change_set.assert_not_called()
+    ctx.secrets.get_secret_value.assert_not_called()
+
+
+def test_workspace_back_at_prepare_rechecks_the_edited_scope(setup, monkeypatch):
+    ctx = setup
+    monkeypatch.setattr(wizard, "terminal", lambda: None)
+    old_role = BOOTSTRAP["bootstrap_role_arn"] + "-other"
+    inputs = iter(
+        [old_role, "opencdr-v1-" + "b" * 64, BOOTSTRAP["bootstrap_role_arn"], EXTERNAL_ID]
+    )
+    monkeypatch.setattr("builtins.input", lambda _: next(inputs))
+    decide = Mock(side_effect=[wizard.Back, True])
+    monkeypatch.setattr(wizard, "decide", decide)
+    monkeypatch.setattr(link.time, "sleep", Mock(side_effect=KeyboardInterrupt))
+    result = link.connect({"plan": str(ctx.args.plan), "plan_sha256": ctx.args.plan_sha256})
+    assert result == {"control_plane": "setup-paused"}
+    assert decide.call_count == 2
+    ctx.cfn.create_change_set.assert_called_once()
+    attempt = link._read(ctx.args, "attempt")
+    assert attempt["bootstrap_role_arn"] == BOOTSTRAP["bootstrap_role_arn"]
+    assert attempt["workspace_sha256"] == link._workspace_digest(
+        BOOTSTRAP["bootstrap_role_arn"], EXTERNAL_ID
+    )
+    ctx.cfn.execute_change_set.assert_not_called()
+
+
+def test_workspace_decline_at_apply_keeps_the_exact_review(setup, monkeypatch, capsys):
+    ctx = setup
+    review = prepared(ctx)
+    monkeypatch.setattr(wizard, "terminal", lambda: None)
+    monkeypatch.setenv("OCDR_SIMPLE_TERMINAL", "1")
+    answers = iter(["details", ""])
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+    result = link.connect({"plan": str(ctx.args.plan), "plan_sha256": ctx.args.plan_sha256})
+    assert result == {"control_plane": "setup-paused"}
+    output = capsys.readouterr().out
+    compact = "".join(output.split())
+    assert review["review_sha256"] in compact and ctx.change["ChangeSetName"] in compact
+    assert BOOTSTRAP["bootstrap_role_arn"] in compact and EXTERNAL_ID not in compact
+    assert "ocdr install connect" in " ".join(output.split())
+    assert link.status(ctx.args, ctx.config) == review
+    assert not link._path(ctx.args, "apply-started").exists()
+    ctx.cfn.create_change_set.assert_called_once()
+    ctx.cfn.execute_change_set.assert_not_called()
+
+
+def test_workspace_interrupted_apply_reports_original_request_and_resumes_read_only(
+    setup, monkeypatch, capsys
+):
+    ctx = setup
+    review = prepared(ctx)
+    monkeypatch.setattr(wizard, "terminal", lambda: None)
+    monkeypatch.setenv("OCDR_SIMPLE_TERMINAL", "1")
+    answers = iter(["yes"])
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+
+    def interrupt(**request):
+        ctx.execute(**request)
+        raise KeyboardInterrupt
+
+    ctx.cfn.execute_change_set.side_effect = interrupt
+    plan = {"plan": str(ctx.args.plan), "plan_sha256": ctx.args.plan_sha256}
+    assert link.connect(plan) == {"control_plane": "setup-paused"}
+    output = capsys.readouterr().out
+    assert "recorded an apply attempt" in " ".join(output.split())
+    assert ctx.change["ChangeSetName"] in "".join(output.split())
+    assert EXTERNAL_ID not in "".join(output.split())
+    assert link._read(ctx.args, "apply-started")["review_sha256"] == review["review_sha256"]
+    ctx.complete()
+    resumed = link.connect(plan)
+    assert guide.read_json(resumed["connection"], private=True) == BUNDLE
+    assert EXTERNAL_ID not in capsys.readouterr().out
+    ctx.cfn.create_change_set.assert_called_once()
+    ctx.cfn.execute_change_set.assert_called_once()
+
+
 def test_connect_callable_requires_review_and_can_reopen_saved_connection(
     setup, monkeypatch, capsys
 ):
@@ -489,9 +649,9 @@ def test_connect_callable_requires_review_and_can_reopen_saved_connection(
     monkeypatch.setattr(wizard, "terminal", lambda: None)
     prompts = iter(
         [
-            ("Path to the workspace installer input", ctx.workspace["platform_connection_file"]),
+            ("Role ARN", ctx.workspace["platform_connection_file"]),
             ("Prepare the Control Plane change set", "yes"),
-            ("Confirm this exact action", "yes"),
+            ("Choose an action", "yes"),
         ]
     )
 
@@ -500,7 +660,7 @@ def test_connect_callable_requires_review_and_can_reopen_saved_connection(
         assert prompt.startswith(label)
         if label.startswith("Prepare"):
             ctx.cfn.create_change_set.assert_not_called()
-        if label.startswith("Confirm"):
+        if label.startswith("Choose"):
             ctx.cfn.execute_change_set.assert_not_called()
         return value() if callable(value) else value
 
@@ -513,7 +673,7 @@ def test_connect_callable_requires_review_and_can_reopen_saved_connection(
     assert result["control_plane"] == "connection-file-saved"
     assert guide.read_json(result["connection"], private=True) == BUNDLE
     output = capsys.readouterr().out
-    assert "Control Plane connection file ready" in output
+    assert "Control Plane connection file ready" in " ".join(output.split())
     assert EXTERNAL_ID not in output
     assert link.connect(plan) == result
     ctx.cfn.create_change_set.assert_called_once()
@@ -543,21 +703,27 @@ def test_reopen_deferred_export_keeps_original_fleet_without_new_change(setup, m
     ctx.cfn.execute_change_set.assert_called_once()
 
 
-@pytest.mark.parametrize("input_method", ["file", "paste"])
-def test_finish_connect_and_show_verified_json(setup, monkeypatch, capsys, input_method):
+@pytest.mark.parametrize("input_method,width", [("visible", 32), ("file", 80), ("paste", 36)])
+def test_finish_connect_and_show_verified_json(setup, monkeypatch, capsys, input_method, width):
     from opencdr_deploy import fleet_wizard
 
     ctx = setup
+    monkeypatch.setenv("COLUMNS", str(width))
     monkeypatch.setattr(wizard.sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(wizard.sys.stdout, "isatty", lambda: True)
     monkeypatch.setenv("OCDR_SIMPLE_TERMINAL", "1")
+    inputs = {
+        "visible": [BOOTSTRAP["bootstrap_role_arn"], EXTERNAL_ID],
+        "file": [ctx.workspace["platform_connection_file"]],
+        "paste": ["/paste"],
+    }
     answers = iter(
         [
             "Connect to Control Plane",
-            "/paste" if input_method == "paste" else ctx.workspace["platform_connection_file"],
-            "yes",
-            "yes",
-            "Show private JSON to copy now",
+            *inputs[input_method],
+            "2",
+            "3",
+            "2",
             "Finish for now",
         ]
     )
@@ -579,11 +745,24 @@ def test_finish_connect_and_show_verified_json(setup, monkeypatch, capsys, input
     assert out.out.count(path.read_text()) == 1
     assert out.out.count(EXTERNAL_ID) == 1 and EXTERNAL_ID not in json.dumps(saved)
     assert "opencdr.fleet-installation/v1" not in out.out
-    assert "Connect Fleet Manager" in out.out
+    assert "Connect Fleet Manager" in " ".join(out.out.split())
     assert out.out.index(str(path)) < out.out.index(EXTERNAL_ID)
     assert ctx.cfn.create_change_set.call_count == ctx.cfn.execute_change_set.call_count == 1
     if input_method == "paste":
         assert next(values, None) is None
+    else:
+        assert next(values) == BOOTSTRAP["bootstrap_role_arn"]
+    output = " ".join(out.out.split())
+    assert output.index("1 In the Control Plane website") < output.index("2 In this terminal")
+    assert output.index("2 In this terminal") < output.index("3 Back in the Control Plane website")
+    assert output.index(EXTERNAL_ID) < output.index("3 Back in the Control Plane website")
+    assert output.index("PlatformBootstrapRoleArn") < output.index("PlatformExternalId")
+    assert output.index("Paste Fleet connection JSON") < output.index(
+        "select Connect Fleet Manager"
+    )
+    assert "cannot trigger response actions through this connection" in output
+    assert "The website will check access to this Fleet" in output
+    assert "scrollback may retain it" in output
 
 
 def test_fleet_resume_recovers_missing_export_without_another_update(setup, monkeypatch, capsys):
@@ -599,7 +778,30 @@ def test_fleet_resume_recovers_missing_export_without_another_update(setup, monk
     ctx.cfn.execute_change_set.assert_not_called()
 
 
-@pytest.mark.parametrize("action", ["show", "skip", "pause", "changed", "permissions", "redirect"])
+@pytest.mark.parametrize("answer", ["", "no", "1", "/exit", "/back"])
+def test_saved_export_reveal_requires_affirmative_input(setup, monkeypatch, capsys, answer):
+    ctx = setup
+    ctx.complete()
+    monkeypatch.setattr(wizard.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(wizard.sys.stdout, "isatty", lambda: True)
+    monkeypatch.setenv("OCDR_SIMPLE_TERMINAL", "1")
+    replies = iter([answer])
+    monkeypatch.setattr("builtins.input", lambda _: next(replies))
+    result = link.connect({"plan": str(ctx.args.plan), "plan_sha256": ctx.args.plan_sha256})
+    assert guide.read_json(result["connection"], private=True) == BUNDLE
+    output = capsys.readouterr()
+    assert EXTERNAL_ID not in output.out + output.err + json.dumps(result)
+    assert "Keep private" in output.out and "Show private JSON" in output.out
+    assert "In the Control Plane website" not in output.out
+    assert "In this terminal" not in output.out
+    assert next(replies, None) is None
+    ctx.cfn.create_change_set.assert_not_called()
+    ctx.cfn.execute_change_set.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "action", ["show", "skip", "pause", "changed", "changed-skip", "permissions", "redirect"]
+)
 def test_install_connect_copy_is_optional_and_bound_to_private_saved_bytes(
     setup, monkeypatch, capsys, action
 ):
@@ -610,28 +812,34 @@ def test_install_connect_copy_is_optional_and_bound_to_private_saved_bytes(
     monkeypatch.setattr(wizard.sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(wizard.sys.stdout, "isatty", lambda: True)
 
-    def choice(*_):
+    def choice(question, label, *, cancel):
+        assert (question, label, cancel) == (
+            "Show the private connection JSON here?",
+            "Show private JSON",
+            "Keep private",
+        )
         assert guide.read_json(path, private=True) == BUNDLE
         if action == "pause":
             raise KeyboardInterrupt
-        if action == "changed":
+        if action in {"changed", "changed-skip"}:
             path.write_text(json.dumps({**BUNDLE, "version": True}))
         if action == "permissions":
             path.chmod(0o644)
         if action == "redirect":
             monkeypatch.setattr(wizard.sys.stdout, "isatty", lambda: False)
-        return "skip" if action == "skip" else "show"
+        return action not in {"skip", "changed-skip"}
 
-    monkeypatch.setattr(wizard, "choose", choice)
+    monkeypatch.setattr(wizard, "decide", choice)
     result = link.connect(reference)
     stdout = capsys.readouterr().out
     assert result["connection"] == str(path)
     assert EXTERNAL_ID not in json.dumps(result)
     assert (EXTERNAL_ID in stdout) == (action == "show")
     assert ("Do not import it" in " ".join(stdout.split())) == (
-        action in {"changed", "permissions"}
+        action in {"changed", "changed-skip", "permissions"}
     )
-    if action == "changed":
+    if action in {"changed", "changed-skip"}:
+        assert "Paste Fleet connection JSON" not in " ".join(stdout.split())
         assert link.handoff_status(ctx.args, ctx.config) == "export-unverified"
         with pytest.raises(FleetManagerError):
             link.export_connection(ctx.args, ctx.config)
@@ -960,6 +1168,28 @@ def test_legacy_observer_connects_without_changing_original_fleet(legacy, tmp_pa
     ctx.cfn.execute_change_set.assert_called_once()
 
 
+def test_legacy_connection_reviews_the_separate_stack_before_apply(legacy, monkeypatch, capsys):
+    ctx = legacy
+    monkeypatch.setattr(wizard, "terminal", lambda: None)
+    monkeypatch.setenv("OCDR_SIMPLE_TERMINAL", "1")
+    replies = iter([BOOTSTRAP["bootstrap_role_arn"], EXTERNAL_ID, "2", "1"])
+    monkeypatch.setattr("builtins.input", lambda _: next(replies))
+    monkeypatch.setattr(link.time, "sleep", lambda _: ctx.ready())
+    result = link.connect({"plan": str(ctx.args.plan), "plan_sha256": ctx.args.plan_sha256})
+    assert result == {"control_plane": "setup-paused"}
+    ctx.cfn.create_change_set.assert_called_once()
+    ctx.cfn.execute_change_set.assert_not_called()
+    output = capsys.readouterr().out
+    text = " ".join(output.split())
+    assert "create a separate workspace stack" in text
+    assert "cannot trigger response actions" in text
+    assert "update the Fleet stack" not in text
+    compact = "".join(output.split())
+    assert compact.count(ctx.remote["StackName"]) == 1
+    assert compact.count(BOOTSTRAP["bootstrap_role_arn"]) == 1
+    assert EXTERNAL_ID not in compact
+
+
 def test_legacy_connection_screen_copies_only_explicitly_verified_bundle(
     legacy, monkeypatch, capsys
 ):
@@ -970,7 +1200,7 @@ def test_legacy_connection_screen_copies_only_explicitly_verified_bundle(
     monkeypatch.setattr(wizard, "terminal", lambda: None)
     monkeypatch.setattr(wizard.sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(wizard.sys.stdout, "isatty", lambda: True)
-    monkeypatch.setattr(wizard, "choose", lambda *_: "show")
+    monkeypatch.setattr(wizard, "decide", lambda *_, **kwargs: True)
 
     result = link.connect({"plan": str(ctx.args.plan), "plan_sha256": ctx.args.plan_sha256})
 

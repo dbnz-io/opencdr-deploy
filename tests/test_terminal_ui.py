@@ -3,6 +3,7 @@
 import os
 import pty
 import select
+import signal
 import subprocess
 import sys
 import termios
@@ -118,8 +119,12 @@ def test_confirmation_instructions_stay_distinct_without_color(monkeypatch, caps
         assert f"\033[1;36m    {phrase}\033[0m" in output
     else:
         assert "\033[" not in output
-        assert output.splitlines()[:2] == ["  Type exactly:", f"    {phrase}"]
-    assert "Type details to inspect every resource. Press Enter to cancel." in output
+        assert output.splitlines()[:2] == [
+            "  To confirm, enter the full line below.",
+            f"    {phrase}",
+        ]
+    assert "details   Inspect every resource" in output
+    assert "Enter     Cancel" in output
 
 
 def test_trust_summary_and_native_review_pinned_on_both_sides(tmp_path, monkeypatch, capsys):
@@ -162,3 +167,145 @@ def test_details_does_not_approve(tmp_path, monkeypatch, capsys):
         wizard.confirm(path, pin, "Prepare", show_review=False)
     out = capsys.readouterr().out
     assert pin in out and '"mode": "standalone"' in out
+
+
+@pytest.mark.parametrize("reply,expected", [("", False), ("1", False), ("2", True)])
+def test_plain_decisions_have_safe_defaults(monkeypatch, capsys, reply, expected):
+    monkeypatch.setenv("OCDR_SIMPLE_TERMINAL", "1")
+    answers = iter(["wrong", reply])
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+    assert wizard.decide("Prepare a change?", "Prepare the change") is expected
+    out = capsys.readouterr().out
+    assert "1. Pause setup" in out and "2. Prepare the change" in out
+    assert "Type yes" not in out and "\x1b" not in out
+
+
+@pytest.mark.parametrize("width", [32, 36, 40, 80, 120])
+def test_keyboard_labels_keep_identifiers_and_count_cells(monkeypatch, width):
+    monkeypatch.setenv("NO_COLOR", "1")
+    text = "Training 東京 · Café · " + "abc0123456789" * 4 + "-prod"
+    output = list(terminal_ui._items([text, "Other"], 0, {0}, width, 24))
+    assert all(terminal_ui.cells(line) < width for line in output)
+    assert output[0].startswith(" > [x] 1.")
+    assert "".join(text.split()) in "".join("".join(output).split())
+    assert terminal_ui.cells("東京é") == 5
+
+
+@pytest.mark.parametrize(
+    "theme,accent", [("dark", "38;2;131;217;228"), ("light", "38;2;0;122;139"), ("unknown", "36")]
+)
+def test_theme_is_opt_in_and_no_color_wins(monkeypatch, theme, accent):
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.setenv("OCDR_THEME", theme)
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.delenv("OCDR_SIMPLE_TERMINAL", raising=False)
+    assert terminal_ui.style("focus", "1;36") == f"\x1b[1;{accent}mfocus\x1b[0m"
+    monkeypatch.setenv("NO_COLOR", "")
+    assert terminal_ui.style("focus", "1;36") == "focus"
+
+
+@pytest.mark.parametrize(
+    "keys,result",
+    [
+        (b"\r", "paused"),
+        (b"3\r", "approved"),
+        (b"\x1b[B\x1b[B\r", "approved"),
+        (b"\x1b", "back"),
+        (b"\x04", "eof"),
+        (b"\x1b[200~3\nyes\n\x1b[201~\r", "paused"),
+        (b"2\r", "details"),
+        (None, "interrupted"),
+    ],
+)
+def test_review_real_terminal_is_deliberate_and_restores_tty(tmp_path, keys, result):
+    path = wizard.guide.private_write(tmp_path / "plan.json", {"target": "training"})
+    env = dict(os.environ, TERM="xterm", NO_COLOR="1", PYTHONPATH=str(Path("src").resolve()))
+    env.pop("OCDR_SIMPLE_TERMINAL", None)
+    env["COLUMNS"] = "40"
+    script = f"""
+from opencdr_deploy import guided_wizard as wizard
+from pathlib import Path
+path = Path({str(path)!r})
+try:
+    wizard.confirm(path, wizard.existing_pin(path), "Review target", action="Deploy Core")
+except KeyboardInterrupt:
+    print("result=interrupted")
+except wizard.ApprovalDeclined:
+    print("result=paused")
+except wizard.Back:
+    print("result=back")
+except EOFError:
+    print("result=eof")
+else:
+    print("result=approved")
+"""
+    master, slave = pty.openpty()
+    original = termios.tcgetattr(slave)
+
+    def until(marker):
+        data = b""
+        end = time.monotonic() + 8
+        while marker not in data:
+            if not select.select([master], [], [], max(0, end - time.monotonic()))[0]:
+                pytest.fail(f"Waiting for {marker!r}. Terminal output {data!r}")
+            data += os.read(master, 65536)
+        return data
+
+    try:
+        with subprocess.Popen(
+            [sys.executable, "-c", script], stdin=slave, stdout=slave, stderr=slave, env=env
+        ) as proc:
+            try:
+                first = until(b"3. Deploy Core")
+                assert b"> 1. Pause setup" in first and b"2. View details" in first
+                assert b"\x1b[?2004h" in first
+                if keys is None:
+                    proc.send_signal(signal.SIGINT)
+                else:
+                    os.write(master, keys)
+                if result == "details":
+                    # Wait for the second menu to be ready before sending the next key.
+                    second = until(b"Review SHA-256")
+                    if b"3. Deploy Core" not in second.split(b"Review SHA-256")[-1]:
+                        second += until(b"3. Deploy Core")
+                    assert b"> 1. Pause setup" in second.split(b"Review SHA-256")[-1]
+                    os.write(master, b"\r")
+                    result = "paused"
+                final = until(f"result={result}".encode())
+                assert b"\x1b[?2004l" in final
+                assert proc.wait(timeout=3) == 0
+                restored = termios.tcgetattr(slave)
+                for settings in (original, restored):
+                    settings[3] &= ~getattr(termios, "PENDIN", 0)
+                assert restored == original
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+    finally:
+        os.close(slave)
+        os.close(master)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/demo/two  spaces/agent.json",
+        "~/My Documents/OpenCDR/connection.json",
+        "./plans/A B/test.json",
+    ],
+)
+def test_streamed_copy_targets_preserve_spaces(monkeypatch, capsys, path):
+    monkeypatch.setenv("COLUMNS", "32")
+    wizard.print_wrapped(f"Open {path}")
+    assert path in capsys.readouterr().out
+
+
+def test_early_pause_does_not_claim_progress(tmp_path, capsys):
+    from opencdr_deploy.wizard_draft import Draft
+
+    with Draft.open(tmp_path / "deployments.json") as draft:
+        wizard.paused_setup(draft, "ocdr install core")
+    out = capsys.readouterr().out
+    assert "before any choices were saved" in out and "ocdr install core" in out
+    assert "plan is saved" not in out

@@ -1,12 +1,23 @@
 """Recovery, per-account approvals and mixed outcomes in the final setup step."""
 
+import hashlib
+import json
 from argparse import Namespace
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from test_detection_package_contract import ACTOR, DEPLOYMENT, OTHER, PACKAGE, SCOPE, _catalog
+from test_detection_package_contract import (
+    ACTOR,
+    DEPLOYMENT,
+    OTHER,
+    PACKAGE,
+    SCOPE,
+    _catalog,
+    _inventory,
+    _seal,
+)
 
 from opencdr_deploy import detection_packages as wire
 from opencdr_deploy import guided_packages as guided
@@ -55,6 +66,9 @@ def setup(tmp_path, monkeypatch):
         profile=profile,
         catalog=catalog,
         inventory="available",
+        parse_inventory=wire.inventory,
+        menu=guided.wizard.choose,
+        ask_review=guided.wizard.confirm,
         review=None,
         writes=[],
         failure=None,
@@ -269,3 +283,188 @@ def test_mixed_scope_skips_existing_and_conflicting_rule_catalogs(setup, monkeyp
     s.choose.assert_called_once()
     s.confirm.assert_called_once()
     assert len(s.writes) == 3
+
+
+def _menu_catalog():
+    catalog = _catalog()
+    first = catalog["profiles"][0]
+    for name, title, notify in (
+        ("aws-standard", "Standard", True),
+        ("aws-extended", "Extended visibility", False),
+    ):
+        rule_id = name + "-example"
+        doc = {**catalog["rules"][0]["document"], "rule_id": rule_id, "notify": notify}
+        raw = json.dumps(doc)
+        pin = {
+            "rule_id": rule_id,
+            "source_version": doc["version"],
+            "source_sha256": hashlib.sha256(raw.encode()).hexdigest(),
+            "native_document_sha256": digest(doc),
+        }
+        catalog["rules"].append({**pin, "source_json": raw, "document": doc})
+        previous = catalog["profiles"][-1]
+        catalog["profiles"].append(
+            _seal(
+                {
+                    **first,
+                    "id": name,
+                    "title": title,
+                    "rule_ids": [*previous["rule_ids"], rule_id],
+                    "rule_pins": [*previous["rule_pins"], pin],
+                    "rule_count": previous["rule_count"] + 1,
+                    "telemetry_requirements": [
+                        {"telemetry": ["cloudtrail-data-events"], "known_ingestion_issue": True}
+                    ],
+                }
+            )
+        )
+    return _seal(catalog)
+
+
+@pytest.mark.parametrize(
+    "choice, expected",
+    [("1", PACKAGE), ("2", "aws-standard"), ("3", "aws-extended"), ("4", "later")],
+)
+def test_numbered_comparison_returns_to_reviewable_choices(monkeypatch, capsys, choice, expected):
+    catalog = _menu_catalog()
+    monkeypatch.setattr(guided.terminal_ui, "interactive", lambda: False)
+    monkeypatch.setattr("builtins.input", Mock(side_effect=["5", choice]))
+    monkeypatch.setattr(guided.wizard, "confirm", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(wire, "request", Mock(side_effect=AssertionError))
+    assert guided._choose(catalog) == expected
+    output = " ".join(capsys.readouterr().out.split())
+    assert output.count("Compare rules and required event sources") == 2
+    assert "Essential · 1 rule · 0 notify" in output
+    assert "Standard · 2 rules · 1 notify" in output
+    assert "Extended visibility · 3 rules · 1 notify" in output
+    assert "No automatic responses" in output
+    assert "CloudTrail data events" in output
+    assert "aws-standard-example · enabled · notify on" in output
+    assert "aws-extended-example · enabled · notify off" in output
+    assert "does not list its required event sources" in output
+    assert "http" not in output
+
+
+@pytest.fixture
+def parsed_inventory(setup, monkeypatch):
+    """Pass actual wire inventory through configure, including the last pre-write read."""
+    s = setup
+    s.catalog.update(_menu_catalog())
+    s.existing = guided.Target(s.plan, s.target.config, "222222222222")
+    s.conflict = guided.Target(s.plan, s.target.config, "333333333333")
+    s.reads = []
+    submit = s.target.connect()[0].request
+
+    def connect(target):
+        def request(method, path, body):
+            if method == "POST":
+                assert target == s.target
+                return submit(method, path, body)
+            assert (method, path, body) == ("GET", wire.ROUTE, None)
+            s.reads.append(target.account)
+            report = _inventory(s.catalog)
+            report.update(deployment=target.deployment, review_setup="configured")
+            report.update(review_setup_effect=None, packages=[])
+            for profile in s.catalog["profiles"]:
+                state = "conflict"
+                if target == s.target and s.inventory == "available":
+                    state = "available"
+                elif profile["id"] == PACKAGE and (
+                    target == s.existing or (target == s.target and s.inventory == "stored")
+                ):
+                    state = "stored"
+                report["packages"].append(
+                    {
+                        **profile,
+                        "state": state,
+                        "enabled_rule_count": profile["rule_count"],
+                        "notify_rule_count": int(profile["id"] != PACKAGE),
+                    }
+                )
+            return 200, report
+
+        api = SimpleNamespace(config={"deployment": target.deployment}, request=request)
+        return api, {**s.identity, "deployment": target.deployment}
+
+    monkeypatch.setattr(guided.Target, "connect", connect)
+    monkeypatch.setattr(wire, "inventory", s.parse_inventory)
+    return s
+
+
+def test_only_conflicts_and_existing_packages_never_offer_a_write(
+    parsed_inventory, monkeypatch, capsys
+):
+    s = parsed_inventory
+    monkeypatch.setattr(wire, "read_authority", Mock(side_effect=AssertionError))
+    conflict, stored = guided.configure(s.plan, [s.conflict, s.existing])
+    assert conflict["state"] == "attention" and "Core owner" in conflict["reason"]
+    assert stored["state"] == "stored" and stored["package_id"] == PACKAGE
+    assert "Empty rule catalog" not in capsys.readouterr().out
+    assert s.reads == [s.conflict.account, s.existing.account]
+    assert not s.writes
+    s.choose.assert_not_called()
+    s.confirm.assert_not_called()
+
+
+def test_mixed_real_inventory_only_applies_to_all_available_target(parsed_inventory):
+    s = parsed_inventory
+    results = guided.configure(s.plan, [s.conflict, s.existing, s.target])
+    assert [(row["account_id"], row["state"]) for row in results] == [
+        (s.conflict.account, "attention"),
+        (s.existing.account, "stored"),
+        (s.target.account, "stored"),
+    ]
+    assert [row["rule_count"] for row in results[1:]] == [1, 1]
+    s.choose.assert_called_once()
+    s.confirm.assert_called_once()
+    assert len(s.writes) == 3
+    assert s.reads == [s.conflict.account, s.existing.account, *[s.target.account] * 3]
+
+
+def test_conflict_after_choice_still_blocks_every_write(parsed_inventory):
+    s = parsed_inventory
+    s.confirm.side_effect = lambda *a, **kw: setattr(s, "inventory", "conflict")
+    assert s.run()["state"] == "attention"
+    assert s.reads == [s.target.account] * 2
+    assert not s.writes
+
+
+def test_pause_keeps_already_observed_storage_and_conflict(parsed_inventory, monkeypatch):
+    s = parsed_inventory
+    targets = [s.conflict, s.existing, s.target]
+    monkeypatch.setattr(guided, "_targets", lambda *a, **kw: targets)
+    s.confirm.side_effect = KeyboardInterrupt
+    summary = {
+        "setup": "complete",
+        "targets": [
+            {
+                "account_id": target.account,
+                "region": "us-east-1",
+                "detection": "active",
+                "deployment": "verified",
+            }
+            for target in targets
+        ],
+    }
+    guided._run(s.plan, summary=summary)
+    assert summary["setup"] == "paused"
+    assert [p["state"] for p in summary["detection_packages"]] == ["attention", "stored"]
+    assert not s.writes
+
+
+@pytest.mark.parametrize("decision", ["", "1", "/back"])
+def test_review_details_then_pause_never_grants_package_authority(
+    parsed_inventory, monkeypatch, capsys, decision
+):
+    s = parsed_inventory
+    monkeypatch.setattr(guided.wizard, "choose", s.menu)
+    monkeypatch.setattr(guided.wizard, "confirm", s.ask_review)
+    monkeypatch.setattr(guided.terminal_ui, "interactive", lambda: False)
+    monkeypatch.setattr("builtins.input", Mock(side_effect=["5", "1", "2", decision]))
+    with pytest.raises((guided.wizard.ApprovalDeclined, guided.wizard.Back)):
+        s.run()
+    output = " ".join(capsys.readouterr().out.split())
+    assert "Review SHA-256" in output and s.profile["sha256"] in output
+    assert "Submit and apply where approved" in output and "No automatic responses" in output
+    assert not s.writes
+    assert guided._prior(s.target, "attempt") is None

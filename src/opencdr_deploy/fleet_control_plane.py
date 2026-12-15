@@ -65,6 +65,14 @@ def _workspace_digest(role, external):
     return digest({"bootstrap_role_arn": role, "external_id": external})
 
 
+def _scope(args, record):
+    return {
+        "plan_sha256": args.plan_sha256,
+        "stack_id": record["stack_id"],
+        "template_sha256": record["template_sha256"],
+    }
+
+
 def _live(args, config):
     guide.require(
         config.get("mode") == "fleet" and guide.read_plan(args.plan, args.plan_sha256) == config,
@@ -81,12 +89,7 @@ def _live(args, config):
         and stack.get("StackName") == guide.stack_name(config, "fleet"),
         "The original physical Fleet stack could not be verified.",
     )
-    scope = {
-        "plan_sha256": args.plan_sha256,
-        "stack_id": record["stack_id"],
-        "template_sha256": record["template_sha256"],
-    }
-    return session, cfn, stack, scope
+    return session, cfn, stack, _scope(args, record)
 
 
 def _parameter_rows(value):
@@ -626,42 +629,128 @@ def handoff_status(args, config, *, stack=None):
     return "setup-skipped"
 
 
-def _workspace_input(wizard, temporary):
-    wizard.print_wrapped(
-        "In Fleet → Setup, expand “I don’t see this output”. Select "
-        "“Download installer connection input” and enter its file path here."
-    )
-    wizard.print_wrapped(
-        "If only two values are shown, type /paste to enter them privately. "
-        "Press Enter to connect later."
-    )
-    path = wizard.ask("Path to the workspace installer input or /paste")
-    if not path:
-        return None
-    if path.casefold() != "/paste":
-        return wizard._read_bootstrap(wizard.setup_path(path))
-    wizard.print_wrapped("Paste each workspace value and press Enter. Input is hidden.")
+def _workspace_field(wizard, label, hidden):
+    # Never record these fields in the wizard draft or supply them as prompt defaults.
+    if not hidden:
+        return wizard.ask(label)
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
         try:
-            role = getpass.getpass("PlatformBootstrapRoleArn: ").strip()
-            if not role:
-                return None
-            guide.require(
-                guide.matches(guide.CONSOLE_ROLE, role), "Check PlatformBootstrapRoleArn."
-            )
-            external = getpass.getpass("PlatformExternalId: ").strip()
+            value = getpass.getpass(f"{label} (hidden): ").strip()
         except getpass.GetPassWarning:
             raise guide.FleetManagerError(
                 "Hidden input is unavailable. Use the private installer input file."
             ) from None
-    if not external:
-        return None
-    guide.require(guide.matches(guide.CONSOLE_EXTERNAL_ID, external), "Check PlatformExternalId.")
-    path = guide.private_write(
-        Path(temporary) / "workspace.json", {"bootstrap_role_arn": role, "external_id": external}
+    if value.casefold() == "/back":
+        raise wizard.Back
+    if value.casefold() == "/exit":
+        raise EOFError
+    return value
+
+
+def _workspace_input(wizard, temporary):
+    print()
+    wizard.print_wrapped(
+        "In the Control Plane website", indent="1  ", continuation="   ", color="1"
     )
-    return wizard._read_bootstrap(path)
+    wizard.print_wrapped(
+        "Open Fleet Manager → Setup → Connect an existing Fleet Manager in your workspace. "
+        "The Role ARN and External ID identify which workspace can read this Fleet."
+    )
+    wizard.print_wrapped(
+        "Copy PlatformBootstrapRoleArn and the full PlatformExternalId, even if it wraps."
+    )
+    wizard.print_wrapped("On older pages, expand “I don’t see this output” to find both values.")
+    print()
+    wizard.print_wrapped("In this terminal", indent="2  ", continuation="   ", color="1")
+    wizard.print_wrapped(
+        "Paste one value at a time. Input is visible and may stay in scrollback. "
+        "At Role ARN, you can enter a private installer input file path or /paste to hide input."
+    )
+    wizard.print_wrapped("Enter on an empty field pauses setup. Use /back to go back.")
+    hidden = False
+    while True:
+        role = _workspace_field(wizard, "Role ARN", hidden)
+        if not role:
+            return None
+        if not hidden and role.casefold() == "/paste":
+            hidden = True
+            wizard.print_wrapped("Input is hidden. Review will show the role ARN.")
+            continue
+        if not guide.matches(guide.CONSOLE_ROLE, role):
+            # Keep the former direct file-path input without echoing malformed identifiers
+            # in filesystem errors. Validate and pin the original private file as before.
+            if not hidden and not role.startswith("arn:"):
+                try:
+                    path = wizard.setup_path(role)
+                    if path.is_file() or role.startswith(("/", "./", "../", "~/")):
+                        return wizard._read_bootstrap(path)
+                except (OSError, ValueError):
+                    wizard.print_wrapped("Check the private installer input file path.", color="33")
+                    continue
+                except guide.FleetManagerError as error:
+                    wizard.print_wrapped(str(error), color="33")
+                    continue
+            wizard.print_wrapped(
+                "Check Role ARN. Copy the full arn:aws:iam::…:role/… from this workspace.",
+                color="33",
+            )
+            continue
+        while True:
+            try:
+                external = _workspace_field(wizard, "External ID", hidden)
+            except wizard.Back:
+                break
+            if not external:
+                return None
+            if guide.matches(guide.CONSOLE_EXTERNAL_ID, external):
+                path = guide.private_write(
+                    Path(temporary) / "workspace.json",
+                    {"bootstrap_role_arn": role, "external_id": external},
+                )
+                return wizard._read_bootstrap(path)
+            wizard.print_wrapped(
+                "Check External ID. Copy opencdr-v1- and all 64 characters that follow it.",
+                color="33",
+            )
+
+
+def _access_review(wizard, fleet, role, companion_stack):
+    print()
+    wizard.print_wrapped(f"Existing Control Plane role · {role}")
+    wizard.print_wrapped(
+        f"Target Fleet · {fleet['account_id']} · {fleet['region']} · stage {fleet['stage']}"
+    )
+    if companion_stack:
+        wizard.print_wrapped(f"Separate workspace stack · {companion_stack}")
+    wizard.print_wrapped(
+        "The new Fleet observer role lets this workspace read Fleet status, agents and "
+        "detections. It cannot trigger response actions through this connection."
+    )
+
+
+def _paused(wizard, args, config, state="setup-paused"):
+    """Report only the local evidence, including when AWS never acknowledged a write."""
+    wizard.print_wrapped("Workspace setup paused.")
+    try:
+        record = guide.read_review(args, "fleet", config)
+        attempt = _attempt(args, _scope(args, record))
+        if attempt:
+            wizard.print_wrapped(f"Saved request · {attempt['name']}")
+            if (_read(args, "apply-started") or {}).get("attempt") == attempt:
+                wizard.print_wrapped(
+                    "OpenCDR recorded an apply attempt. Check its AWS status before continuing."
+                )
+            elif (_read(args, "prepared") or {}).get("attempt") == attempt:
+                wizard.print_wrapped(
+                    "AWS acknowledged the change set. No apply attempt is recorded here."
+                )
+            else:
+                wizard.print_wrapped("AWS preparation is unconfirmed. Keep the original request.")
+    except (guide.FleetManagerError, OSError, ValueError):
+        wizard.print_wrapped("The saved request could not be verified. Keep the original plan.")
+    wizard.print_wrapped("Run ocdr install connect for this Fleet to check and resume setup.")
+    return {"control_plane": state}
 
 
 def connect(plan_reference):
@@ -679,64 +768,70 @@ def connect(plan_reference):
     guide.require(config["mode"] == "fleet", "Choose a verified Fleet Manager installation.")
     wizard.heading("Connect Fleet to the Control Plane")
     fleet = config["fleet"]
-    wizard.print_wrapped(
-        f"Connect your workspace to Fleet in {fleet['account_id']} · "
-        f"{fleet['region']} · {fleet['stage']}."
-    )
+    wizard.print_wrapped(f"{fleet['account_id']} · {fleet['region']} · stage {fleet['stage']}")
+    reviewed_workspace = None
     checks = 0
     while True:
         try:
             current = status(args, config)
             step = current["state"]
             if step == "ready-to-configure" or current.get("retry_prepare"):
-                if current.get("companion_stack"):
-                    wizard.print_wrapped(
-                        f"Separate workspace stack · {current['companion_stack']}. "
-                        "It adds a read-only connection for this workspace. "
-                        "After AWS verifies it, you can display the saved private connection JSON."
-                    )
                 if current.get("retry_prepare"):
                     wizard.print_wrapped(
-                        "Use the same workspace file to retry the original request."
+                        "AWS has not confirmed preparation. Use the same workspace values "
+                        "to retry the original request."
                     )
                 with TemporaryDirectory(prefix="ocdr-workspace-") as temporary:
                     workspace = _workspace_input(wizard, temporary)
                     if workspace is None:
                         break
-                    wizard.print_wrapped(
-                        "Review the workspace bootstrap role before granting read-only access."
-                    )
                     settings, _ = guide.platform_input_file(
                         workspace["platform_connection_file"],
                         workspace["platform_connection_sha256"],
                     )
-                    wizard.print_wrapped(settings["bootstrap_role_arn"])
-                    if wizard.ask_yes_no("Prepare the Control Plane change set? Type yes") != "yes":
+                    role = settings["bootstrap_role_arn"]
+                    _access_review(wizard, fleet, role, current.get("companion_stack"))
+                    wizard.print_wrapped(
+                        "AWS will prepare a change set for review. Access requires separate "
+                        "approval to apply it."
+                    )
+                    try:
+                        approved = wizard.decide(
+                            "Prepare the Control Plane change set?", "Prepare AWS changes"
+                        )
+                    except wizard.Back:
+                        continue
+                    if not approved:
                         break
                     prepare(args, config, workspace)
+                    reviewed_workspace = (
+                        role,
+                        _workspace_digest(role, settings["external_id"]),
+                        current.get("companion_stack"),
+                    )
                 checks = 0
             elif step == "ready-to-apply":
                 review_path, pin = Path(current["review"]), current["review_sha256"]
                 review = guide.read_json(review_path, pin, private=True)
-                wizard.print_wrapped(
-                    f"AWS will add a read-only role for {review['attempt']['bootstrap_role_arn']} "
-                    "and store the connection in Secrets Manager."
-                )
                 companion_stack = current.get("companion_stack")
-                if companion_stack:
-                    wizard.print_wrapped(
-                        f"Separate CloudFormation workspace stack · {companion_stack}"
-                    )
-                    wizard.print_wrapped(
-                        "The role permits reads of Fleet status, agents and detections. "
-                        "The saved JSON connects this workspace to those read-only endpoints."
-                    )
+                role = review["attempt"]["bootstrap_role_arn"]
+                scope = (role, review["attempt"]["workspace_sha256"], companion_stack)
+                if scope != reviewed_workspace:
+                    _access_review(wizard, fleet, role, companion_stack)
+                stack_change = (
+                    "create a separate workspace stack"
+                    if companion_stack
+                    else "update the Fleet stack"
+                )
+                wizard.print_wrapped(
+                    f"AWS will {stack_change}, add the read-only observer role and store "
+                    "the connection in Secrets Manager. Storage and requests may incur charges."
+                )
                 wizard.confirm(
                     review_path,
                     pin,
-                    f"Create workspace stack {companion_stack}"
-                    if companion_stack
-                    else "Apply the Fleet workspace connection",
+                    "Apply the reviewed AWS changes?",
+                    action="Create workspace connection",
                     show_review=False,
                 )
                 apply(args, config, pin)
@@ -744,7 +839,7 @@ def connect(plan_reference):
             elif step in {"preparing", "applying"} and checks < 90:
                 if checks % 6 == 0:
                     wizard.print_wrapped(
-                        f"{current['message']} Checking automatically. Ctrl+C pauses monitoring."
+                        f"{current['message']} Next check in 10 seconds. Ctrl+C pauses monitoring."
                     )
                 time.sleep(10)
                 checks += 1
@@ -755,21 +850,31 @@ def connect(plan_reference):
                     result["companion_stack"] = current["companion_stack"]
                 return result
             else:
-                print(current.get("message") or f"Control Plane connection status: {step}.")
-                if wizard.choose("Next step", ["Check status", "Do this later"]) == "Do this later":
-                    return {"control_plane": step}
+                wizard.print_wrapped(current.get("message") or f"Workspace connection · {step}.")
+                if (
+                    wizard.choose(
+                        "Next step", ["Do this later", "Check status"], default="Do this later"
+                    )
+                    == "Do this later"
+                ):
+                    return _paused(wizard, args, config, step)
                 checks = 0
-        except (wizard.Back, EOFError, KeyboardInterrupt):
+        except (wizard.Back, wizard.ApprovalDeclined, EOFError, KeyboardInterrupt):
             break
         except REGIONAL_FAILURES as error:
             try:
                 if wizard._refresh_sso(fleet["profile"], error):
                     continue
                 print(wizard._setup_error(error))
-                if wizard.choose("Control Plane connection", ["Retry", "Do this later"]) == (
-                    "Do this later"
+                if (
+                    wizard.choose(
+                        "Control Plane connection",
+                        ["Do this later", "Check status"],
+                        default="Do this later",
+                    )
+                    == "Do this later"
                 ):
                     break
             except (wizard.Back, EOFError, KeyboardInterrupt):
                 break
-    return {"control_plane": "setup-paused"}
+    return _paused(wizard, args, config)

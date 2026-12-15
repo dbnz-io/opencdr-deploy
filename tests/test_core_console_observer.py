@@ -737,7 +737,7 @@ def test_wizard_does_not_offer_legacy_keys_with_a_workspace_bootstrap(
         guided_wizard.CORE_STAGE_PROMPT: STAGE,
         "Additional exact IAM role ARNs, separated by spaces (optional)": "",
         "New path for the private regional installation plan": str(path),
-        "Review the first regional deployment now? Type yes": "no",
+        "Review the first regional deployment now?": "no",
     }
 
     def ask(label, default=None):

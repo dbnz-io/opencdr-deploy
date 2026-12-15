@@ -1828,7 +1828,13 @@ def configure(commands):
     enrollment.add_argument("--organizational-unit-id", action="append", required=True)
     enrollment.add_argument("--region", action="append", required=True)
     create = actions.add_parser(
-        "plan", help="validate pinned local releases and write a private plan without calling AWS"
+        "plan",
+        help="validate pinned local releases and write a private plan without calling AWS",
+        description=(
+            "Local only. Check your configuration and pinned release files, then write a "
+            "private plan to a new file. No AWS calls. Review ocdr install prepare --help "
+            "before staging changes in AWS."
+        ),
     )
     create.add_argument("--config", type=Path, required=True)
     create.add_argument("--output", type=Path, required=True)
@@ -1841,7 +1847,7 @@ def configure(commands):
         "stackset-admin-prepare": "prepare the exact delegated StackSet administration review",
         "stackset-admin-apply": "apply the exact reviewed AWS trusted access or delegation change",
         "stackset-admin-status": "reconcile the original delegated AWS administration request",
-        "prepare": "prepare the exact approved installation part for review",
+        "prepare": "check AWS and stage the selected part for review without deploying",
         "apply": "apply only the exact approved prepared review",
         "status": "observe the original deployment without any writes",
         "connection": "write the verified private Core or Fleet connection JSON for Console",
@@ -1857,8 +1863,20 @@ def configure(commands):
         "register": "apply the exact approved Fleet registration for one Core",
         "registration-status": "read back the exact reviewed registration and its health",
     }
+    descriptions = {
+        "prepare": (
+            "Checks AWS and saves a private review. For Fleet or standalone Core, this "
+            "uploads files to S3 and creates a CloudFormation change set. S3 charges may "
+            "apply. For Organization Core, StackSets preparation reads AWS without "
+            "uploading files. Neither path deploys until you run ocdr install apply."
+        ),
+        "apply": (
+            "Submits the reviewed changes to AWS for the selected part. "
+            "Check the original operation with ocdr install status."
+        ),
+    }
     for name, help_text in choices.items():
-        action = actions.add_parser(name, help=help_text)
+        action = actions.add_parser(name, help=help_text, description=descriptions.get(name))
         action.add_argument("--plan", type=Path, required=True)
         action.add_argument("--plan-sha256", required=True)
         if name in ("prepare", "apply"):

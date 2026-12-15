@@ -234,17 +234,19 @@ def test_identity_is_checked_before_forwarding_and_manager_failures_never_call_c
     api.request.assert_not_called()
 
 
-def test_register_only_prepares_keys_when_explicitly_requested(invoke, api, monkeypatch, tmp_path):
+@pytest.mark.parametrize("bootstrap_requested", [False, True])
+def test_register_only_prepares_keys_when_explicitly_requested(
+    invoke, api, monkeypatch, tmp_path, bootstrap_requested
+):
     path = tmp_path / "agent.json"
     path.write_text(json.dumps(AGENT))
     bootstrap = Mock()
     monkeypatch.setattr(fleet, "_bootstrap", bootstrap)
     api.request.return_value = (201, {"agent": AGENT})
-    assert invoke("agents", "register", "--file", str(path)) == 0
-    bootstrap.assert_not_called()
-    assert invoke("agents", "register", "--file", str(path), "--core-profile", "member-admin") == 0
-    bootstrap.assert_called_once()
-    api.request.assert_called_with("POST", "/v1/agents", AGENT)
+    options = ["--core-profile", "member-admin"] if bootstrap_requested else []
+    assert invoke("agents", "register", "--file", str(path), *options) == 0
+    assert bootstrap.call_count == int(bootstrap_requested)
+    api.request.assert_called_once_with("POST", "/v1/agents", AGENT)
 
 
 def test_register_rejects_secrets_in_documents(invoke, api, tmp_path):

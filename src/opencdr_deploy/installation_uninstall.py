@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import fcntl
 import os
+import shlex
 import stat
 import time
 from argparse import Namespace
 from collections import Counter
 from contextlib import contextmanager
 from uuid import uuid4
+
+from botocore.exceptions import BotoCoreError, ClientError
 
 from . import cli, guided_adoption, guided_registration, uninstall_safety, uninstall_stackset
 from . import guided_install as guide
@@ -24,6 +27,19 @@ from .terminal_ui import clean
 
 require = guide.require
 SCHEMA = "opencdr.uninstall/v1"
+_OBSERVATION_ERRORS = (
+    BotoCoreError,
+    ClientError,
+    FleetManagerError,
+    OSError,
+    KeyError,
+    IndexError,
+    ValueError,
+    TypeError,
+    AttributeError,
+    RecursionError,
+    KeyboardInterrupt,
+)
 CHANGED = "The selected deployment changed. Stop and review the original operation."
 UNBOUND = (
     "AWS uninstall needs an original, verified physical stack ID and template. "
@@ -36,10 +52,17 @@ def _file(path, row, suffix):
     return path.parent / f".ocdr-remove-{digest(row.stack_id)}.{suffix}"
 
 
+def _claimed(path, row):
+    marker = _file(path, row, "submit.json")
+    return marker.exists() or marker.is_symlink()
+
+
 def pending(path, row):
     if not row.stack_id:
         return False
-    return _file(path, row, "review.json").exists() and not _file(path, row, "done.json").exists()
+    # Never forget an operation just because the matching review became unreadable.
+    started = _claimed(path, row) or _file(path, row, "review.json").exists()
+    return started and not _file(path, row, "done.json").exists()
 
 
 @contextmanager
@@ -323,7 +346,7 @@ def _approve(row, plan):
             )
 
 
-def _exact_event(cfn, row, token):
+def _exact_event(cfn, row, token, status="DELETE_COMPLETE"):
     request = {"StackName": row.stack_id}
     for _ in range(100):
         page = cfn.describe_stack_events(**request)
@@ -331,7 +354,7 @@ def _exact_event(cfn, row, token):
             if (
                 event.get("StackId") == event.get("PhysicalResourceId") == row.stack_id
                 and event.get("ResourceType") == "AWS::CloudFormation::Stack"
-                and event.get("ResourceStatus") == "DELETE_COMPLETE"
+                and event.get("ResourceStatus") == status
                 and event.get("ClientRequestToken") == token
             ):
                 return True
@@ -354,40 +377,92 @@ def _outcome(row, source, cfn, plan, token):
     if state == "DELETE_COMPLETE":
         return "complete" if member or _exact_event(cfn, row, token) else "unknown"
     if state == "DELETE_FAILED":
-        return "failed"
+        return "failed" if not member and _exact_event(cfn, row, token, state) else "unknown"
     return "pending" if state == "DELETE_IN_PROGRESS" else "unknown"
 
 
-def _observe(path, row, source, session, cfn, review, *, submitted=False):
-    plan, token = review["plan"], review["token"]
-    for n in range(61 if submitted else 1):
-        outcome = _outcome(row, source, cfn, plan, token)
-        if outcome == "complete":
-            uninstall_safety.verify_retained(session, plan["resources"], row.account_id)
-            receipt = {"review_sha256": digest(review), "token": token, "stack_id": row.stack_id}
-            done = _file(path, row, "done.json")
-            try:
-                guide.private_write(done, receipt)
-            except FileExistsError:
-                require(guide.read_json(done, private=True) == receipt, CHANGED)
-            wizard.print_wrapped(
-                "✓ AWS confirmed the original removal. Retained storage was checked.", color="32"
-            )
-            return True
-        if outcome != "pending" and not (submitted and outcome == "unknown" and n < 2):
-            break
-        if n == 60 or not submitted:
-            break
-        if n % 6 == 0:
-            wizard.print_wrapped("Waiting for AWS. Ctrl+C pauses checks only.")
-        time.sleep(10)
-    raise FleetManagerError(
-        f"AWS removal is {outcome}. Reopen this entry to check the same operation. "
-        f"No new deletion will be submitted. Original operation · {token}"
+def _unresolved(path, row, token, message):
+    # Keep the exact command copyable. Quote even a non-default registry path safely.
+    command = ["ocdr", "--registry", str(path), "remove", row.part, "--name", row.name]
+    check = shlex.join([*command, "--aws", "--dry-run"])
+    if clean(check) != check:
+        check = f"Use remove {row.part} --name {row.name} --aws --dry-run with this registry."
+    return FleetManagerError(
+        f"{message}\nOriginal stack · {clean(row.stack_id)}\nOriginal operation · {token}\n"
+        "Workers may be paused. Keep the original review and worker settings. "
+        "No new deletion will be submitted.\nCheck without changes\n" + check
     )
 
 
+def _observe(path, row, source, session, cfn, review, *, submitted=False, dry_run=False):
+    plan, token = review["plan"], review["token"]
+    try:
+        for n in range(61 if submitted else 1):
+            outcome = _outcome(row, source, cfn, plan, token)
+            if outcome != "pending" and not (submitted and outcome == "unknown" and n < 2):
+                break
+            if n == 60 or not submitted:
+                break
+            if n % 6 == 0:
+                wizard.print_wrapped("Waiting for AWS. Next check in 10s. Ctrl+C pauses checks.")
+            time.sleep(10)
+    except _OBSERVATION_ERRORS:
+        outcome = "unknown"
+    if outcome != "complete":
+        message = {
+            "unknown": "AWS removal outcome unknown. The original request is unconfirmed.",
+            "pending": "AWS reports deletion in progress. The final outcome is unconfirmed.",
+            "failed": "AWS reported that the original removal failed. Review it with the owner.",
+        }[outcome]
+        raise _unresolved(path, row, token, message)
+    try:
+        uninstall_safety.verify_retained(session, plan["resources"], row.account_id)
+    except _OBSERVATION_ERRORS:
+        raise _unresolved(
+            path, row, token, "AWS confirmed stack deletion. Retained storage is unverified."
+        ) from None
+    if dry_run:
+        wizard.print_wrapped("AWS confirmed the original removal. Retained storage was checked.")
+        wizard.print_wrapped(
+            "Read-only check. Reopen this removal without --dry-run to finish the local record."
+        )
+        return False
+    receipt = {"review_sha256": digest(review), "token": token, "stack_id": row.stack_id}
+    done = _file(path, row, "done.json")
+    try:
+        guide.private_write(done, receipt)
+    except FileExistsError:
+        require(guide.read_json(done, private=True) == receipt, CHANGED)
+    wizard.print_wrapped(
+        "✓ AWS confirmed the original removal. Retained storage was checked.", color="32"
+    )
+    return True
+
+
+def _check_claim(path, row, *, dry_run):
+    """Once claimed, only inspect the same physical stack and operation."""
+    review = _read_removal_review(_file(path, row, "review.json"), row)
+    require(
+        guide.read_json(_file(path, row, "submit.json"), private=True)
+        == {"review_sha256": digest(review)},
+        CHANGED,
+    )
+    wizard.print_wrapped(f"Checking original operation · {review['token']}")
+    wizard.print_wrapped(f"Original stack · {clean(row.stack_id)}")
+    try:
+        source = _source(row)
+        session = _RemovalSession(row)
+        cfn = aws_client(session, "cloudformation")
+    except _OBSERVATION_ERRORS:
+        raise _unresolved(
+            path, row, review["token"], "AWS removal outcome unknown. Check the original access."
+        ) from None
+    return _observe(path, row, source, session, cfn, review, dry_run=dry_run)
+
+
 def _execute(path, row, recheck, review_data):
+    if _claimed(path, row):
+        return _check_claim(path, row, dry_run=False)
     source = _source(row)
     session = _RemovalSession(row)
     cfn = aws_client(session, "cloudformation")
@@ -396,12 +471,6 @@ def _execute(path, row, recheck, review_data):
     existing = review_path.exists()
     if existing:
         review = _read_removal_review(review_path, row)
-        if submitted.exists():
-            require(
-                guide.read_json(submitted, private=True) == {"review_sha256": digest(review)},
-                CHANGED,
-            )
-            return _observe(path, row, source, session, cfn, review)
     else:
         require(not submitted.exists() and not _file(path, row, "done.json").exists(), CHANGED)
     fresh = _inspect(row, session, cfn, source)
@@ -463,20 +532,36 @@ def _execute(path, row, recheck, review_data):
         else:
             mark_submitted()
             cfn.delete_stack(StackName=row.stack_id, ClientRequestToken=token)
-        return _observe(path, row, source, session, cfn, review, submitted=True)
-    except (Exception, KeyboardInterrupt):
+    except (Exception, KeyboardInterrupt) as error:
+        if _claimed(path, row) and isinstance(error, _OBSERVATION_ERRORS):
+            # The durable claim precedes transport. It cannot prove AWS received the request.
+            raise _unresolved(
+                path,
+                row,
+                token,
+                "AWS removal outcome unknown. Submission attempt recorded locally. "
+                "AWS has not confirmed receipt.",
+            ) from None
+        if not _claimed(path, row):
+            wizard.print_wrapped(
+                "Stack deletion was not submitted. Resume with the original review for approval.",
+                color="33",
+            )
         wizard.print_wrapped(
             "Workers may be paused. Keep the review file. Check the original operation "
             "before restoring worker settings or attempting further changes.",
             color="33",
         )
         raise
+    return _observe(path, row, source, session, cfn, review, submitted=True)
 
 
 def run(path, row, recheck, *, dry_run, review_data=None):
     """A review may be noninteractive. Any AWS change requires a terminal and exact phrase."""
     try:
         if dry_run:
+            if _claimed(path, row):
+                return _check_claim(path, row, dry_run=True)
             source = _source(row)
             session = _RemovalSession(row)
             plan = _inspect(row, session, aws_client(session, "cloudformation"), source)

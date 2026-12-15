@@ -13,8 +13,9 @@ from .sso_access import open_session
 
 
 class CoreAPI:
-    def __init__(self, config, session=None):
+    def __init__(self, config, session=None, *, timeout=30):
         self.config = config
+        self.timeout = timeout
         identity = config.get("deployment", {})
         if set(identity) != {"account_id", "home_region", "stage"} or not re.fullmatch(
             r"\d{12}", str(identity.get("account_id", ""))
@@ -69,7 +70,7 @@ class CoreAPI:
         request = Request(signed.url, data=raw, method=method, headers=dict(signed.headers))
         try:
             try:
-                response = open_request(request, timeout=30)
+                response = open_request(request, timeout=self.timeout)
             except HTTPError as error:
                 response = error
             with response:

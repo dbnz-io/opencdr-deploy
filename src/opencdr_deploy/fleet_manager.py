@@ -32,10 +32,11 @@ from .fleet_recovery import (
     IMPORT_DESCRIPTION,
     apply_recovery,
     existing_stack,
+    load_recovery_plan,
     pinned_bucket_name,
     recovery_plan,
+    report_recovery_plan,
     retained_tables,
-    validate_plan,
     verify_recovery_template,
 )
 from .sources import SourceError, install_core_source, validate_repository_url, validate_version
@@ -192,7 +193,8 @@ def configure_parser(commands) -> None:
         help="find an existing Core, save agent.json and optionally register it",
         description=(
             "Run without --file to find an existing Core, generate agent.json and review "
-            "registration. With --file, submit a prepared registration without a prompt."
+            "registration. With --file, submit a prepared registration without a prompt. "
+            "Repeating the command with the same registry and Fleet checks the original attempt."
         ),
     )
     _target(register)
@@ -733,10 +735,7 @@ def _deploy(args, registry, save, runner):
         save(registry)
     if args.package_only or args.fleet_command == "package":
         print(f"Package ready: {artifact}. No AWS stack was created or updated.")
-        print(
-            f"Deploy this exact package: ocdr fleet deploy {args.name} "
-            f"--artifact {artifact}"
-        )
+        print(f"Deploy this exact package: ocdr fleet deploy {args.name} --artifact {artifact}")
         return 0
     if not args.dry_run:
         _check_artifact(artifact, config)
@@ -998,37 +997,30 @@ def execute(args, registry, registry_path, *, runner, save_registry):
             }
             _validate(config)
             _bind(registry, config)
+            if args.execute:
+                plan = load_recovery_plan(args.plan, args.expected_plan_digest)
+                if plan["target"] != {
+                    "account_id": config["security_account_id"],
+                    "region": config["region"],
+                    "stage": config["stage"],
+                    "stack_name": "opencdr-fleet-manager-" + config["stage"],
+                }:
+                    raise FleetManagerError("Saved recovery plan belongs to a different target")
             session = aws_session(config)
             verify_account(session, config["security_account_id"])
             if not args.execute:
+                bucket = args.evidence_bucket or previous.get("observed_detection_evidence_bucket")
                 plan = recovery_plan(
                     session,
                     config["stage"],
                     account_id=config["security_account_id"],
                     region=config["region"],
-                    evidence_bucket=args.evidence_bucket
-                    or previous.get("observed_detection_evidence_bucket"),
+                    evidence_bucket=bucket,
                 )
-                if args.out:
-                    # Exclusive creation avoids overwriting the artifact an operator reviewed.
-                    with args.out.open("x", encoding="utf-8") as file:
-                        args.out.chmod(0o600)
-                        file.write(json.dumps(plan, indent=2) + "\n")
-                print(json.dumps(plan, indent=2))
-                print(
-                    "Review the saved plan, then use --execute --plan FILE "
-                    "--expected-plan-digest DIGEST. No resources were changed."
+                report_recovery_plan(
+                    plan, config, registry_path, output=args.out, evidence_bucket=bucket
                 )
                 return 0
-            plan = json.loads(args.plan.read_text())
-            validate_plan(plan, args.expected_plan_digest)
-            if plan["target"] != {
-                "account_id": config["security_account_id"],
-                "region": config["region"],
-                "stage": config["stage"],
-                "stack_name": "opencdr-fleet-manager-" + config["stage"],
-            }:
-                raise FleetManagerError("Saved recovery plan belongs to a different target")
             result = apply_recovery(session, plan, expected_digest=args.expected_plan_digest)
             if result["status"] != "IMPORT_COMPLETE":
                 print(json.dumps(result, indent=2))
@@ -1109,6 +1101,14 @@ def execute(args, registry, registry_path, *, runner, save_registry):
             return _print(200, api.agents())
         if action in {"register", "bootstrap"}:
             body = _registration(args.file)
+            if action == "register":
+                from . import guided_agent
+
+                claim, existing = guided_agent.file_attempt(
+                    registry_path, registry, config, api, body
+                )
+                if existing is not None:
+                    return _print(200, existing)
             if args.core_profile:
                 ready = _bootstrap(args, config, runner)
                 if ready is False and action != "bootstrap":
@@ -1117,7 +1117,7 @@ def execute(args, registry, registry_path, *, runner, save_registry):
                     )
             if action == "bootstrap":
                 return 0
-            return _print(*api.request("POST", "/v1/agents", body))
+            return _print(*guided_agent.submit_file(api, claim, body))
         path = f"/v1/agents/{agent_id(args.agent)}"
         if action == "show":
             return _print(*api.request("GET", path))

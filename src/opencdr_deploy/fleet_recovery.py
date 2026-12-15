@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shlex
 
 from botocore.exceptions import ClientError, WaiterError
 
@@ -390,6 +391,106 @@ def recovery_plan(session, stage, *, account_id, region, evidence_bucket=None):
     return plan
 
 
+def _path_label(path):
+    text = str(path)
+    return text if text.isprintable() else repr(text)
+
+
+def _save_plan(path, plan):
+    from .guided_install import encode, private_write, read_pinned_json
+
+    label = _path_label(path)
+    try:
+        private_write(path, plan)
+    except FileExistsError:
+        raise FleetManagerError(
+            f"{label} already exists and was left unchanged. Choose a new --out path."
+        ) from None
+    except (FileNotFoundError, NotADirectoryError):
+        raise FleetManagerError(
+            f"Cannot save {label}. Choose a new --out file in an existing folder."
+        ) from None
+    except OSError:
+        raise FleetManagerError(
+            f"Could not finish saving {label}. Do not import a partial file. "
+            "Check folder permissions and free space, then use a new --out path."
+        ) from None
+    try:
+        # Pin the saved bytes separately from the canonical digest used for import.
+        read_pinned_json(path, hashlib.sha256(encode(plan)).hexdigest(), private=True)
+    except (OSError, FleetManagerError):
+        raise FleetManagerError(
+            f"Cannot verify the private plan at {label}. Do not import this file. "
+            "Check permissions and use a new --out path."
+        ) from None
+
+
+def report_recovery_plan(plan, config, registry_path, *, output, evidence_bucket):
+    command = [
+        "ocdr",
+        "--registry",
+        str(registry_path),
+        "fleet",
+        "recover",
+        config["name"],
+        "--profile=" + config["aws_profile"],
+        "--security-account-id",
+        str(config["security_account_id"]),
+        "--region",
+        config["region"],
+        "--stage",
+        config["stage"],
+    ]
+    if output is None:
+        print(json.dumps({k: v for k, v in plan.items() if k != "plan_digest"}, indent=2))
+        print("No recovery plan was saved. No AWS resources were changed.")
+        print("To save a fresh plan for review, use a new --out file in a private folder.")
+        if evidence_bucket:
+            command.extend(["--evidence-bucket", evidence_bucket])
+        command.extend(["--out", config["name"] + "-recovery.json"])
+    else:
+        path = output.absolute()
+        if path == registry_path:
+            raise FleetManagerError("Choose a new --out file separate from the registry.")
+        _save_plan(path, plan)
+        print(json.dumps(plan, indent=2))
+        print(f"Saved private recovery plan · {_path_label(path)}")
+        print(f"Plan digest (SHA-256) · {plan['plan_digest']}")
+        print("No AWS resources were changed. Review the target and retained resources.")
+        print("Import only after review. Polling stays paused.")
+        command.extend(
+            ["--execute", "--plan", str(path), "--expected-plan-digest", plan["plan_digest"]]
+        )
+    # Never rewrite an unprintable path or profile into a different command.
+    if all(arg.isprintable() for arg in command):
+        print(shlex.join(command))
+    else:
+        print(
+            "Command omitted because a value contains nonprinting characters. "
+            "See ocdr fleet recover --help."
+        )
+
+
+def load_recovery_plan(path, expected_digest):
+    label = _path_label(path)
+    try:
+        plan = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise FleetManagerError(
+            f"Recovery plan not found at {label}. Use --plan with the original reviewed file."
+        ) from None
+    except OSError:
+        raise FleetManagerError(
+            f"Cannot read {label}. Check the --plan file path and read permissions."
+        ) from None
+    except (ValueError, RecursionError):
+        raise FleetManagerError(
+            f"Invalid recovery JSON at {label}. Use the original file saved with --out."
+        ) from None
+    validate_plan(plan, expected_digest)
+    return plan
+
+
 def validate_plan(plan, expected_digest):
     try:
         if (
@@ -421,7 +522,7 @@ def validate_plan(plan, expected_digest):
             raise ValueError
     except (KeyError, TypeError, ValueError, AttributeError):
         raise FleetManagerError(
-            "Recovery plan or reviewed digest is invalid; create a new plan"
+            "Recovery plan or reviewed digest is invalid. Check the original file and its digest."
         ) from None
 
 

@@ -51,7 +51,7 @@ def test_guided_flow_waits_and_bounds_one_job_then_resumes_without_replaying(
 
     monkeypatch.setattr(guide, "status", status)
     monkeypatch.setattr(wizard, "infrastructure_step", lambda _, __, step: calls.append(step))
-    monkeypatch.setattr(wizard, "confirm", lambda _, __, action, **kw: approvals.append(action))
+    monkeypatch.setattr(wizard, "confirm", lambda _, __, summary, **kw: approvals.append(summary))
     waits = []
     monkeypatch.setattr(execution.time, "sleep", waits.append)
     monkeypatch.setattr(execution.time, "time", lambda: 1000)
@@ -107,6 +107,7 @@ def test_guided_flow_waits_and_bounds_one_job_then_resumes_without_replaying(
                 "region": REGION,
                 "deployment": "verified",
                 "detection": "active",
+                "indexing": "completed",
                 "fleet_registration": "not used",
                 "collection": "not used",
             }
@@ -124,6 +125,12 @@ def test_guided_flow_waits_and_bounds_one_job_then_resumes_without_replaying(
     assert len(approvals) == 2
     out = capsys.readouterr().out
     assert "16:00 remaining" in out and "Core infrastructure verified" in out
+    clean = " ".join(out.split())
+    assert "Next check at 00:32:40 UTC" in clean
+    assert "without replaying past events" in clean
+    assert "Job · original · up to 100 calls, at most 10 items per batch" in clean
+    assert "Retained detection indexing · completed" in clean
+    assert "Checking retained events" not in clean
     assert "Verified Core detection feeds · 1 of 1 planned" in out
     assert "Core detections active" not in out and "Core installation complete" not in out
     assert "Choose a reviewed regional step" not in out
@@ -738,7 +745,7 @@ def test_excluded_regions_are_not_reported_as_installed(approved, monkeypatch, c
 
 
 def test_drain_countdown_shows_only_remaining_time(approved, monkeypatch, capsys):
-    monkeypatch.setattr(execution.sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(execution.terminal_ui, "interactive", lambda: True)
     waits = []
     monkeypatch.setattr(execution.time, "time", lambda: 1000)
     monkeypatch.setattr(execution.time, "sleep", waits.append)
@@ -858,7 +865,7 @@ def test_resume_activated_core_registers_once_then_summarizes_after_packages(
     denied = False
     result, out = resume()
     assert result["setup"] == "paused" and "Core installation paused" in out
-    assert "Register this Core with Fleet Manager" in out
+    assert "Give Fleet Manager read-only access to this Core" in out and "Register Core" in out
     assert path("registration").exists() and not posted
     observe.assert_not_called()
 
@@ -903,3 +910,63 @@ def test_packages_skip_only_unregistered_members(monkeypatch, capsys):
     assert configure.call_args.args[1] == targets
     assert summary["setup"] == "partial"
     assert "Skipping package setup" in capsys.readouterr().out
+
+
+def test_linear_wait_shows_next_check_without_redraw(monkeypatch, capsys):
+    monkeypatch.setattr(execution.terminal_ui, "interactive", lambda: False)
+    monkeypatch.setattr(execution.time, "time", lambda: 1000)
+    sleep = Mock()
+    monkeypatch.setattr(execution.time, "sleep", sleep)
+    execution._wait_for_runtime(datetime.fromtimestamp(1130, UTC).isoformat())
+    sleep.assert_called_once_with(130)
+    output = capsys.readouterr().out
+    assert "02:10 remaining" in output and "Next check at 00:18:50 UTC" in output
+    assert "Ctrl+C" in output and "\\r" not in output and "\\x1b" not in output
+
+
+@pytest.mark.parametrize(
+    "package, expected",
+    [
+        ({"state": "stored", "runtime_activation": "verified"}, "catalog generation observed"),
+        ({"state": "stored", "runtime_activation": "not_verified"}, "checks pending"),
+        ({"state": "stored", "historical_receipt": True}, "Evaluator · unverified"),
+        ({"state": "pending", "approval_id": "review-123"}, "Owner review · review-123"),
+        ({"state": "deferred"}, "deferred · no rules added"),
+        ({"state": "attention", "reason": "Ask the Core owner."}, "Ask the Core owner."),
+    ],
+)
+def test_receipt_keeps_rule_storage_separate_from_a_new_detection(capsys, package, expected):
+    execution.print_summary(
+        {
+            "plan": "saved.json",
+            "setup": "partial" if package["state"] in {"pending", "attention"} else "complete",
+            "targets": [
+                {
+                    "account_id": ACCOUNT,
+                    "region": REGION,
+                    "deployment": "verified",
+                    "detection": "active",
+                    "indexing": "completed",
+                    "fleet_registration": "registered",
+                    "collection": "verified",
+                }
+            ],
+            "detection_packages": [
+                {"account_id": ACCOUNT, "home_region": REGION, "rule_count": 2, **package}
+            ],
+            "excluded": [],
+            "forwarding": [],
+        }
+    )
+    output = " ".join(capsys.readouterr().out.split())
+    assert expected in output
+    assert "Detection feed active" in output
+    assert "Fleet registration verified · Collection verified" in output
+    assert "New detection match · unverified" in output
+    assert "Notification delivery · unverified" in output
+    assert "Control Plane synchronization · unverified" in output
+    if package["state"] == "stored":
+        assert "stored · 2 rules" in output and "Check one authorized test event" in output
+    else:
+        assert "stored" not in output and "Check one authorized test event" not in output
+        assert "Evaluator · unverified" in output

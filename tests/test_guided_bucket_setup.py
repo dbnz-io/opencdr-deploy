@@ -150,6 +150,14 @@ def aws(monkeypatch):
         lambda profile, account: (profile, account) == (PROFILE, ACCOUNT),
     )
 
+    cfn.reviews = []
+
+    def approve(question, action, **kwargs):
+        cfn.reviews.append((question, action))
+        return True
+
+    monkeypatch.setattr(guided_wizard, "decide", approve)
+
     def no_prompt(*args, **kwargs):
         pytest.fail("Deployment storage must not ask an extra question")
 
@@ -251,11 +259,12 @@ def bucket_input():
     return guided_wizard._artifact_bucket_input(PROFILE, session, ACCOUNT, REGION, stackset=False)
 
 
-def test_inline_bucket_setup_verifies_and_reuses_without_prompts(tmp_path, capsys, aws):
+def test_inline_bucket_setup_reviews_once_then_reuses_without_prompts(tmp_path, capsys, aws):
     with Draft.open(tmp_path / "registry.json") as draft, guided_wizard.recording(draft):
         assert bucket_input() == BUCKET
-        assert draft.answers == {}
+        assert draft.answers == {f"deployment-storage/{ACCOUNT}/{REGION}": "verified"}
         assert bucket_input() == BUCKET
+        assert len(aws.reviews) == 1
 
     assert len(aws.create_calls) == len(aws.execute_calls) == 1
     assert aws.change_name == f"opencdr-bootstrap-{aws.create_calls[0]['ClientToken']}"
@@ -435,3 +444,50 @@ def test_existing_change_set_with_a_different_template_is_never_applied(tmp_path
     with pytest.raises(FleetManagerError, match="change set differs from the expected"):
         run_bucket_setup(tmp_path / "registry.json")
     assert aws.create_calls == aws.execute_calls == []
+
+
+def test_storage_pause_before_first_write_and_receipt(tmp_path, monkeypatch, aws, capsys):
+    registry = tmp_path / "registry.json"
+    with Draft.open(registry) as draft, guided_wizard.recording(draft):
+        with monkeypatch.context() as patch:
+            patch.setattr(guided_wizard, "decide", lambda *_: False)
+            with pytest.raises(EOFError):
+                bucket_input()
+        assert not aws.create_calls and not aws.execute_calls
+        assert f"deployment-storage/{ACCOUNT}/{REGION}" not in draft.answers
+        assert BUCKET in capsys.readouterr().out
+        aws.interrupt_after_execute = True
+        with pytest.raises(KeyboardInterrupt):
+            bucket_input()
+    with Draft.open(registry) as draft, guided_wizard.recording(draft):
+        guided_wizard.paused_setup(draft, "ocdr install core")
+        out = " ".join(capsys.readouterr().out.split())
+        assert f"Change unconfirmed · {BUCKET}" in out
+        assert "ocdr install core" in out and "charges" in out
+        assert bucket_input() == BUCKET
+        guided_wizard.paused_setup(draft, "ocdr install core")
+        assert "Access verified during setup" in capsys.readouterr().out
+        assert len(aws.reviews) == len(aws.execute_calls) == 1
+
+
+def test_shared_storage_approval_expires_and_cannot_expand(tmp_path, aws, capsys):
+    def target(region):
+        return SimpleNamespace(
+            profile=PROFILE,
+            account_id=ACCOUNT,
+            region=region,
+            bucket=f"opencdr-artifacts-{ACCOUNT}-{region}",
+        )
+
+    with Draft.open(tmp_path / "registry.json") as draft, guided_wizard.recording(draft):
+        with guided_wizard.storage_regions(PROFILE, ACCOUNT, [REGION, "us-west-1"]):
+            guided_wizard.review_storage(target(REGION), upgrade=False)
+            guided_wizard.review_storage(target("us-west-1"), upgrade=False)
+            assert len(aws.reviews) == 1
+            assert target("us-west-1").bucket in capsys.readouterr().out
+            with pytest.raises(FleetManagerError):
+                guided_wizard.review_storage(target("eu-west-1"), upgrade=False)
+            guided_wizard.review_storage(target(REGION), upgrade=True)
+            assert len(aws.reviews) == 2
+        guided_wizard.review_storage(target(REGION), upgrade=False)
+        assert len(aws.reviews) == 3

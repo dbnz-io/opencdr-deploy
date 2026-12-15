@@ -91,6 +91,8 @@ def start(registry_path, *, resume_saved=False):
                                     }
                                 )
                             continue
+                        if result.get("setup") == "paused":
+                            wizard.storage_receipt(draft)
                         if result.get("setup") != "edit":
                             return result
                         draft.revise_plan()
@@ -101,6 +103,8 @@ def start(registry_path, *, resume_saved=False):
                             print("Back to the previous Fleet setup choice.")
                         else:
                             raise
+                    except wizard.ApprovalDeclined:
+                        raise EOFError from None
                     except regional_install.REGIONAL_FAILURES as error:
                         print(wizard._setup_error(error))
                         try:
@@ -115,7 +119,7 @@ def start(registry_path, *, resume_saved=False):
         except wizard.Back:
             return {"setup": "back"}
         except (EOFError, KeyboardInterrupt):
-            print("\nFleet progress is saved. Run ocdr install fleet to continue.")
+            wizard.paused_setup(draft, "ocdr install fleet")
             return {"setup": "paused", "plan": draft.plan}
 
 

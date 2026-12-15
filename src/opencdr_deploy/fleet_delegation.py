@@ -164,7 +164,8 @@ def _review(args, fleet, scope):
     ui.confirm(
         wrapper,
         review_pin,
-        "Approve the reviewed StackSets access for this Fleet",
+        "Review StackSets access for this Fleet",
+        action="Apply the reviewed access",
         native_path=native,
     )
 
@@ -236,7 +237,7 @@ def start(reference, registry_path):
         ui.print_wrapped("Paused. AWS changes already requested may still finish.")
         ui.print_wrapped("Run ocdr install delegate to check the same Fleet and continue.")
         return {"state": "paused"}
-    except ui.Back:
+    except (ui.Back, ui.ApprovalDeclined):
         return {"state": "paused"}
     except regional_install.REGIONAL_FAILURES as error:
         ui.print_wrapped(ui._setup_error(error), color="33")

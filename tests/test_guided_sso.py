@@ -255,13 +255,13 @@ def test_installer_profile_discloses_storage_before_single_aws_prompt(
 
     def answer(prompt):
         prompts.append(prompt)
-        assert "Allow AWS checks and automatic S3 setup" in prompt
+        assert "Allow AWS checks" in prompt and "automatic S3 setup" not in prompt
         text = " ".join(capsys.readouterr().out.split())
         assert "reuses a verified S3 bucket" in text
         assert "private, encrypted bucket" in text
         assert "each deployment Region" in text
         assert "kept after uninstall" in text and "may incur charges" in text
-        assert "read-only" not in text
+        assert "read-only" in text and "review any storage changes first" in text
         assert not wizard.storage_setup_authorized(PROFILE, ACCOUNT)
         return "yes"
 
@@ -301,7 +301,7 @@ def test_read_only_management_or_discovery_does_not_allow_setup(
             None,
         )
         assert not wizard.storage_setup_authorized(PROFILE, ACCOUNT)
-    assert "S3" not in fixture.prompts[0] and "S3" in fixture.prompts[1]
+    assert all("automatic S3 setup" not in prompt for prompt in fixture.prompts)
     assert len(fixture.sessions) == 1
 
 
@@ -329,7 +329,7 @@ def test_access_is_rechecked_after_sso_and_bound_across_the_install_run(tmp_path
         assert not wizard.storage_setup_authorized(PROFILE, ACCOUNT)
         assert not wizard.storage_setup_authorized(PROFILE, OTHER_ACCOUNT)
     assert len(fixture.prompts) == 3
-    assert sum("automatic S3 setup" in prompt for prompt in fixture.prompts) == 1
+    assert all("automatic S3 setup" not in prompt for prompt in fixture.prompts)
 
 
 def test_reused_fleet_profile_covers_core_storage_without_another_prompt(

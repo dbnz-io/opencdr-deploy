@@ -168,11 +168,11 @@ def _problem(error):
     return "Check the original installation, AWS permissions and Core version."
 
 
-def _initialize(args, ready, profile):
+def _initialize(args, ready, profile, results):
     """Never change an existing owner's policy. New registry setup has a separate approval."""
     empty = [item for item in ready if item["setup"] == "empty"]
     if not empty:
-        return []
+        return
     wizard.heading("First-time Core approval settings")
     say("These Core installations have no package reviewers yet.")
     for item in empty:
@@ -191,7 +191,7 @@ def _initialize(args, ready, profile):
     )
     _confirm(
         args,
-        "Initialize package review on these empty Core installations?",
+        "Set up package review for these installations?",
         {
             "action": "Initialize a new package-only policy and 30-minute owner grant",
             "allow_self_if_sole": True,
@@ -208,8 +208,8 @@ def _initialize(args, ready, profile):
             "package_id": profile["id"],
             "manifest_sha256": profile["sha256"],
         },
+        action="Set up package review",
     )
-    results = []
     for item in empty:
         target = item["target"]
         try:
@@ -253,9 +253,9 @@ def _initialize(args, ready, profile):
                 "The initial Core policy could not be confirmed. Review the original setup.",
             )
             item.update(setup="configured", authority=authority)
+            say(f"{target.label} · Review policy saved. Rules need separate approval.")
         except FAILURES as error:
             results.append(_report(target, {"state": "attention", "reason": _problem(error)}))
-    return results
 
 
 def _file(target, name):
@@ -286,34 +286,85 @@ def _description(profile, catalog):
     }
 
 
+def _sources(profile):
+    requirements = profile.get("telemetry_requirements", [])
+    sources = {source for row in requirements for source in row["telemetry"]}
+    names = {
+        "cloudtrail-management-events": "CloudTrail management events",
+        "cloudtrail-read-management-events": "CloudTrail read-only management events",
+        "cloudtrail-data-events": "CloudTrail data events",
+        "guardduty-findings": "GuardDuty findings",
+    }
+    if sources:
+        listed = ", ".join(
+            names.get(source, terminal_ui.clean(source)) for source in sorted(sources)
+        )
+        say(f"Required event sources · {listed}")
+    else:
+        say("The package does not list its required event sources. Check with the Core owner.")
+    flagged = [row for row in requirements if row.get("known_ingestion_issue")]
+    if flagged:
+        flagged_sources = {source for row in flagged for source in row["telemetry"]}
+        say(
+            f"The catalog flags {len(flagged)} event delivery "
+            f"{'check' if len(flagged) == 1 else 'checks'}. Verify delivery for each target.",
+            color="33",
+        )
+        if "cloudtrail-management-events" in flagged_sources:
+            say("Check CloudTrail delivery of GuardDuty changes.", indent="    ")
+        if "cloudtrail-read-management-events" in flagged_sources:
+            say("Check read events for Secrets Manager and Parameter Store.", indent="    ")
+        if "cloudtrail-data-events" in flagged_sources:
+            say("Check DynamoDB exports and table read data events for Scan.", indent="    ")
+
+
+def _compare(catalog, profiles):
+    """Use the approved rule documents and each profile's own source requirements."""
+    for profile in profiles:
+        info = _description(profile, catalog)
+        wizard.heading(f"{info['title']} · {info['package_id']} · {info['version']}")
+        _sources(profile)
+        for change in packages.operation(catalog, profile)["changes"]:
+            rule = change["document"]
+            title = terminal_ui.clean(rule.get("name") or rule.get("title") or "")
+            label = terminal_ui.clean(rule["rule_id"])
+            if title and title != label:
+                label = f"{title} · {label}"
+            state = "enabled" if rule["enabled"] else "disabled"
+            notify = "on" if rule["notify"] else "off"
+            say(f"{label} · {state} · notify {notify}", indent="    ")
+
+
 def _choose(catalog):
     profiles = _profiles(catalog)
-    order = ["aws-standard", "aws-essential", "aws-extended"]
-    descriptions = {
-        "aws-standard": "Identity, secrets and storage",
-        "aws-essential": "Root, security controls and GuardDuty",
-        "aws-extended": "Adds network and database activity",
-    }
-    say(
-        "Choose once for the empty Core installations above. Each larger package "
-        "includes the smaller ones."
-    )
+    order = ["aws-essential", "aws-standard", "aws-extended"]
+    offered = [profiles[name] for name in order if name in profiles]
+    guide.require(offered, packages.UNSUPPORTED)
     choices = {}
-    for name in order:
-        if name in profiles:
-            info = _description(profiles[name], catalog)
-            choices[name] = f"{info['title']} · {info['rules']} rules · {descriptions[name]}"
-    guide.require(choices, packages.UNSUPPORTED)
-    choices["later"] = "Set up later · leave existing rules unchanged"
-    return wizard.choose("Detection package", choices)
+    for profile in offered:
+        info = _description(profile, catalog)
+        count = info["rules"]
+        choices[info["package_id"]] = (
+            f"{info['title']} · {count} {'rule' if count == 1 else 'rules'} · "
+            f"{info['notify']} notify"
+        )
+    choices["later"] = "Set up later · leave rules unchanged"
+    choices["compare"] = "Compare rules and required event sources"
+    while True:
+        say("Choose one package to review for the empty catalogs above.")
+        say("Notify counts rules configured to send alerts. No automatic responses.")
+        selected = wizard.choose("Which detection package should Core use?", choices)
+        if selected != "compare":
+            return selected
+        _compare(catalog, offered)
 
 
-def _confirm(args, action, document):
+def _confirm(args, question, document, *, action):
     content = {"plan_sha256": args.plan_sha256, **document}
     pin = digest(content)
     path = guide.companion(args.plan, "packages", pin + ".json")
     _save(path, content)
-    wizard.confirm(path, pin, action, digest=digest, show_review=False)
+    wizard.confirm(path, pin, question, digest=digest, show_review=False, action=action)
 
 
 def _pending(target, binding, profile, authority):
@@ -352,6 +403,7 @@ def _submit_once(api, target, step, path, body):
             "Retry this exact request with its original ID? "
             "Core checks for a matching receipt before applying a change.",
             {"target": target.deployment, "original": record},
+            action="Retry the original request",
         )
     try:
         packages.request(api, "POST", path, body)
@@ -495,12 +547,12 @@ def _observe(target):
     attempt = _prior(target, "attempt")
     stored = next((name for name, state in states.items() if state == "stored"), None)
     if stored:
-        result = {"package_id": stored, "state": "stored"}
+        profile = _profiles(catalog)[stored]
+        result = {"package_id": stored, "state": "stored", "rule_count": profile["rule_count"]}
         receipt = _prior(target, "receipt")
         if attempt is None:
             guide.require(receipt is None, packages.MISMATCH)
             return result
-        profile = _profiles(catalog)[stored]
         _validate_attempt(attempt, binding, profile)
         try:
             review = packages.detail(api, attempt, packages.operation(catalog, profile))
@@ -520,8 +572,8 @@ def _observe(target):
         guide.require(proof is not None, packages.UNCONFIRMED)
         return {**result, **proof}
     guide.require(
-        "conflict" not in states and _prior(target, "receipt") is None,
-        "Existing rules differ. Manage them through the Core owner. No rules replaced.",
+        set(states.values()) == {"available"} and _prior(target, "receipt") is None,
+        "Existing rules differ. Ask the Core owner to review them. No rules replaced.",
     )
     guide.require(setup in ("configured", "empty"), "Ask the owner to finish Core review setup.")
     authority = packages.read_authority(api, actor)
@@ -589,13 +641,19 @@ def _selection(item):
     return names
 
 
+def evaluator_status(package):
+    if package.get("state") == "stored":
+        if package.get("runtime_activation") == "verified":
+            return "Evaluator · catalog generation observed"
+        if package.get("runtime_activation") == "not_verified":
+            return "Evaluator · checks pending"
+    return "Evaluator · unverified"
+
+
 def _report(target, result):
     if result["state"] == "stored":
-        observation = {
-            "verified": "catalog generation observed",
-            "not_verified": "evaluator checks pending",
-        }.get(result.get("runtime_activation"), "evaluator status unknown")
-        say(f"{target.label} · {result['package_id']} stored · {observation}", color="32")
+        say(f"{target.label} · {result['package_id']} stored", color="32")
+        say(evaluator_status(result), indent="    ")
         if result.get("historical_receipt"):
             say("The earlier receipt is saved. The review is no longer visible.", indent="    ")
     elif result["state"] == "pending":
@@ -606,11 +664,14 @@ def _report(target, result):
     return {**target.deployment, **result}
 
 
-def configure(args, targets):
+def configure(args, targets, *, results=None):
     """One selection for the verified scope, independent outcomes for each physical Core."""
     wizard.heading("Final step · Detection packages")
     say("Checking the rules and review settings on each Core…")
-    results, ready = [], []
+    # Preserve earlier observations if another account pauses during a review or write.
+    if results is None:
+        results = []
+    ready = []
     for target in targets:
         try:
             item = _observe(target)
@@ -636,37 +697,21 @@ def configure(args, targets):
     else:
         name = _choose(catalog)
     if name == "later":
-        say("Detection packages deferred. No new rules will evaluate events on these targets.")
-        return results + [{**item["target"].deployment, "state": "deferred"} for item in ready]
+        say("Package setup deferred. These empty catalogs have no rules for new events.")
+        results.extend({**item["target"].deployment, "state": "deferred"} for item in ready)
+        return results
     profile = _profiles(catalog)[name]
     details = _description(profile, catalog)
-    wizard.heading(f"{details['title']} · {details['version']}")
+    wizard.heading(f"{details['title']} · {name} · {details['version']}")
     say(
         f"{details['enabled']} of {details['rules']} rules enabled · "
         f"{details['notify']} configured to notify on matches · No automated response.",
         color="1;36",
     )
-    say("Rules evaluate new events. The earlier scan only indexed existing detections.")
-    say("Check CloudTrail, GuardDuty and notification delivery separately.")
-    issues = [
-        row for row in profile.get("telemetry_requirements", []) if row.get("known_ingestion_issue")
-    ]
-    if issues:
-        sources = {source for row in issues for source in row["telemetry"]}
-        count = len(issues)
-        say(
-            f"Check event delivery for {count} {'rule' if count == 1 else 'rules'} "
-            "flagged in the catalog. Type details at the package approval to see each rule.",
-            color="33",
-        )
-        if "cloudtrail-management-events" in sources:
-            say("CloudTrail management events for GuardDuty changes.", indent="    ")
-        if "cloudtrail-read-management-events" in sources:
-            say("Read-only events for Secrets Manager and Parameter Store.", indent="    ")
-        if "cloudtrail-data-events" in sources:
-            say("DynamoDB exports and table read data events for Scan.", indent="    ")
-    initialized = _initialize(args, ready, profile)
-    results.extend(initialized)
+    say("These rules apply to new events. Indexing retained detections does not replay events.")
+    _sources(profile)
+    say("This step leaves logging unchanged. Check notification delivery separately.")
+    _initialize(args, ready, profile, results)
     ready = [item for item in ready if item["setup"] == "configured"]
     if not ready:
         return results
@@ -677,12 +722,12 @@ def configure(args, targets):
                 method = "Apply only with owner approval"
             method = f"Resume review {item['attempt']['approval_id']} · {method}"
         say(f"{item['target'].label} · {method}")
-    say("Core only creates new rules in an empty catalog. Existing rules stay untouched.")
+    say("Core adds rules only to empty catalogs. Existing rules stay untouched.")
+    say("Submission includes self-approval only for the sole reviewers shown above.")
     _confirm(
         args,
-        f"Submit {details['title']} for the {len(ready)} Core "
-        f"{'installation' if len(ready) == 1 else 'installations'} above and apply where "
-        "authorized? This includes sole-reviewer approval only where shown.",
+        f"Submit {details['title']} for {len(ready)} Core "
+        f"{'installation' if len(ready) == 1 else 'installations'} and apply where approved?",
         {
             "package": details,
             "catalog_sha256": catalog["sha256"],
@@ -692,11 +737,12 @@ def configure(args, targets):
                 {k: item[k] for k in ("binding", "sole", "authority", "attempt")} for item in ready
             ],
         },
+        action="Submit and apply where approved",
     )
     for item in ready:
         target = item["target"]
         try:
-            result = {**_apply(item, profile), "package_id": name}
+            result = {**_apply(item, profile), "package_id": name, "rule_count": details["rules"]}
         except FAILURES as error:
             result = {"state": "attention", "reason": _problem(error)}
         results.append(_report(target, result))
@@ -722,13 +768,14 @@ def _run(args, plan=None, config=None, summary=None):
             "The verified installations differ from the original plan.",
         )
         guide.require(targets, "Finish deploying and activating Core to set detection packages.")
-        results = configure(args, targets)
+        results = []
+        if summary is not None:
+            summary["detection_packages"] = results
+        results = configure(args, targets, results=results)
         ready = sum(item["state"] == "stored" for item in results)
         say(f"Detection packages stored · {ready} of {len(results)} checked installations")
         if ready:
             say("Confirm that new events reach Core before relying on these detections.")
-        if summary is not None:
-            summary["detection_packages"] = results
         if ready == len(results):
             return
         if summary is not None and any(

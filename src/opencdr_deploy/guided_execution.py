@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import math
-import sys
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 
 from . import guided_install as guide
 from . import guided_members, guided_organization, terminal_ui
@@ -28,12 +27,16 @@ def _wait_for_runtime(earliest):
     if not seconds:
         return
     wizard.print_wrapped(
-        "Waiting for older Core functions to finish before checking retained events. "
-        "The safety window lasts 16 minutes from the most recent update. "
-        "The installer will continue automatically. Press Ctrl+C to pause."
+        "Earlier Core jobs may still be saving detections. "
+        f"The safety window lasts {DRAIN_SECONDS // 60} minutes from the last update. "
+        "Core will index retained detections without replaying past events."
+    )
+    wizard.print_wrapped(
+        f"Next check at {end.astimezone(UTC):%H:%M:%S} UTC, when the window ends. "
+        "Press Ctrl+C to pause and keep this plan."
     )
     remaining = f"{seconds // 60:02}:{seconds % 60:02}"
-    if not sys.stdout.isatty():
+    if not terminal_ui.interactive():
         print(f"  {remaining} remaining")
         time.sleep(seconds)
         return
@@ -51,9 +54,7 @@ def _poll(label, attempt):
         f"{label} is still pending. Resume to check the original operation.",
     )
     if attempt % 6 == 0:
-        wizard.print_wrapped(
-            f"{label} · Checking automatically every {POLL_SECONDS}s. Press Ctrl+C to pause."
-        )
+        wizard.print_wrapped(f"{label} · Next check in {POLL_SECONDS}s. Press Ctrl+C to pause.")
     time.sleep(POLL_SECONDS)
 
 
@@ -181,7 +182,7 @@ def _backfill(args, config, context):
             and observed.get("state") == "completed"
             and isinstance(observed.get("job_id"), str)
             and observed["job_id"],
-            "The retained event scan needs verification.",
+            "Check the retained detection indexing receipt.",
         )
         if guide.companion(args.plan, "core", "recovery-approved.json").exists():
             live = guided_members.backfill(wizard.step_args(args, **member, apply=False), config)
@@ -190,7 +191,7 @@ def _backfill(args, config, context):
                 and live.get("state") == "completed"
                 and live.get("job_id") == observed["job_id"]
                 and live.get("deployment") == observed.get("deployment"),
-                "Recheck the retained scan against the recovered physical stack.",
+                "Recheck detection indexing on the recovered physical stack.",
             )
         return observed["job_id"]
 
@@ -207,11 +208,11 @@ def _backfill(args, config, context):
     while True:
         guide.require(
             observed.get("job_id") == job,
-            "The original historical scan changed. Check the existing job.",
+            "The indexing job changed. Check the original job.",
         )
         if observed.get("retained_scan_verified") is True and observed["state"] == "completed":
             guide.private_write(retained, observed)
-            wizard.print_wrapped("✓ Retained events checked", color="32")
+            wizard.print_wrapped("Retained detection indexing complete", color="32")
             return job
         state = observed.get("state")
         revision = 0 if state == "ready-to-start" else observed.get("revision")
@@ -219,26 +220,30 @@ def _backfill(args, config, context):
             state in {"ready-to-start", "planned", "running"}
             and type(revision) is int
             and revision > previous,
-            "Core did not confirm progress. Resume to check the original historical scan.",
+            "Core did not confirm progress. Resume to check the original indexing job.",
         )
         if not writes:
             wizard.print_wrapped(
-                f"Core will check retained events in {account} · {config['core']['region']}. "
-                f"Your approval will cover this job only, up to {MAX_BATCHES} calls, "
-                "processing at most 10 items per batch."
+                f"Core will index retained detections in {account} · {config['core']['region']}. "
+                "This makes existing detections searchable without replaying past events."
+            )
+            wizard.print_wrapped(
+                f"Job · {terminal_ui.clean(job)} · up to {MAX_BATCHES} calls, "
+                "at most 10 items per batch."
             )
             wizard.confirm(
                 args.plan,
                 args.plan_sha256,
-                "Start or continue this historical scan",
+                "Start or continue indexing retained detections?",
                 show_review=False,
+                action="Index retained detections",
             )
         guide.require(
             writes < MAX_BATCHES,
             "The approved scan limit was reached. Resume to approve another set of batches.",
         )
         if writes % 10 == 0:
-            wizard.print_wrapped(f"Checking retained events · batch {writes + 1}")
+            wizard.print_wrapped(f"Indexing retained detections · batch {writes + 1}")
         previous = revision
         observed = wizard.members_step(
             args,
@@ -260,7 +265,7 @@ def _check_member_files(args, account, member, job):
             and isinstance(snapshot, dict)
             and isinstance(snapshot.get("backfill"), dict)
             and snapshot["backfill"].get("id") == job,
-            "The activation review belongs to a different account or historical scan.",
+            "The activation review belongs to a different account or indexing job.",
         )
     registration = guide.companion(args.plan, "member", f"{account}.registration.json")
     if registration.exists():
@@ -282,6 +287,7 @@ def _member(args, config, row):
     context = {"account": account, "member": member}
     wizard.heading(f"Core · {account} · {row['region']}")
     context["backfill_id"] = _backfill(args, config, context)
+    row["indexing"] = "completed"
     attempted = set()
     while True:
         _check_member_files(args, account, member, context["backfill_id"])
@@ -422,6 +428,31 @@ def _member_recovery(detail):
         wizard.print_wrapped("Retained resources unverified.", indent="    ")
 
 
+def _package_summary(package):
+    from .guided_packages import evaluator_status
+
+    name = package.get("package_id", "")
+    state = package.get("state")
+    label = {
+        "attention": "needs attention",
+        "pending": "waiting for approval",
+        "deferred": "deferred · no rules added",
+        "stored": "stored",
+    }.get(state, "status unverified")
+    if state == "stored" and (count := package.get("rule_count")):
+        label += f" · {count} {'rule' if count == 1 else 'rules'}"
+    wizard.print_wrapped(
+        f"Detection package · {name + ' · ' if name else ''}{label}", indent="    "
+    )
+    if state == "pending":
+        wizard.print_wrapped(
+            f"Owner review · {terminal_ui.clean(package['approval_id'])}", indent="    "
+        )
+    if state == "attention" and package.get("reason"):
+        wizard.print_wrapped(terminal_ui.clean(package["reason"]), indent="    ", color="33")
+    wizard.print_wrapped(evaluator_status(package), indent="    ")
+
+
 def print_summary(data):
     ready = data["setup"] == "complete"
     packages = {
@@ -440,6 +471,8 @@ def print_summary(data):
     if ready and collection_pending:
         title = "Core installed · Fleet collection needs verification"
     wizard.heading(title)
+    if started := data.get("checks_started_at"):
+        wizard.print_wrapped(f"Checks · {started} to {datetime.now(UTC):%Y-%m-%d %H:%M} UTC")
     active = sum(row["detection"] == "active" for row in data["targets"])
     wizard.print_wrapped(
         f"Verified Core detection feeds · {active} of {len(data['targets'])} planned",
@@ -473,6 +506,9 @@ def print_summary(data):
         wizard.print_wrapped(
             f"Deployment {row['deployment']} · Detection feed {row['detection']}", indent="    "
         )
+        wizard.print_wrapped(
+            f"Retained detection indexing · {row.get('indexing', 'unverified')}", indent="    "
+        )
         registration = row["fleet_registration"]
         if registration != "not used":
             registered = registration == "registered"
@@ -488,15 +524,13 @@ def print_summary(data):
                     indent="    ",
                     color="33",
                 )
-        package = packages.get((row["account_id"], row["region"]))
-        if package:
-            name = package.get("package_id", "")
-            label = {"attention": "needs attention", "pending": "waiting for approval"}.get(
-                package["state"], package["state"]
-            )
-            wizard.print_wrapped(
-                f"Detection package · {name + ' · ' if name else ''}{label}", indent="    "
-            )
+        _package_summary(packages.get((row["account_id"], row["region"]), {}))
+    if active:
+        wizard.print_wrapped(
+            "New detection match · unverified · Notification delivery · unverified"
+        )
+        if any(row["fleet_registration"] != "not used" for row in data["targets"]):
+            wizard.print_wrapped("Control Plane synchronization · unverified")
     for route in data["forwarding"]:
         wizard.print_wrapped(
             f"{route['account_id']} · {route['source_region']} · "
@@ -540,6 +574,11 @@ def print_summary(data):
             "The installer checks the original registration before asking to add an agent.",
             color="33",
         )
+    elif any(item["state"] == "pending" for item in packages.values()):
+        wizard.print_wrapped(
+            "Ask the Core owner to review the listed IDs. After approval, "
+            "run ocdr install core and continue this plan."
+        )
     elif ready and collection_pending:
         wizard.print_wrapped(
             "Run ocdr install core and choose Continue setup to recheck collection."
@@ -549,6 +588,15 @@ def print_summary(data):
         or any(route["state"] != "verified" for route in data["forwarding"])
     ):
         wizard.print_wrapped("Run ocdr install core to resume the original plan.")
+    elif any(item["state"] == "deferred" for item in packages.values()):
+        wizard.print_wrapped("Run ocdr install core and continue this plan to add rules later.")
+    elif not ready and active:
+        wizard.print_wrapped("Run ocdr install core to check the original package review.")
+    elif any(item["state"] == "stored" for item in packages.values()):
+        wizard.print_wrapped(
+            "Check one authorized test event against an enabled rule. "
+            "Verify the new match in Core and any alert at its destination."
+        )
     if data["excluded"]:
         wizard.print_wrapped(
             "Fix the access issues and create a separate plan for excluded targets."
@@ -558,6 +606,7 @@ def print_summary(data):
 def run(args, plan):
     data = {
         "plan": str(args.plan),
+        "checks_started_at": datetime.now(UTC).strftime("%Y-%m-%d %H:%M"),
         "plan_sha256": args.plan_sha256,
         "targets": list(_table(plan)),
         "excluded": plan["excluded"],

@@ -227,10 +227,7 @@ def _run(path, row, recheck, dry_run, expected):
         return 0
 
     phrase = f"delete fleet data {row.account_id} {row.region} {row.stage} {row.name}"
-    wizard.print_wrapped(
-        "Type exactly to erase the listed data, or press Enter to stop.", color="1"
-    )
-    wizard.print_wrapped(phrase, indent="    ", color="1;36")
+    wizard.confirmation_instructions(phrase, cancel="keep remaining data")
     if wizard.ask("Confirmation") != phrase:
         wizard.print_wrapped("Stopped. No further data deletion requested.")
         return 1

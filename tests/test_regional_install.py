@@ -79,8 +79,8 @@ def _install(tmp_path, monkeypatch, topology, fleet_choice=regional_wizard.INDEP
         "Core home Region": HOME,
         "Regions to monitor, separated by commas or spaces (or all-enabled)": "all-enabled",
         "New path for the private regional installation plan": str(output),
-        "Continue with only the verified coverage shown above? Type yes": "yes",
-        "Review the first regional deployment now? Type yes": "no",
+        "Continue with only the verified coverage shown above?": "yes",
+        "Review the first regional deployment now?": "no",
     }
     asks = []
 
@@ -257,13 +257,14 @@ def test_preflight_groups_unknown_writes_and_shows_specific_denials(capsys):
 @pytest.mark.usefixtures("choices")
 def test_install_introduces_the_running_cli_before_first_prompt(tmp_path, monkeypatch, capsys):
     def choose(label, options):
-        assert label == "Choose an installation"
-        assert options["fleet"] == "Fleet Manager installation"
-        assert options["core"] == "OpenCDR Core installation"
+        assert label == "What would you like to do?"
+        assert options["fleet"] == "Install Fleet Manager · manage agents across accounts"
+        assert options["core"] == "Install OpenCDR Core · run detections in AWS"
         output = " ".join(capsys.readouterr().out.split())
         assert f"OpenCDR installation (ocdr {__version__})" in output
-        assert "Fleet Manager manages Core agents" in output
-        assert "OpenCDR Core runs detections in your AWS accounts" in output
+        assert "For several AWS accounts, start with Fleet Manager." in output
+        assert "For one independent account, start with Core." in output
+        assert "connect" not in options
         return "exit"
 
     monkeypatch.setattr(wizard, "choose", choose)
@@ -279,7 +280,7 @@ def test_install_matches_topology_and_keeps_scp_exclusion_explicit(tmp_path, mon
     assert [cohort["region"] for cohort in plan["cohorts"]] == [HOME]
     assert plan["forwarding"] == [{"account_id": ACCOUNT, "source_region": SECOND}]
     assert [row["region"] for row in plan["excluded"]] == [DENIED]
-    assert "Continue with only the verified coverage shown above? Type yes" in asks
+    assert "Continue with only the verified coverage shown above?" in asks
     output = capsys.readouterr().out
     assert f"Blocked: Core · {DENIED} · {ACCOUNT}" in output
     assert "cloudformation:DescribeStacks · denied · SCP" in output
@@ -477,7 +478,7 @@ def test_new_fleet_locally_builds_and_retries_without_reentering_its_scope(
     assert "Available Regions" in output
     assert "Environment: test" in output
     assert "Packaging timed out" in output
-    assert "Type yes or no" in output
+    assert "Choose 1 to 2" in output
     assert "Local source build was declined" not in output
     assert "Back to the Fleet Manager repository directory" in output
 
@@ -1264,5 +1265,29 @@ def test_fleet_to_two_core_members_reviews_account_access_together(
     assert Draft.saved_plan(registry)["plan"] == result["plan"]
     output = " ".join(capsys.readouterr().out.split())
     assert "StackSets deploys Core using the administrator profile" in output
-    assert "activate detections" in output
+    assert "index retained detections and activate the feed" in output
     assert "Skipping an account excludes it from this deployment" in output
+
+
+def test_saved_fleet_connection_shortcut_uses_the_same_verified_flow(tmp_path, monkeypatch):
+    from opencdr_deploy import fleet_installation, fleet_wizard
+    from opencdr_deploy.wizard_draft import Draft
+
+    registry = tmp_path / "deployments.json"
+    with Draft.open(registry, fleet=True) as draft:
+        draft.set_plan(tmp_path / "fleet.plan.json", "a" * 64)
+        reference = draft.plan
+    monkeypatch.setattr(wizard, "terminal", lambda: None)
+    choices = []
+
+    def choose(label, options):
+        choices.append(options)
+        return "connect" if "connect" in options else "exit"
+
+    monkeypatch.setattr(wizard, "choose", choose)
+    assert wizard.start(registry)["setup"] == "exited"
+    assert "resume-fleet" in choices[-1] and "connect" not in choices[-1]
+    fleet_installation.local_path(fleet_wizard.plan_args(reference)).write_text("{}")
+    monkeypatch.setattr(wizard, "_connect", lambda ref: {"connected_via": ref})
+    assert wizard.start(registry) == {"connected_via": reference}
+    assert choices[-1]["connect"] == "Connect saved Fleet to the Control Plane"

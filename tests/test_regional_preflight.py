@@ -7,6 +7,8 @@ import boto3
 import pytest
 from botocore.exceptions import (
     ClientError,
+    EndpointConnectionError,
+    NoCredentialsError,
     SSOTokenLoadError,
     TokenRetrievalError,
     UnauthorizedSSOTokenError,
@@ -247,6 +249,9 @@ def test_noninteractive_preflight_sanitizes_sign_in_errors(monkeypatch, capsys, 
     assert cli.main([*args, "--account-id", ACCOUNT, "--region", EAST]) == 1
     captured = capsys.readouterr()
     assert not captured.out and "ERROR" in captured.err and "private" not in captured.err
+    assert "mutation" not in captured.err
+    if preflight.sign_in_expired(error):
+        assert "sign-in is missing or expired" in captured.err
     consent.assert_not_called()
     login.assert_not_called()
 
@@ -567,3 +572,48 @@ def test_exact_forwarder_rule_permission_is_verified_before_creating_the_rule(aw
     assert observation["state"] == "blocked"
     assert observation["checks"][2]["resource_state"] == "absent"
     assert observation["missing_permissions"] == ["events:ListTargetsByRule"]
+
+
+@pytest.mark.parametrize(
+    ("problem", "message"),
+    [
+        (_sts_error("Throttling"), "limited requests"),
+        (_sts_error("InvalidClientTokenId"), "rejected the session token"),
+        (_sts_error("SignatureDoesNotMatch"), "signature"),
+        (_sts_error("AccessDenied"), "denied"),
+        (NoCredentialsError(), "credentials are missing"),
+        (EndpointConnectionError(endpoint_url="private"), "network"),
+        (_sts_error("Other"), "identity is unverified"),
+    ],
+)
+def test_identity_read_failure_guidance(monkeypatch, capsys, problem, message):
+    monkeypatch.setattr(preflight, "open_session", Mock(return_value=_failed_session(problem)))
+    args = ["install", "preflight", "--profile", "deployment-profile", "--region", EAST]
+    assert cli.main(args) == 1
+    output = capsys.readouterr()
+    assert not output.out and message in output.err
+    assert "deployment-profile" in output.err and "sts:GetCallerIdentity" in output.err
+    assert "private" not in output.err and "mutation" not in output.err
+
+
+@pytest.mark.parametrize(
+    ("state", "second", "expected"),
+    [("complete", "available", 0), ("partial", "blocked", 1), ("complete", "unverified", 1)],
+)
+def test_require_all_is_opt_in_and_preserves_the_report(
+    monkeypatch, capsys, state, second, expected
+):
+    report = {
+        "state": state,
+        "regions": [{"region": EAST, "state": "available"}, {"region": EUROPE, "state": second}],
+    }
+    monkeypatch.setattr(preflight, "check", Mock(return_value=report))
+    args = ["install", "preflight", "--profile", "deployment-profile", "--account-id", ACCOUNT]
+    assert cli.main([*args, "--require-all"]) == 1
+    preflight.check.assert_not_called()
+    assert "--region" in capsys.readouterr().err
+    args += ["--region", EAST, "--region", EUROPE]
+    assert cli.main(args) == 0
+    ordinary = capsys.readouterr()
+    assert cli.main([*args, "--require-all"]) == expected
+    assert capsys.readouterr() == ordinary

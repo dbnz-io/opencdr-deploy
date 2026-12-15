@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import shlex
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -502,6 +503,149 @@ def test_wait_timeout_distinguishes_pending_from_failed_change_set(environment, 
     else:
         assert apply(env, value)["status"] == "CHANGE_SET_PENDING"
     env.cf.execute_change_set.assert_not_called()
+
+
+@pytest.fixture
+def recovery_args(environment, tmp_path, monkeypatch):
+    from opencdr_deploy import fleet_manager
+
+    monkeypatch.setattr(fleet_manager, "aws_session", lambda config: environment.session)
+    return [
+        "--registry",
+        str(tmp_path / "fleet registry.json"),
+        "fleet",
+        "recover",
+        "security-prod",
+        "--profile",
+        "Security team",
+        "--security-account-id",
+        ACCOUNT,
+        "--region",
+        REGION,
+        "--stage",
+        "prod",
+    ]
+
+
+def test_cli_only_offers_import_after_private_save_and_resumes_once(
+    recovery_args, environment, tmp_path, capsys
+):
+    from opencdr_deploy import cli
+
+    path = tmp_path / "operator's plan.json"
+    assert cli.main([*recovery_args, "--evidence-bucket", BUCKET]) == 0
+    preview = capsys.readouterr().out
+    assert "No recovery plan was saved" in preview and "No AWS resources were changed" in preview
+    assert "digest" not in preview and "--execute" not in preview
+    save = shlex.split(preview.splitlines()[-1])
+    assert save[0] == "ocdr" and save[-2] == "--out"
+    assert save[save.index("--evidence-bucket") + 1] == BUCKET
+    save[-1] = str(path)
+    assert cli.main(save[1:]) == 0
+    saved = capsys.readouterr().out
+    original = path.read_bytes()
+    value = json.loads(original)
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert f"Saved private recovery plan · {path}" in saved
+    assert f"Plan digest (SHA-256) · {recovery.digest(value)}" in saved
+    command = shlex.split(saved.splitlines()[-1])
+    assert command[:3] == ["ocdr", *recovery_args[:2]]
+    assert "--profile=Security team" in command
+    assert "--evidence-bucket" not in command and "--out" not in command
+    assert command[-5:] == [
+        "--execute",
+        "--plan",
+        str(path),
+        "--expected-plan-digest",
+        value["plan_digest"],
+    ]
+    assert cli.main(save[1:]) == 1
+    result = capsys.readouterr()
+    assert "already exists and was left unchanged" in result.err
+    assert str(path) in result.err and "new --out" in result.err
+    assert "Git" not in result.err and not result.out
+    assert path.read_bytes() == original
+
+    assert cli.main([*command[1:-1], "0" * 64]) == 1
+    environment.cf.create_change_set.assert_not_called()
+    for _ in range(2):
+        assert cli.main(command[1:]) == 0
+    environment.cf.create_change_set.assert_called_once()
+    environment.cf.execute_change_set.assert_called_once()
+    assert path.read_bytes() == original
+    registry = cli.load_registry(Path(recovery_args[1]))
+    assert registry["fleet_managers"]["security-prod"]["polling_enabled"] is False
+
+
+def test_cli_never_substitutes_a_different_import_path(recovery_args, tmp_path, capsys):
+    from opencdr_deploy import cli
+
+    path = tmp_path / "line\nbreak.json"
+    assert cli.main([*recovery_args, "--out", str(path)]) == 0
+    result = capsys.readouterr().out
+    assert path.is_file() and "Command omitted" in result
+    assert "--execute" not in result and str(path) not in result
+    assert repr(str(path)) in result
+
+
+def test_cli_output_cannot_replace_an_unsaved_registry(recovery_args, capsys):
+    from opencdr_deploy import cli
+
+    registry = Path(recovery_args[1])
+    assert cli.main([*recovery_args, "--out", str(registry)]) == 1
+    assert "separate from the registry" in capsys.readouterr().err
+    assert not registry.exists()
+
+
+@pytest.mark.parametrize("kind", ["missing_parent", "denied", "unverified"])
+def test_cli_failed_save_withholds_digest_and_import(
+    kind, recovery_args, tmp_path, monkeypatch, capsys, environment
+):
+    from opencdr_deploy import cli, guided_install
+
+    path = tmp_path / "private.json"
+    if kind == "missing_parent":
+        path = tmp_path / "missing" / "private.json"
+        message = "existing folder"
+    elif kind == "denied":
+        monkeypatch.setattr(guided_install, "private_write", Mock(side_effect=PermissionError()))
+        message = "folder permissions"
+    else:
+        monkeypatch.setattr(guided_install, "read_pinned_json", Mock(side_effect=OSError()))
+        message = "Do not import this file"
+    assert cli.main([*recovery_args, "--out", str(path)]) == 1
+    result = capsys.readouterr()
+    assert message in result.err and str(path) in result.err and "--out" in result.err
+    assert not result.out and "Git" not in result.err
+    assert "digest" not in result.err and "--execute" not in result.err
+    environment.cf.create_change_set.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "kind, message",
+    [
+        ("missing", "not found"),
+        ("directory", "Cannot read"),
+        ("malformed", "Invalid recovery JSON"),
+    ],
+)
+def test_cli_unusable_review_file_explains_which_path_before_aws(
+    kind, message, recovery_args, tmp_path, capsys, environment
+):
+    from opencdr_deploy import cli
+
+    path = tmp_path / "reviewed.json"
+    if kind == "directory":
+        path.mkdir()
+    elif kind == "malformed":
+        path.write_text("{")
+    command = [*recovery_args, "--execute", "--plan", str(path), "--expected-plan-digest", "a" * 64]
+    assert cli.main(command) == 1
+    result = capsys.readouterr()
+    assert message in result.err and str(path) in result.err
+    assert not result.out and "Git" not in result.err
+    environment.sts.get_caller_identity.assert_not_called()
+    environment.cf.create_change_set.assert_not_called()
 
 
 @pytest.mark.parametrize("status", ["IMPORT_COMPLETE", "IMPORT_IN_PROGRESS"])

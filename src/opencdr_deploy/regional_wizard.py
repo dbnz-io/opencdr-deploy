@@ -482,8 +482,8 @@ def _profiles_and_parents(core, org, profiles, seed, reader, *, streamlined=Fals
         wizard.heading("Core verification and activation")
         wizard.print_wrapped(
             "StackSets deploys Core using the administrator profile. For each selected account, "
-            "ocdr uses your assigned role to check access, verify the deployed code, backfill "
-            "events and activate detections."
+            "ocdr uses your assigned role to check access, verify deployed code, index retained "
+            "detections and activate the feed."
         )
         wizard.print_wrapped(
             "Use one AWS SSO session or existing profiles. "
@@ -822,7 +822,7 @@ def _core_profile(local, mode, fleet, streamlined):
 
 def _gather_core(local, mode, fleet, requested_mode, *, core_only=False):
     wizard.heading(
-        "Core · 2 of 3 · Detection coverage" if core_only else "Setup 3 of 4 · OpenCDR Core"
+        "Core plan · 2 of 3 · Detection coverage" if core_only else "Setup 3 of 4 · OpenCDR Core"
     )
     profile, session, account = _core_profile(local, mode, fleet, core_only)
     inventory, seed = _regions(profile, session, account)
@@ -903,10 +903,14 @@ def _gather_core(local, mode, fleet, requested_mode, *, core_only=False):
     if not core_only and mode == "standalone" and not bootstrap and fleet is None:
         print("Legacy API-key access grants the key's native scopes, including authorized writes.")
         bootstrap[guide.DIRECT_KEY_OPTION] = (
-            wizard.setting(
+            wizard.saved(
                 "Enable legacy API-key access? Type yes to opt in",
-                "no",
-                valid=lambda value: value in {"yes", "no"},
+                lambda: wizard.ask_yes_no(
+                    "Enable legacy API-key access?",
+                    action="Enable legacy keys",
+                    cancel="Keep keys disabled",
+                ),
+                lambda value: value in {"yes", "no"},
             )
             == "yes"
         )
@@ -919,66 +923,67 @@ def _gather_core(local, mode, fleet, requested_mode, *, core_only=False):
         )
     )
     cohorts = []
-    for core, selected_org, selected in candidates:
-        region = core["region"]
-        with wizard.section(region):
-            target, _ = wizard.deployment_input(
-                "core",
-                profile,
-                session,
-                account,
-                region=region,
-                stage=core["stage"],
-                stackset=bool(org),
-                reviewed_release=release,
-                selected_principals=principals,
+    with wizard.storage_regions(profile, account, [core["region"] for core, _, _ in candidates]):
+        for core, selected_org, selected in candidates:
+            region = core["region"]
+            with wizard.section(region):
+                target, _ = wizard.deployment_input(
+                    "core",
+                    profile,
+                    session,
+                    account,
+                    region=region,
+                    stage=core["stage"],
+                    stackset=bool(org),
+                    reviewed_release=release,
+                    selected_principals=principals,
+                )
+            config = {"mode": mode, "core": {**target, **bootstrap}}
+            if fleet is not None:
+                config["fleet"] = fleet
+            if selected_org is not None:
+                config["organization"] = selected_org
+            admin_kind = (
+                "stackset-artifact"
+                if org and org.get("management_profile")
+                else "stackset-admin"
+                if org
+                else "core"
             )
-        config = {"mode": mode, "core": {**target, **bootstrap}}
-        if fleet is not None:
-            config["fleet"] = fleet
-        if selected_org is not None:
-            config["organization"] = selected_org
-        admin_kind = (
-            "stackset-artifact"
-            if org and org.get("management_profile")
-            else "stackset-admin"
-            if org
-            else "core"
-        )
-        read = _new_scope(
-            _check(
-                profile,
-                account,
-                region,
-                seed,
-                admin_kind,
-                core["stage"],
-                artifact_buckets={region: target["artifact_bucket"]},
-                **(
-                    {
-                        "call_as": org["call_as"],
-                        "stack_set_name": selected_org["stack_set_name"],
-                    }
-                    if admin_kind == "stackset-admin"
-                    else {}
-                ),
+            read = _new_scope(
+                _check(
+                    profile,
+                    account,
+                    region,
+                    seed,
+                    admin_kind,
+                    core["stage"],
+                    artifact_buckets={region: target["artifact_bucket"]},
+                    **(
+                        {
+                            "call_as": org["call_as"],
+                            "stack_set_name": selected_org["stack_set_name"],
+                        }
+                        if admin_kind == "stackset-admin"
+                        else {}
+                    ),
+                )
             )
-        )
-        reports.append(read)
-        _display_preflight([read])
-        if read["state"] != "available":
-            excluded.extend(
-                {"account_id": member, "region": region, "reasons": _scope_reasons(read)}
-                for member in selected
+            reports.append(read)
+            _display_preflight([read])
+            if read["state"] != "available":
+                excluded.extend(
+                    {"account_id": member, "region": region, "reasons": _scope_reasons(read)}
+                    for member in selected
+                )
+                continue
+            cohorts.append(
+                {
+                    "region": region,
+                    "config": guide.validate_config(config, Path.cwd()),
+                    "members": selected,
+                }
             )
-            continue
-        cohorts.append(
-            {
-                "region": region,
-                "config": guide.validate_config(config, Path.cwd()),
-                "members": selected,
-            }
-        )
     guide.require(
         cohorts, "No chosen Region has a verified artifact bucket and installation profile"
     )
@@ -1009,11 +1014,18 @@ def _gather_core(local, mode, fleet, requested_mode, *, core_only=False):
 
 def _display_plan(topology, fleet, cohorts, routes, excluded, *, core_only=False):
     wizard.heading(
-        "Core · 3 of 3 · Review your installation plan"
+        "Core plan · 3 of 3 · Review your installation plan"
         if core_only
         else "Setup 4 of 4 · Review your installation plan"
     )
-    wizard.print_wrapped("Review the planned targets and any coverage that needs attention.")
+    total = sum(len(cohort["members"]) for cohort in cohorts)
+    wizard.print_wrapped(f"Planned Core targets · {total}     Excluded targets · {len(excluded)}")
+    wizard.print_wrapped(
+        "Next you’ll review the AWS deployment, index retained detections and activate the feed."
+    )
+    if fleet:
+        wizard.print_wrapped("You’ll also review Fleet registration and check collection.")
+    wizard.print_wrapped("Choose detection rules at the end or set them up later.")
     if len(cohorts) > 1 or routes:
         wizard.print_wrapped(FORWARD if topology == "forward" else REGIONAL)
     if fleet:
@@ -1076,7 +1088,9 @@ def _new_plan(
         wizard.save_answer("requested-enrollment", requested_enrollment_mode)
     local = guide.inspect_local(registry_path)
     wizard.heading(
-        "Core · 1 of 3 · Installation scope" if core_only else "Setup 1 of 4 · Installation scope"
+        "Core plan · 1 of 3 · Installation scope"
+        if core_only
+        else "Setup 1 of 4 · Installation scope"
     )
     wizard.print_wrapped("Choose whether to set up one account or an AWS Organization.")
     if requested_enrollment_mode:
@@ -1119,7 +1133,11 @@ def _new_plan(
     _display_plan(topology, fleet, cohorts, routes, excluded, core_only=core_only)
     if excluded:
         guide.require(
-            wizard.ask_yes_no("Continue with only the verified coverage shown above? Type yes")
+            wizard.ask_yes_no(
+                "Continue with only the verified coverage shown above?",
+                action="Keep only the verified targets",
+                cancel="Review coverage",
+            )
             == "yes",
             "Review the AWS preflight findings before creating a partial-coverage plan",
         )
@@ -1207,14 +1225,16 @@ def start(
         wizard.print_wrapped("Connect Core to a verified Fleet Manager or run it independently.")
     else:
         wizard.print_wrapped("Set up Fleet Manager if needed, or connect to an existing one.")
-    wizard.print_wrapped("The installer saves your progress and verifies AWS access.")
+    wizard.print_wrapped("1. Plan the accounts, Regions and release.")
+    wizard.print_wrapped("2. Review AWS changes and verify each Core deployment.")
+    wizard.print_wrapped("3. Activate the feed, then choose detection rules or defer setup.")
     wizard.print_wrapped(
         "Enter /back to change the previous choice, or /exit to save and leave setup.",
         indent="",
     )
     with Draft.open(registry_path) as draft:
         try:
-            return _continue_setup(
+            outcome = _continue_setup(
                 registry_path,
                 draft,
                 requested_enrollment_mode,
@@ -1223,12 +1243,15 @@ def start(
                 fresh=fresh,
                 resume_saved=resume_saved,
             )
+            if outcome.get("setup") in {"paused", "partial"}:
+                wizard.storage_receipt(draft)
+            return outcome
         except _InstallFleet:
             return {"setup": "fleet"}
         except wizard.Back:
             return {"setup": "back"}
         except (EOFError, KeyboardInterrupt):
-            print("\nYour completed choices are saved. Run ocdr install to continue.")
+            wizard.paused_setup(draft, "ocdr install core" if core_only else "ocdr install")
             return {"setup": "paused", "plan": draft.plan}
 
 
@@ -1236,6 +1259,8 @@ def _resume_saved_plan(registry_path, plan, *, resumed=True):
     while True:
         try:
             return _review_plan(registry_path, plan, resumed=resumed)
+        except wizard.ApprovalDeclined:
+            raise EOFError from None
         except regional_install.REGIONAL_FAILURES as error:
             print(wizard._setup_error(error))
             if wizard.choose("Saved plan", ["Retry", "Save and exit"]) == "Save and exit":
@@ -1352,11 +1377,15 @@ def _continue_setup(
         )
         return _resume_saved_plan(registry_path, result, resumed=False)
     wizard.print_wrapped("Deployment status: Not started.")
-    wizard.print_wrapped(
-        "Press Enter to leave the plan saved, or type yes to start deployment review."
-    )
     try:
-        if wizard.ask_yes_no("Review the first regional deployment now? Type yes") == "yes":
+        if (
+            wizard.ask_yes_no(
+                "Review the first regional deployment now?",
+                action="Review deployment",
+                cancel="Keep the saved plan for later",
+            )
+            == "yes"
+        ):
             return _resume_saved_plan(registry_path, result, resumed=False)
     except wizard.Back:
         wizard.print_wrapped("Your plan is saved. Run ocdr install to return to deployment review.")

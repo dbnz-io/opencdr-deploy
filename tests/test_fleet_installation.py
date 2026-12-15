@@ -314,7 +314,7 @@ def test_saved_connection_can_be_shown_again_only_after_verification(
         stack["StackId"] = STACK_ID + "-replaced"
     answers = ["View Control Plane connection JSON"]
     if not changed:
-        answers.append("Show private JSON to copy now")
+        answers.append("2")
     answers.append("Finish for now")
     monkeypatch.setattr(guided_wizard.sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(guided_wizard.sys.stdout, "isatty", lambda: True)
@@ -329,7 +329,7 @@ def test_saved_connection_can_be_shown_again_only_after_verification(
     guided_wizard.offer_core(args.plan.parent / "registry.json", result)
     output = capsys.readouterr().out
     assert not answers
-    assert ("JSON could not be verified" in output) is changed
+    assert ("JSON could not be verified" in " ".join(output.split())) is changed
     assert output.count(EXTERNAL_ID) == (0 if changed else 1)
     assert "opencdr.fleet-installation/v1" not in output
     assert EXTERNAL_ID not in json.dumps(result)

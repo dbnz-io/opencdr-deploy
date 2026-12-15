@@ -86,7 +86,7 @@ def setup(tmp_path, monkeypatch):
         return SimpleNamespace(client=member_client, region_name=REGION)
 
     def ask(label, default=None):
-        if label.startswith("Confirm this exact action"):
+        if label.startswith("Choose an action"):
             approvals.append(list(aws.writes))
             return rig.confirm()
         return "yes"

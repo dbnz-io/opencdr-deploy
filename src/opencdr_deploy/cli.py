@@ -344,6 +344,9 @@ def package_deployment(
             "Repository has uncommitted changes; commit them or use --allow-dirty for a "
             "development-only artifact"
         )
+    if destination is None and dry_run:
+        # A preview must work without invoking git in the selected checkout.
+        destination = artifact_root / name / "<timestamp>-<revision>"
     output = _path(destination or artifact_path(name, repo, artifact_root))
     if output.exists() and any(output.iterdir()):
         raise DeployError(f"Artifact directory is not empty: {output}")
@@ -680,27 +683,33 @@ def child_arguments(arguments: list[str]) -> list[str]:
     return arguments[1:] if arguments[:1] == ["--"] else arguments
 
 
-def normalize_operator_argv(argv: Sequence[str] | None) -> list[str]:
-    """Insert argparse's separator while preserving workflow argument order."""
-    values = list(sys.argv[1:] if argv is None else argv)
+def _command_index(values: Sequence[str]) -> int:
+    """Find the root command without interpreting option values or script arguments."""
     index = 0
     while index < len(values):
         if values[index] in {"--registry", "--deployment"}:
             index += 2
-            continue
-        if values[index] == "--version":
-            return values
-        break
+        elif values[index].startswith(("--registry=", "--deployment=")):
+            index += 1
+        else:
+            break
+    return index
+
+
+def normalize_operator_argv(argv: Sequence[str] | None) -> list[str]:
+    """Keep leading help local and preserve explicit -- and all child arguments."""
+    values = list(sys.argv[1:] if argv is None else argv)
+    index = _command_index(values)
     if index >= len(values):
         return values
-
     command = values[index]
-    direct = {"manage", "cost"}
-    nested = {"catalog", "test", "coverage", "ingestion"}
-    separator = index + 1 if command in direct else index + 2
-    if command in nested and separator > len(values):
+    if command in {"manage", "cost"}:
+        separator = index + 1
+    elif command in {"catalog", "test", "coverage", "ingestion"}:
+        separator = index + 2
+    else:
         return values
-    if command in direct | nested and separator < len(values) and values[separator] != "--":
+    if separator < len(values) and values[separator] not in {"--", "--help", "-h"}:
         values.insert(separator, "--")
     return values
 
@@ -869,8 +878,8 @@ def prebuilt_core_connection(deployment: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def iam_api_request(connection, method, path, body) -> int:
-    client = CoreAPI(connection)
+def iam_api_request(connection, method, path, body, *, timeout: float = 30.0) -> int:
+    client = CoreAPI(connection, timeout=timeout)
     client.verify()
     code, result = client.request(method, path, body)
     print(json.dumps(result, indent=2, default=str))
@@ -899,11 +908,13 @@ def api_request(args: argparse.Namespace, deployment: dict[str, Any] | None = No
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         raise DeployError("API timeout must be a positive finite number")
     if deployment is not None and "prebuilt" in deployment:
-        return iam_api_request(prebuilt_core_connection(deployment), args.method, path, body)
+        return iam_api_request(
+            prebuilt_core_connection(deployment), args.method, path, body, timeout=args.timeout
+        )
     if getattr(args, "connection", None):
         connection = api_connection(args.connection)
         if connection.get("auth_mode") == "iam":
-            return iam_api_request(connection, args.method, path, body)
+            return iam_api_request(connection, args.method, path, body, timeout=args.timeout)
         verify_api_identity(connection, args.timeout)
         env = {"OPENCDR_API_URL": connection["url"], "OPENCDR_API_KEY": connection["key"]}
     else:
@@ -925,6 +936,7 @@ def api_request(args: argparse.Namespace, deployment: dict[str, Any] | None = No
                 args.method,
                 path,
                 body,
+                timeout=args.timeout,
             )
     payload = json.dumps(body).encode() if body is not None else None
     request = Request(
@@ -1047,11 +1059,25 @@ def cmd_installations(args: argparse.Namespace, registry: dict[str, Any], path: 
         if args.dry_run:
             print(json.dumps({"name": args.name, **updated}, indent=2, sort_keys=True))
             return 0
-        registry["deployments"][args.name] = updated
-        save_registry(path, registry)
-        print(f"Updated {args.name!r} to Core {args.core_version}; previous versions retained")
         if args.prepare:
-            prepare_deployment(updated, runtime_only=False, skip_submodules=False, dry_run=False)
+            print(f"Preparing Core {args.core_version} before selecting it locally.")
+            try:
+                prepare_deployment(
+                    updated, runtime_only=False, skip_submodules=False, dry_run=False
+                )
+                validate_deployment(updated)
+            except (DeployError, OSError, subprocess.CalledProcessError, KeyboardInterrupt):
+                print(
+                    "Preparation did not finish. No new selection was saved. "
+                    "Downloaded files may remain. AWS runtime was not checked.",
+                    file=sys.stderr,
+                )
+                raise
+        proposal = deepcopy(registry)
+        proposal["deployments"][args.name] = updated
+        save_registry(path, proposal)
+        print(f"Selected Core {args.core_version} locally for {args.name!r}.")
+        print("Previous versions retained. AWS runtime was not checked or updated.")
         return 0
     if args.installations_command == "remove":
         require_deployment(registry, args.name)
@@ -1227,19 +1253,34 @@ def cmd_features(
     if args.features_command == "show":
         print(json.dumps(deployment.get("parameters", {}), indent=2, sort_keys=True))
         return 0
-    updated = dict(deployment.get("parameters", {}))
+    # Preserve the registry's original snapshot and concurrent-update check.
+    proposal = deepcopy(registry)
+    candidate = proposal["deployments"][name]
+    previous = deployment.get("parameters", {})
+    updated = dict(previous)
     for assignment in args.assignments:
         key, value = parse_assignment(assignment)
         updated[key] = value
-    deployment["parameters"] = updated
-    save_registry(registry_path, registry)
-    print(f"Updated desired parameters for {name!r}")
+    candidate["parameters"] = updated
+    validate_deployment(candidate)
+    if args.dry_run:
+        print(f"Preview for {name!r} · {candidate['region']} · {candidate['stage']}")
+        changes = [key for key in sorted(updated) if updated[key] != previous.get(key)]
+        if not changes:
+            print("  No parameter changes.")
+        for key in changes:
+            # Only echo public, strictly enumerated values. Custom values can be sensitive.
+            if key in KNOWN_FEATURES:
+                print(f"  {key}  {previous.get(key, '(unset)')} -> {updated[key]}")
+            else:
+                print(f"  {key}  {'change' if key in previous else 'add'} (value hidden)")
+        print("Nothing saved. AWS access and deployment have not been checked.")
     if args.deploy:
         if not args.dry_run:
-            verify_expected_account(deployment)
+            verify_expected_account(candidate)
         artifact = package_deployment(
             name,
-            deployment,
+            candidate,
             None,
             _path(args.artifact_root),
             dry_run=args.dry_run,
@@ -1247,12 +1288,75 @@ def cmd_features(
         )
         deploy_artifact(
             name,
-            deployment,
+            candidate,
             artifact,
             allow_downgrade=args.allow_protection_downgrade,
             dry_run=args.dry_run,
         )
+    if not args.dry_run:
+        try:
+            save_registry(registry_path, proposal)
+        except (OSError, DeployError):
+            if args.deploy:
+                print(
+                    "Deploy returned success but the local save was not confirmed. "
+                    "Check the deployment and local settings before retrying.",
+                    file=sys.stderr,
+                )
+            raise
+        print(f"Updated desired parameters for {name!r}")
     return 0
+
+
+def cmd_local_doctor() -> int:
+    """Inspect local prerequisites without resolving credentials or invoking tools."""
+    import boto3
+    from botocore.session import get_session
+
+    from .terminal_ui import lines, style
+
+    width = min(88, shutil.get_terminal_size().columns)
+
+    def note(message):
+        print("\n".join(lines(message, width)))
+
+    print(style("OpenCDR / Local checks", "1;36"))
+    note(f"ocdr {__version__} · Python {sys.version.split()[0]} · boto3 {boto3.__version__}")
+    note("No AWS calls. Sign-in and permissions were not checked.")
+    print()
+    print(style("Prebuilt releases", "1"))
+    try:
+        # The SDK reads profile names from local settings. Do not load credentials,
+        # invoke credential_process or open a client just to display a count.
+        profiles = len(get_session().available_profiles)
+    except (BotoCoreError, OSError, ValueError):
+        profiles = None
+        note("Could not read local AWS profiles. Check your AWS config and credentials files.")
+    else:
+        note(f"Configured AWS profiles · {profiles}")
+        if not profiles:
+            note("Set up an AWS profile before running the installer.")
+    if shutil.which("aws"):
+        note("AWS CLI found on PATH. Starting SSO sign-in requires AWS CLI v2.")
+    else:
+        note("AWS CLI missing from PATH. Install AWS CLI v2 to start SSO sign-in from ocdr.")
+
+    print()
+    print(style("Optional source builds", "1"))
+    tools = ("git", "node", "npm", "npx", "python3.12", "docker", "jq")
+    missing = [tool for tool in tools if not shutil.which(tool)]
+    note("Missing from PATH · " + (", ".join(missing) if missing else "none"))
+    note("Prebuilt releases do not require these build tools.")
+
+    print()
+    print(style("Next steps", "1"))
+    note("Start or resume setup")
+    print("  ocdr install")
+    note("List local profiles and registered names")
+    print("  ocdr install inspect")
+    note("Check a named deployment in AWS")
+    print("  ocdr --deployment NAME doctor")
+    return 1 if profiles is None else 0
 
 
 def cmd_doctor(deployment: dict[str, Any]) -> int:
@@ -1356,14 +1460,59 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     return 0
 
 
+class _TaskHelp(argparse.HelpFormatter):
+    """Keep one task per line and still wrap descriptions on narrow terminals."""
+
+    def _fill_text(self, text, width, indent):
+        rows = []
+        for line in text.splitlines():
+            if line.startswith("ocdr ") and width < 64:
+                command, task = line.split("  ", 1)
+                rows.append(indent + command)
+                rows.append(super()._fill_text(task.strip(), width - 2, indent + "  "))
+            elif len(line) <= width:
+                rows.append(indent + line)
+            else:
+                rows.append(super()._fill_text(line, width, indent))
+        return "\n".join(rows)
+
+
+def _workflow_parser(commands, name: str, description: str):
+    command = commands.add_parser(
+        name,
+        help=description,
+        description=description[0].upper() + description[1:] + ".",
+        epilog=(
+            "Select a local Core checkout with ocdr --deployment NAME before the command. "
+            "Use -- --help for the underlying script. This can check AWS access."
+        ),
+    )
+    command.add_argument("arguments", nargs=argparse.REMAINDER, help="options for the Core script")
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        formatter_class=_TaskHelp,
+        description=(
+            "OpenCDR  /  An open-source project from Uninvited\n\n"
+            "Start here\n"
+            "ocdr install           Start or resume setup\n"
+            "ocdr install fleet     Set up Fleet Manager\n"
+            "ocdr install core      Monitor one or more AWS accounts\n"
+            "ocdr install connect   Connect Fleet to the Control Plane\n"
+            "ocdr list              Show local records without checking AWS\n"
+            "ocdr remove --help     Review removal options"
+        ),
+        epilog="Use ocdr COMMAND --help to explore a command before running it.",
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument(
         "--registry", default=str(DEFAULT_REGISTRY), help="named deployment registry"
     )
     parser.add_argument("--deployment", help="named deployment to operate on")
-    commands = parser.add_subparsers(dest="command", required=True)
+    commands = parser.add_subparsers(
+        dest="command", title="Commands", metavar="COMMAND", required=True
+    )
 
     from . import guided_install, installation_commands
 
@@ -1436,12 +1585,18 @@ def build_parser() -> argparse.ArgumentParser:
     versions = installation_commands.add_parser("versions")
     versions.add_argument("name")
     versions.add_argument("--source-root")
-    upgrade = installation_commands.add_parser("upgrade")
+    upgrade = installation_commands.add_parser(
+        "upgrade",
+        help="select a managed Core version locally",
+        description="Select a managed Core version locally. This does not deploy it to AWS.",
+    )
     upgrade.add_argument("name")
     upgrade.add_argument("--core-version", required=True)
     upgrade.add_argument("--core-repository-url")
     upgrade.add_argument("--source-root")
-    upgrade.add_argument("--prepare", action="store_true")
+    upgrade.add_argument(
+        "--prepare", action="store_true", help="prepare dependencies before switching versions"
+    )
     upgrade.add_argument("--dry-run", action="store_true")
     remove = installation_commands.add_parser("remove")
     remove.add_argument("name")
@@ -1475,7 +1630,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     artifacts.configure_parser(commands)
 
-    commands.add_parser("doctor", help="validate local tools and AWS identity")
+    commands.add_parser(
+        "doctor",
+        help="check local setup offline or check a named deployment in AWS",
+        description=(
+            "Run ocdr doctor to check local profiles and tools without calling AWS. "
+            "To check an existing deployment in AWS, put the name before the command "
+            "with ocdr --deployment NAME doctor."
+        ),
+    )
     prepare = commands.add_parser("prepare", help="install locked local dependencies")
     prepare.add_argument("--runtime-only", action="store_true")
     prepare.add_argument("--skip-submodules", action="store_true")
@@ -1498,53 +1661,49 @@ def build_parser() -> argparse.ArgumentParser:
     features = commands.add_parser("features", help="inspect or update deployment parameters")
     feature_commands = features.add_subparsers(dest="features_command", required=True)
     feature_commands.add_parser("show")
-    feature_set = feature_commands.add_parser("set")
+    feature_set = feature_commands.add_parser(
+        "set", description="Save local settings for the named Core deployment."
+    )
     feature_set.add_argument("assignments", nargs="+", metavar="NAME=VALUE")
-    feature_set.add_argument("--deploy", action="store_true")
+    feature_set.add_argument(
+        "--deploy", action="store_true", help="package and deploy before saving the settings"
+    )
     feature_set.add_argument("--artifact-root", default=str(DEFAULT_ARTIFACT_ROOT))
     feature_set.add_argument("--allow-protection-downgrade", action="store_true")
     feature_set.add_argument("--allow-dirty", action="store_true")
-    feature_set.add_argument("--dry-run", action="store_true")
-
-    manage = commands.add_parser(
-        "manage", help="manage rules, lists, settings, signals, logs and response actions"
+    feature_set.add_argument(
+        "--dry-run", action="store_true", help="preview changes without saving or deploying"
     )
-    manage.add_argument("arguments", nargs=argparse.REMAINDER)
+
+    _workflow_parser(
+        commands, "manage", "manage rules, lists, settings, signals, logs and response actions"
+    )
 
     catalog = commands.add_parser("catalog", help="manage the detection-rule catalog")
     catalog_commands = catalog.add_subparsers(dest="catalog_command", required=True)
-    catalog_load = catalog_commands.add_parser("load", help="load the selected Core rule catalog")
-    catalog_load.add_argument("arguments", nargs=argparse.REMAINDER)
+    _workflow_parser(catalog_commands, "load", "load the selected Core rule catalog")
 
     test = commands.add_parser("test", help="run Core detection and deployment checks")
     test_commands = test.add_subparsers(dest="test_command", required=True)
-    test_local = test_commands.add_parser("local", help="evaluate catalog rules locally")
-    test_local.add_argument("arguments", nargs=argparse.REMAINDER)
-    test_deployed = test_commands.add_parser(
-        "deployed", help="replay fixtures through the selected deployment"
-    )
-    test_deployed.add_argument("arguments", nargs=argparse.REMAINDER)
+    _workflow_parser(test_commands, "local", "evaluate catalog rules locally")
+    _workflow_parser(test_commands, "deployed", "replay fixtures through the selected deployment")
 
     coverage = commands.add_parser("coverage", help="manage regional/account event coverage")
     coverage_commands = coverage.add_subparsers(dest="coverage_command", required=True)
-    coverage_regions = coverage_commands.add_parser(
-        "regions", help="configure same-account regional event forwarding"
+    _workflow_parser(
+        coverage_commands, "regions", "configure same-account regional event forwarding"
     )
-    coverage_regions.add_argument("arguments", nargs=argparse.REMAINDER)
-    coverage_accounts = coverage_commands.add_parser(
-        "accounts", help="configure the legacy centralized account-forwarding topology"
+    _workflow_parser(
+        coverage_commands,
+        "accounts",
+        "configure the legacy centralized account-forwarding topology",
     )
-    coverage_accounts.add_argument("arguments", nargs=argparse.REMAINDER)
 
-    cost = commands.add_parser("cost", help="report tagged AWS spend for the selected stage")
-    cost.add_argument("arguments", nargs=argparse.REMAINDER)
+    _workflow_parser(commands, "cost", "report tagged AWS spend for the selected stage")
 
     ingestion = commands.add_parser("ingestion", help="operate optional ingestion features")
     ingestion_commands = ingestion.add_subparsers(dest="ingestion_command", required=True)
-    ingestion_canary = ingestion_commands.add_parser(
-        "canary", help="run the S3 ingestion staging canary"
-    )
-    ingestion_canary.add_argument("arguments", nargs=argparse.REMAINDER)
+    _workflow_parser(ingestion_commands, "canary", "run the S3 ingestion staging canary")
 
     scripts = commands.add_parser(
         "scripts", help="deprecated compatibility escape hatch for Core scripts"
@@ -1564,7 +1723,12 @@ def build_parser() -> argparse.ArgumentParser:
     request.add_argument("--query", action="append", default=[], metavar="KEY=VALUE")
     request.add_argument("--file", help="JSON request body file, or - for stdin")
     request.add_argument("--data", help="inline JSON request body")
-    request.add_argument("--timeout", type=float, default=30.0)
+    request.add_argument(
+        "--timeout",
+        type=float,
+        default=30.0,
+        help="HTTP timeout per request in seconds (default 30)",
+    )
     request.add_argument(
         "--connection",
         metavar="FILE",
@@ -1579,7 +1743,21 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(normalize_operator_argv(argv))
+    values = normalize_operator_argv(argv)
+    index = _command_index(values)
+    if index < len(values):
+        if values[index] in {"uninstall", "uninstal", "un-install"}:
+            parser.error("For removal options, run ocdr remove --help. Nothing was removed.")
+        if values[index] == "upgrade":
+            parser.error("For a named Core checkout, see ocdr installations upgrade --help.")
+        if values[index] == "doctor" and any(
+            value == "--deployment" or value.startswith("--deployment=")
+            for value in values[index + 1 :]
+        ):
+            parser.error("To check a named deployment in AWS, run ocdr --deployment NAME doctor.")
+    args = parser.parse_args(values)
+    if args.command == "doctor" and args.deployment is None:
+        return cmd_local_doctor()
     registry_path = _path(args.registry)
     try:
         if args.command in {"list", "remove"}:

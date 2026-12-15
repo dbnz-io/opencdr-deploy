@@ -332,7 +332,7 @@ def claim_file(args, body):
     return companion(args.plan, body["agent_id"], "register-started.json")
 
 
-def apply(args, config):
+def apply(args, config, *, agent_claim=None):
     review, body = load_review(args, config)
     require(
         "observed_registration_revision" not in review,
@@ -353,10 +353,25 @@ def apply(args, config):
         "Core identity changed after registration review",
     )
     api = fleet_api(args, config)
-    return register_once(api, body, claim_file(args, body), args.registration_sha256)
+    return register_once(
+        api, body, claim_file(args, body), args.registration_sha256, agent_claim=agent_claim
+    )
 
 
-def register_once(api, body, claim, registration_sha256):
+def reserve_agent(claim, body, registration_sha256):
+    """Exclusive creation is the final race check between independent CLI processes."""
+    try:
+        private_write(
+            claim, {"registration_sha256": registration_sha256, "agent_id": body["agent_id"]}
+        )
+    except FileExistsError:
+        raise FleetManagerError(
+            "A registration was attempted. Check this agent in Fleet Manager. "
+            "The original request was not repeated."
+        ) from None
+
+
+def register_once(api, body, claim, registration_sha256, *, agent_claim=None):
     """Submit a verified, approved registration at most once per durable claim."""
     require(matches(r"[a-f0-9]{64}", registration_sha256), "Check the registration review digest.")
     require(
@@ -369,7 +384,10 @@ def register_once(api, body, claim, registration_sha256):
         "A registration was attempted. Check registration-status with its exact "
         "review before any further action",
     )
-    private_write(claim, {"registration_sha256": registration_sha256, "agent_id": body["agent_id"]})
+    if agent_claim is not None:
+        # A plan review binds more than the payload. Keep its original claim as well.
+        reserve_agent(agent_claim, body, artifacts.sha256(encode(body)))
+    reserve_agent(claim, body, registration_sha256)
     try:
         code, _ = api.request("POST", "/v1/agents", body)
         if code == 201:

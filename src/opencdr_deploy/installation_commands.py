@@ -344,7 +344,14 @@ def run(args, path):
                 not uninstall.pending(path, row),
                 "An AWS removal is unresolved. Reopen the original installation to check it.",
             )
-            if wizard.ask_yes_no("Remove only this local record? Type yes") != "yes":
+            if (
+                wizard.ask_yes_no(
+                    "Remove only this local record?",
+                    action="Remove local record",
+                    cancel="Keep local record",
+                )
+                != "yes"
+            ):
                 print("Cancelled. Nothing changed.")
                 return 0
         else:

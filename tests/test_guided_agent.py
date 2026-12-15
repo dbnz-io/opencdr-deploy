@@ -1,6 +1,8 @@
 """Exercise the no-file wizard with real signed Core reads on a fake transport."""
 
 import json
+import multiprocessing
+from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -50,6 +52,7 @@ def flow(aws, monkeypatch, tmp_path):  # noqa: F811
         return 201, {"agent": remote.copy()}
 
     api.request.side_effect = request
+    monkeypatch.setattr(fleet_manager, "FleetAPI", lambda config: api)
     api.agents.side_effect = lambda: {
         "items": [{"agent": remote.copy()}] if remote else [],
         "next_token": None,
@@ -214,6 +217,191 @@ def test_uncertain_write_is_never_repeated_with_another_output(flow, tmp_path, c
     assert f.posted == [AGENT]
 
 
+def _lose_registration(f):
+    def request(method, path, body=None):
+        if method == "GET":
+            assert path == f"/v1/agents/{NAME}"
+            return (200, {"agent": f.remote.copy()}) if f.remote else MISSING
+        assert method == "POST" and path == "/v1/agents"
+        f.posted.append(body)
+        raise FleetManagerError("Response lost")
+
+    f.api.request.side_effect = request
+
+
+def _file(f, path, *options):
+    return f.run(saved=True, options=["--file", str(path), *options])
+
+
+def test_lost_wizard_write_blocks_file_stdin_and_changed_payload(flow, monkeypatch, capsys):
+    f = flow
+    f.manager()
+    _lose_registration(f)
+    assert f.run("search", "1", "review", "1", "yes") == 1
+    capsys.readouterr()
+    assert _file(f, f.export) == 1
+    assert "earlier registration is unconfirmed" in capsys.readouterr().err
+    monkeypatch.setattr("sys.stdin", StringIO(json.dumps(AGENT)))
+    assert _file(f, "-") == 1
+    f.export.write_text(json.dumps({**AGENT, "allow_writes": True}))
+    assert _file(f, f.export) == 1
+    assert "different registration" in capsys.readouterr().err
+    assert f.posted == [AGENT]
+
+
+def test_lost_file_write_blocks_guided_and_file_alias_then_reconciles(flow, tmp_path, capsys):
+    f = flow
+    f.manager()
+    _lose_registration(f)
+    source = tmp_path / "reviewed.json"
+    source.write_text(json.dumps(AGENT))
+    assert _file(f, source) == 1
+    assert "Registration is unconfirmed" in capsys.readouterr().err
+    assert f.run("search", "1", "review", "1", options=["--output", str(tmp_path / "new")]) == 1
+    registry = cli.load_registry(f.registry)
+    registry["fleet_managers"]["alias"] = dict(registry["fleet_managers"]["central"])
+    cli.save_registry(f.registry, registry)
+    options = ("--fleet", "alias")
+    assert _file(f, source, *options) == 1
+    assert f.posted == [AGENT]
+    claim = agent._claim(f.export.parent, FLEET)
+    assert claim.stat().st_mode & 0o777 == 0o600
+    signed = claim.read_bytes()
+    assert json.loads(signed) == {
+        "registration_sha256": guide.artifacts.sha256(guide.encode(AGENT)),
+        "agent_id": NAME,
+    }
+    f.remote.update(**AGENT, rev=4)
+    source.write_text(json.dumps(dict(reversed(list(AGENT.items()))), indent=4))
+    capsys.readouterr()
+    assert _file(f, source, *options) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["reconciled"] and receipt["registration_revision"] == 4
+    assert receipt["agent_id"] == NAME and not receipt["detection_polling_verified"]
+    assert claim.read_bytes() == signed and f.posted == [AGENT]
+    assert f.run("search", "1", "review", options=["--fleet", "central"]) == 0
+    assert f.posted == [AGENT]
+
+
+@pytest.mark.parametrize("drift", ["member", "inventory", "revision", "malformed", "symlink"])
+def test_file_recheck_requires_the_original_body_and_one_matching_registration(
+    flow, tmp_path, capsys, drift
+):
+    f = flow
+    f.manager()
+    source = tmp_path / "agent.json"
+    source.write_text(json.dumps(AGENT))
+    assert _file(f, source) == 0
+    assert json.loads(capsys.readouterr().out) == {"agent": {**AGENT, "rev": 1}}
+    claim = agent._claim(f.export.parent, FLEET)
+    if drift == "member":
+        f.remote["allow_writes"] = True
+    elif drift == "inventory":
+        f.api.agents.side_effect = lambda: {"items": [], "next_token": None}
+    elif drift == "revision":
+        f.api.agents.side_effect = lambda: {"items": [{"agent": {**AGENT, "rev": 2}}]}
+    elif drift == "malformed":
+        claim.write_text("not a record")
+    else:
+        claim.rename(tmp_path / "original")
+        claim.symlink_to(tmp_path / "original")
+    assert _file(f, source) == 1
+    out = capsys.readouterr()
+    assert "original registration" in out.err and "reconciled" not in out.out
+    assert f.posted == [AGENT]
+
+
+def test_legacy_attempt_without_verified_stack_in_file_mode_is_not_replayed(flow):
+    f = flow
+    f.manager()
+    assert f.run("search", "1", "save") == 0
+    legacy = f.export.parent / (
+        guide.artifacts.sha256(FLEET["stack_id"].encode()) + ".attempt.json"
+    )
+    guide.private_write(
+        legacy,
+        {"agent_id": NAME, "registration_sha256": guide.artifacts.sha256(guide.encode(AGENT))},
+    )
+    assert _file(f, f.export) == 1
+    assert f.run("search", "1", "review", "1") == 1
+    assert not f.posted
+
+
+def test_attempt_bound_to_one_fleet_and_blocks_repeat_bootstrap(flow, tmp_path, monkeypatch):
+    f = flow
+    f.manager()
+    source = tmp_path / "agent.json"
+    source.write_text(json.dumps(AGENT))
+    _lose_registration(f)
+    assert _file(f, source) == 1
+    bootstrap = Mock()
+    monkeypatch.setattr(fleet_manager, "_bootstrap", bootstrap)
+    assert _file(f, source, "--core-profile", "member-admin") == 1
+    bootstrap.assert_not_called()
+    assert f.posted == [AGENT]
+    data = cli.load_registry(f.registry)
+    data["fleet_managers"]["other"] = {
+        **data["fleet_managers"]["central"],
+        "security_account_id": "444444444444",
+        "api_url": f"https://otherapi12.execute-api.{REGION}.amazonaws.com/prod",
+    }
+    cli.save_registry(f.registry, data)
+    assert _file(f, source, "--fleet", "other") == 1
+    assert f.posted == [AGENT, AGENT]
+    assert len(list(f.export.parent.glob("*.registration.json"))) == 2
+
+
+def _race_registration(mode, folder, barrier, events):
+    """Run the two real submission paths after both processes have seen absence."""
+    api = Mock()
+    api.agents.return_value = {"items": [], "next_token": None}
+
+    def request(method, path, body=None):
+        if method == "GET":
+            return MISSING
+        assert method == "POST" and path == "/v1/agents" and body == AGENT
+        events.put("POST")
+        raise FleetManagerError("Response lost")
+
+    api.request.side_effect = request
+    claim = agent._claim(folder, FLEET)
+    assert not agent._pending(claim, AGENT)
+    barrier.wait(timeout=20)
+    try:
+        if mode == "file":
+            agent.submit_file(api, claim, AGENT)
+        else:
+            registration.register_once(
+                api, AGENT, folder / "plan.json", "a" * 64, agent_claim=claim
+            )
+    except FleetManagerError:
+        events.put("stopped")
+
+
+def test_file_and_plan_processes_compete_for_one_request(tmp_path):
+    context = multiprocessing.get_context("spawn")
+    barrier = context.Barrier(2)
+    events = context.Queue()
+    children = [
+        context.Process(target=_race_registration, args=(mode, tmp_path, barrier, events))
+        for mode in ("file", "guided")
+    ]
+    try:
+        for process in children:
+            process.start()
+        for process in children:
+            process.join(timeout=30)
+            assert process.exitcode == 0
+        assert sorted(events.get(timeout=2) for _ in range(3)) == ["POST", "stopped", "stopped"]
+        assert events.empty()
+    finally:
+        for process in children:
+            if process.is_alive():
+                process.terminate()
+                process.join()
+        events.close()
+
+
 @pytest.fixture
 def guided(flow, tmp_path, monkeypatch):
     pin = "b" * 64
@@ -305,3 +493,36 @@ def test_prior_attempt_never_blindly_resends_from_saved_plan(guided, capsys):
     assert f.run("1", "review", saved=True) == 1
     assert "earlier attempt is unconfirmed" in capsys.readouterr().err
     assert f.export.exists() and f.posted == [AGENT]
+
+
+@pytest.mark.parametrize("first", ["file", "wizard"])
+def test_saved_plan_and_file_share_the_original_attempt(guided, first, tmp_path):
+    f = guided
+    f.manager()
+    _lose_registration(f)
+    if first == "wizard":
+        assert f.run("1", "review", "yes", saved=True) == 1
+        assert f.review.exists()
+        assert _file(f, f.export) == 1
+    else:
+        source = tmp_path / "agent.json"
+        source.write_text(json.dumps(AGENT))
+        assert _file(f, source) == 1
+        assert f.run("1", "review", saved=True) == 1
+    assert f.posted == [AGENT]
+    f.remote.update(**AGENT, rev=1)
+    assert f.run("1", "review", saved=True) == 0
+    assert _file(f, f.export) == 0
+    assert f.posted == [AGENT]
+
+
+def test_pre_014_saved_plan_attempt_blocks_file_even_after_payload_changes(guided, tmp_path):
+    f = guided
+    f.manager()
+    assert f.run("1", "save", saved=True) == 0
+    claim = guide.companion(tmp_path / "core.plan", NAME, "register-started.json")
+    guide.private_write(claim, {"agent_id": NAME, "registration_sha256": "b" * 64})
+    assert _file(f, f.export) == 1
+    f.export.write_text(json.dumps({**AGENT, "stage": "another"}))
+    assert _file(f, f.export) == 1
+    assert not f.posted

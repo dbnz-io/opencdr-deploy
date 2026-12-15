@@ -98,7 +98,7 @@ def test_saved_failed_attempt_offers_a_separate_plan_without_overwriting_evidenc
             ("New environment name", "prod"),
             ("New environment name", "pilot"),
             ("Allow AWS checks", "yes"),
-            ("Confirm this exact action", "/exit"),
+            ("Choose an action", "/exit"),
         ]
     )
 
