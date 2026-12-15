@@ -28,6 +28,7 @@ from . import guided_wizard as wizard
 from . import stackset_deploy as deploy
 from . import stackset_recovery as recovery
 from .fleet_api import FleetManagerError
+from .stackset_read import StackSetReadError
 from .stackset_recovery import CHANGED, path
 
 require = guide.require
@@ -394,7 +395,7 @@ def _run(row, recheck, dry_run):
         with lock(child.plan) if not dry_run else nullcontext():
             recheck()
             return partial_core_empty.run(child, config, native, recheck, dry_run)
-    current = deploy.observe(native)
+    current = flow.observe_for_removal(native, dry_run=dry_run)
     agent = flow.Recovery(child, config, child.approved_member_profiles, current)
     with lock(child.plan) if not dry_run else nullcontext():
         recheck()
@@ -468,6 +469,13 @@ def run(row, recheck, *, dry_run):
     wizard.heading("Check failed Core accounts · read-only")
     try:
         return _run(row, recheck, dry_run)
+    except StackSetReadError as error:
+        if not guide.matches(r"rollout-[0-9a-f]{12}", row.name):
+            raise
+        raise FleetManagerError(
+            f"{error}\n  Check again without making AWS changes\n"
+            f"    ocdr remove core --name {row.name} --aws --dry-run"
+        ) from None
     except (BotoCoreError, ClientError, *_READ_ERRORS) as error:
         raise FleetManagerError(_KEEP) from error
 

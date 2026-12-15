@@ -114,7 +114,7 @@ def run(child, config, native, recheck, dry_run):
             "operation_id": prior["original_operation_id"],
         }
     else:
-        observed = deploy.observe(native)
+        observed = flow.observe_for_removal(native, dry_run=dry_run)
     agent = flow.Recovery(
         child, config, child.approved_member_profiles, observed, archive_reset=True
     )

@@ -4,6 +4,7 @@ The old plan and failed call are immutable. A separate approval covers only the
 original failed accounts, exact package, storage identities and reattachment.
 """
 
+import sys
 from argparse import Namespace
 from base64 import b64encode
 from datetime import UTC, datetime, timedelta
@@ -14,7 +15,7 @@ from . import core_recovery_import as restore
 from . import guided_install as guide
 from . import guided_runtime_access as access
 from . import guided_wizard as wizard
-from . import recovery_reader, recovery_storage, stackset_rejoin
+from . import recovery_reader, recovery_storage, stackset_read, stackset_rejoin
 from . import stackset_deploy as deploy
 from . import stackset_recovery as recovery
 from .detection_activation import template_body
@@ -22,6 +23,19 @@ from .fleet_api import FleetManagerError
 from .stackset_activation import MemberRuntime, caller_identity, require
 from .stackset_recovery import CHANGED, path
 from .stackset_upgrade import principal
+
+
+def observe_for_removal(native, *, dry_run):
+    """Offer one new sign-in only for the opening read, before any removal steps."""
+    try:
+        return deploy.observe(native)
+    except stackset_read.StackSetReadError as error:
+        if dry_run or not error.login or not sys.stdin.isatty() or not sys.stdout.isatty():
+            raise
+        if not wizard._login_sso(*error.login, "the original StackSet operation"):
+            raise
+    # Recreate the client and verify its identity against the original pinned plan.
+    return deploy.observe(native)
 
 
 def eligible(child, plan, current):
@@ -190,22 +204,27 @@ class Recovery:
             CHANGED,
         )
         self.sizes = {"runtime": len(zip_bytes), "template": len(template_bytes)}
-        self.admin = deploy.client_session(self.native.profile, scope, None)
+        with stackset_read.checking(self.native.profile, scope, "sts:GetCallerIdentity"):
+            self.admin = deploy.client_session(self.native.profile, scope, None)
         self.cfn = self.admin.client("cloudformation", config=deploy.CONFIG)
-        self.sessions = {
-            a: deploy.client_session(p, scope | {"account_id": a}, None) for a, p in members.items()
-        }
+        self.sessions = {}
+        for account, profile in members.items():
+            member = scope | {"account_id": account}
+            with stackset_read.checking(profile, member, "sts:GetCallerIdentity"):
+                self.sessions[account] = deploy.client_session(profile, member, None)
         self.identities = self._principals()
 
     def _principals(self):
-        return {
-            a: principal(caller_identity(session, a, self.region))
-            for a, session in self.sessions.items()
-        } | {
-            "administrator": principal(
+        identities = {}
+        for account, session in self.sessions.items():
+            member = self.scope | {"account_id": account}
+            with stackset_read.checking(self.members[account], member, "sts:GetCallerIdentity"):
+                identities[account] = principal(caller_identity(session, account, self.region))
+        with stackset_read.checking(self.native.profile, self.scope, "sts:GetCallerIdentity"):
+            identities["administrator"] = principal(
                 caller_identity(self.admin, self.scope["account_id"], self.region)
             )
-        }
+        return identities
 
     def _live(self):
         require(
@@ -228,8 +247,14 @@ class Recovery:
                 == {"profile": p, "account_id": a, "plan_sha256": self.child.plan_sha256},
                 CHANGED,
             )
+        fleet = self.config.get("fleet")
+        if fleet:
+            with stackset_read.checking(fleet["profile"], fleet, "Fleet Manager verification"):
+                roles = guide.fleet_verified(self.child, self.config)
+        else:
+            roles = guide.fleet_verified(self.child, self.config)
         require(
-            guide.fleet_verified(self.child, self.config) == self.record["fleet_core_read_roles"],
+            roles == self.record["fleet_core_read_roles"],
             "The original Fleet Manager binding changed.",
         )
         options = {"archive_reset": True} if getattr(self, "archive_reset", False) else {}

@@ -13,6 +13,7 @@ from pathlib import Path
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
+from . import stackset_read
 from .artifacts import load_release, sha256
 from .deployment_template import digest, materialize
 from .fleet_api import FleetManagerError
@@ -1268,8 +1269,9 @@ def observe(args, session=None, *, include_auto_deploy=False):
     """Report the original reviewed AWS operation and its per-target results."""
     reviewed = read_plan(args.plan, args.plan_sha256)
     scope = reviewed["scope"]
-    try:
+    with stackset_read.checking(args.profile, scope, "sts:GetCallerIdentity"):
         session = client_session(args.profile, scope, session)
+    with stackset_read.checking(args.profile, scope, "cloudformation:DescribeStackSet"):
         cfn = session.client("cloudformation", config=CONFIG)
         current = describe_set(cfn, scope, observe_auto_deploy=include_auto_deploy)
         require(current is not None, "The reviewed StackSet operation is not yet available")
@@ -1283,8 +1285,10 @@ def observe(args, session=None, *, include_auto_deploy=False):
             ),
             "The StackSet is not bound to the reviewed scope",
         )
+    with stackset_read.checking(args.profile, scope, "cloudformation:DescribeStackSetOperation"):
         status = operation_state(cfn, scope, current, reviewed, observing=True)
         require(status is not None, "The original AWS operation is not yet available")
+    with stackset_read.checking(args.profile, scope, "cloudformation:ListStackSetOperationResults"):
         rows = pages(
             cfn.list_stack_set_operation_results,
             "Summaries",
@@ -1292,10 +1296,6 @@ def observe(args, session=None, *, include_auto_deploy=False):
             OperationId=reviewed["plan_id"],
             MaxResults=100,
         )
-    except (BotoCoreError, ClientError):
-        raise FleetManagerError(
-            "AWS could not verify results for the original reviewed operation"
-        ) from None
     targets, failed_reads = {}, set()
     for row in rows:
         account, state = row.get("Account"), row.get("Status")

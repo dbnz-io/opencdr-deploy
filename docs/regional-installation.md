@@ -323,6 +323,13 @@ table contents or applying changes. Unverified ownership stops cleanup.
 For a compatible regional plan, `ocdr install core --resume-rollout REFERENCE`
 opens that plan even when another setup was saved more recently.
 
+If the first check in interactive removal detects an expired SSO sign-in,
+the installer offers to open AWS sign-in. With your approval it verifies
+the identity again and repeats the read once. Signing in never approves
+removal. A dry run prints the login command for the saved profile or SSO
+session when available. Use the same rollout reference to check again.
+If AWS denies access, review the account, profile and operation in the error.
+
 ### Archive bucket name conflicts
 
 Older Core templates reused names across Regions. New guided StackSet
