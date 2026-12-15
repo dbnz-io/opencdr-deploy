@@ -100,6 +100,7 @@ def _delegation(args, config):
 
 class _StackSetStopped(guide.FleetManagerError):
     def __init__(self, current):
+        self.current = current
         self.targets = current["targets"]
         super().__init__(f"Core StackSet {current['state']}. Check the account results below.")
 
@@ -329,6 +330,59 @@ def _table(plan):
             }
 
 
+def _inspect_rollout(child, config, cohort, current, data, rows):
+    """Keep read-only diagnostics separate from deployment and activation evidence."""
+    if not current.get("operation_id") or not current.get("stack_set_arn"):
+        return
+    from . import guided_failed_rollout
+
+    region = cohort["region"]
+    wizard.print_wrapped("Checking current ZIP access and member stacks (read-only)…")
+    try:
+        report = guided_failed_rollout.inspect(child, config, cohort["members"], current)
+    except regional.REGIONAL_FAILURES:
+        report = None
+    if not report or report.get("operation_id") != current["operation_id"]:
+        wizard.print_wrapped(f"{region} · Read-only rollout inspection unavailable.", color="33")
+        return
+    data.setdefault("recovery", {})[region] = {k: v for k, v in report.items() if k != "members"}
+    for row in rows:
+        row["recovery"] = report["members"].get(row["account_id"], {})
+
+
+def _rollout_summary(region, report):
+    operation = terminal_ui.clean(report["operation_id"])
+    wizard.print_wrapped(f"{region} · Original StackSet operation {operation}", color="36")
+    if report["legacy_review"]:
+        wizard.print_wrapped("The original approval cannot grant new ZIP permissions.")
+    if report["zip_access"] == "missing":
+        wizard.print_wrapped(
+            "Could not match a ZIP read grant. Ask the bucket owner to review s3:GetObject for the "
+            "affected StackSets execution roles on the exact Core runtime ZIP.",
+            color="33",
+        )
+    elif report["zip_access"] == "candidate":
+        wizard.print_wrapped("Possible ZIP read grant found. Effective access remains unverified.")
+    else:
+        wizard.print_wrapped("ZIP read access could not be checked.")
+
+
+def _member_recovery(detail):
+    instance = terminal_ui.clean(detail.get("instance", "unknown"))
+    stack = terminal_ui.clean(detail.get("stack", "unknown"))
+    wizard.print_wrapped(f"Current instance · {instance} · Stack · {stack}", indent="    ")
+    counts = [detail.get(k) for k in ("retained_tables", "retained_buckets", "fixed_names")]
+    if all(type(n) is int and n >= 0 for n in counts):
+        tables, buckets, fixed = counts
+        wizard.print_wrapped(
+            f"CloudFormation retention history · {tables} tables · {buckets} buckets · "
+            f"{fixed} fixed names. Current existence and contents are unverified.",
+            indent="    ",
+        )
+    elif (instance, stack) != ("CURRENT", "CREATE_COMPLETE"):
+        wizard.print_wrapped("Retained resources unverified.", indent="    ")
+
+
 def _summary(data):
     ready = data["setup"] == "complete"
     title = {
@@ -342,20 +396,22 @@ def _summary(data):
         f"Verified Core detection feeds · {active} of {len(data['targets'])} planned",
         color="32" if ready else "33",
     )
+    for region, report in data.get("recovery", {}).items():
+        _rollout_summary(region, report)
     for row in data["targets"]:
         wizard.print_wrapped(f"{row['account_id']} · {row['region']}", color="36")
         if "stackset_result" in row:
             wizard.print_wrapped(
-                f"StackSet instance · {row['stackset_result']} · Feed activation blocked",
+                f"Original StackSet instance · {row['stackset_result']} · Feed activation blocked",
                 indent="    ",
             )
+            if "recovery" in row:
+                _member_recovery(row["recovery"])
             if row.get("failure") == "s3-get-object-denied":
-                wizard.print_wrapped(
-                    "S3 denied GetObject. Check this account's StackSets execution role "
-                    "and the bucket policy for the Core runtime ZIP.",
-                    indent="    ",
-                    color="33",
-                )
+                denial = "S3 denied GetObject during the original deployment."
+                if "recovery" not in row:
+                    denial += " Check the StackSets execution role and Core ZIP bucket policy."
+                wizard.print_wrapped(denial, indent="    ", color="33")
             continue
         wizard.print_wrapped(
             f"Deployment {row['deployment']} · Detection feed {row['detection']}", indent="    "
@@ -380,8 +436,9 @@ def _summary(data):
     wizard.print_wrapped(f"Private installation plan saved at {terminal_ui.clean(data['plan'])}")
     if any("stackset_result" in row for row in data["targets"]):
         wizard.print_wrapped(
-            "Keep this plan. Review the failed or stopped StackSet and any retained resources "
-            "before recovery. Resuming checks the original operation and cannot retry it.",
+            "Feed activation requires every member in the region to succeed. Resume checks "
+            "the original operation without retrying it. Keep this plan and successful members. "
+            "Review retained resources and name conflicts before any retry or cleanup.",
             color="33",
         )
     elif not ready and (
@@ -427,6 +484,7 @@ def run(args, plan):
                         row["stackset_result"] = item.get("state", "unknown")
                         if item.get("failure") == "s3-get-object-denied":
                             row["failure"] = item["failure"]
+                    _inspect_rollout(child, config, cohort, error.current, data, rows)
                 _issue(region, error)
                 data["setup"] = "partial"
                 continue

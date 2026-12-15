@@ -347,6 +347,94 @@ def test_failed_stackset_shows_members_without_retry_or_activation(
     assert "StackSet instance · succeeded" in output
     assert "S3 denied GetObject" in output and "retained resources" in output
     assert "Run ocdr install core" not in output
+    assert "Checking current ZIP access" not in output
+
+
+@pytest.mark.parametrize("access", ["missing", "candidate", "unknown", None, "error", "stale"])
+def test_failed_rollout_inspection_preserves_original_result_on_resume(
+    approved, monkeypatch, tmp_path, capsys, access
+):
+    from test_guided_install import MEMBER_ACCOUNT, organization
+
+    from opencdr_deploy import guided_failed_rollout
+
+    failed, other = "222233334444", "444455556666"
+    members = {MEMBER_ACCOUNT: "healthy", failed: "first", other: "second"}
+    config = organization(tmp_path)
+    config["organization"]["target_account_ids"] = sorted(members)
+    cohort = {"config": config, "region": REGION, "members": members}
+    plan = {"cohorts": [cohort], "forwarding": [], "excluded": []}
+    current = {
+        "operation_id": "a" * 32,
+        "stack_set_arn": "private-stack-set",
+        "state": "stopped" if access == "unknown" else "failed",
+        "targets": [
+            {"account_id": MEMBER_ACCOUNT, "state": "succeeded"},
+            {"account_id": failed, "state": "failed", "failure": "s3-get-object-denied"},
+            {"account_id": other, "state": "failed", "failure": "s3-get-object-denied"},
+        ],
+    }
+    report = {
+        "operation_id": "b" * 32 if access == "stale" else current["operation_id"],
+        "legacy_review": access == "missing",
+        "zip_access": access,
+        "members": {
+            MEMBER_ACCOUNT: {"instance": "CURRENT", "stack": "CREATE_COMPLETE"},
+            failed: {
+                "instance": "OUTDATED",
+                "stack": "DELETE_COMPLETE",
+                "retained_tables": 14,
+                "retained_buckets": 4,
+                "fixed_names": 16,
+            },
+        },
+    }
+    inspect = Mock(return_value=report if access else None)
+    if access == "error":
+        inspect.side_effect = FleetManagerError("private AWS failure detail")
+    monkeypatch.setattr(guided_failed_rollout, "inspect", inspect)
+    monkeypatch.setattr(regional, "checked_cohort", lambda *_: (approved, config))
+    parts = {"core": current, "fleet": {"deployment_verified": True}}
+    monkeypatch.setattr(guide, "status", lambda *_: {"parts": parts})
+    monkeypatch.setattr(wizard, "infrastructure_step", disallow_session)
+    monkeypatch.setattr(wizard, "installation_step", disallow_session)
+    monkeypatch.setattr(execution, "_member", disallow_session)
+
+    for _ in range(2):
+        summary = execution.run(approved, plan)
+        inspect.assert_called_once_with(approved, config, members, current)
+        inspect.reset_mock()
+        assert summary["setup"] == "partial"
+        rows = summary["targets"]
+        assert [row["stackset_result"] for row in rows] == ["succeeded", "failed", "failed"]
+        assert all(row["deployment"] == row["detection"] == "unverified" for row in rows)
+        output = " ".join(capsys.readouterr().out.split())
+        assert "private-stack-set" not in output and "private AWS failure detail" not in output
+        assert "Checking current ZIP access and member stacks (read-only)…" in output
+        assert "S3 denied GetObject" in output and "Feed activation blocked" in output
+        assert "Keep this plan and successful members" in output
+        assert "Run ocdr install core" not in output
+        if access in (None, "error", "stale"):
+            assert "Read-only rollout inspection unavailable" in output
+            assert "recovery" not in summary and all("recovery" not in row for row in rows)
+            continue
+        assert summary["recovery"] == {REGION: {k: v for k, v in report.items() if k != "members"}}
+        assert [row["recovery"] for row in rows] == [
+            report["members"][MEMBER_ACCOUNT],
+            report["members"][failed],
+            {},
+        ]
+        assert current["operation_id"] in output
+        assert "Current instance · CURRENT · Stack · CREATE_COMPLETE" in output
+        assert "Current instance · OUTDATED · Stack · DELETE_COMPLETE" in output
+        assert "14 tables · 4 buckets · 16 fixed names" in output
+        assert "Current existence and contents are unverified" in output
+        assert output.count("Retained resources unverified") == 1 and "0 tables" not in output
+        assert ("Could not match a ZIP read grant" in output) == (access == "missing")
+        assert ("Ask the bucket owner" in output) == (access == "missing")
+        assert ("cannot grant new ZIP permissions" in output) == (access == "missing")
+        assert ("Effective access remains unverified" in output) == (access == "candidate")
+        assert ("ZIP read access could not be checked" in output) == (access == "unknown")
 
 
 def test_guided_organization_continues_other_members_and_separates_collection(

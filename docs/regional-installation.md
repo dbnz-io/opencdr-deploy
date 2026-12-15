@@ -279,6 +279,24 @@ owner to reconcile the change set and stack events before preparing another
 review. Previously approved plans gain no new permissions. A failed StackSet
 with retained resources needs separate recovery.
 
+### When a StackSet partially succeeds
+
+Keep the saved plan and the successful member stacks. On resume the installer
+checks the original operation and, where the original review and AWS identity
+still match, displays the current ZIP policy check, each instance and stack
+status, and CloudFormation's retention history. This check is read-only.
+The count of retained resources comes from `DELETE_SKIPPED` events. Verify
+that those names still belong to this installation before planning recovery.
+A missing count means the inventory is unverified.
+
+A historical S3 denial can appear alongside a grant added later. Changing
+permissions alone cannot restart the failed operation. Before attempting a
+new deployment, review access to the exact ZIP for the affected execution
+roles and check each retained table and bucket for name conflicts. Keep
+existing data until ownership and recovery are settled. The installer
+requires a verified deployment for every selected member before activating
+feeds. It cannot accept an unrelated manual retry as the original receipt.
+
 ### Deployment steps
 
 Core releases that include read-only CloudTrail management events can
