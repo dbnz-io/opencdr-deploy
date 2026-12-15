@@ -284,9 +284,9 @@ def test_offer_skip_without_discovery(console, monkeypatch):
 
 def test_combined_targets_only_installed_fleet(console, monkeypatch):
     registry, target, _, _ = console
-    target.row = SimpleNamespace(stack_id="stack-A")
+    target.row = SimpleNamespace(stack_id="stack-A", source="guided")
     other = SimpleNamespace(mode="fleet", row=SimpleNamespace(stack_id="stack-B"))
-    monkeypatch.setattr(n.targets, "discover", lambda _: [other, target])
+    monkeypatch.setattr(n.targets, "discover", lambda _, **kw: [other, target])
     parent = {"cohorts": [{"config": {"fleet": {"stack_id": "stack-A"}}}]}
     monkeypatch.setattr(regional_install, "open_parent", lambda _: (None, parent))
     monkeypatch.setattr(fleet_wizard, "plan_args", lambda _: None)
@@ -311,3 +311,25 @@ def test_server_error_envelopes(console, key, capsys, tmp_path):
     api.request = lambda *args: (409, {key: "notification_agent_unavailable", "message": SECRET})
     assert run("list") == 1
     assert "selected IAM agents" in clean(tmp_path, capsys)
+
+
+def test_fleet_created_by_first_child_binds_to_verified_handoff(console, monkeypatch):
+    from opencdr_deploy import fleet_installation
+
+    registry, target, _, _ = console
+    target.row = SimpleNamespace(stack_id="stack-A", source="guided")
+    other = SimpleNamespace(mode="fleet", row=SimpleNamespace(stack_id="stack-B", source="guided"))
+    monkeypatch.setattr(n.targets, "discover", lambda _, **kw: [other, target])
+    parent = {"cohorts": [{"config": {"fleet": {"region": "us-east-2"}}}]}
+    monkeypatch.setattr(regional_install, "open_parent", lambda _: (None, parent))
+    monkeypatch.setattr(fleet_wizard, "plan_args", lambda _: None)
+
+    def original(plan, actual, first, *, create):
+        assert actual is parent and first is parent["cohorts"][0] and create is False
+        return "first", first["config"]
+
+    monkeypatch.setattr(regional_install, "receipt_for", original)
+    monkeypatch.setattr(
+        fleet_installation, "read_local", lambda child, config: {"fleet": {"stack_id": "stack-A"}}
+    )
+    assert n._installed(registry, {}, fleet=False) == [target]

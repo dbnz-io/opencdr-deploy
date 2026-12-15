@@ -378,3 +378,27 @@ def test_agents_never_offer_partial_or_ambiguous_results(bad):
     api = SimpleNamespace(agents=lambda: {"items": [{"agent": AGENT}, {"agent": bad}]})
     with pytest.raises(FleetManagerError):
         notifications.agents(api)
+
+
+def test_last_step_does_not_lose_receipt_to_named_alias(tmp_path):
+    from opencdr_deploy.notifications import _installed
+
+    path = registry(tmp_path, core={"alias": CORE})
+    activated(tmp_path, regional=True)
+    parent = tmp_path / "review.json"
+    summary = {
+        "plan": str(parent),
+        "plan_sha256": notifications.installation_inventory._read(parent)[1],
+        "targets": [
+            {
+                "account_id": ACCOUNT,
+                "region": REGION,
+                "detection": "active",
+                "deployment": "verified",
+            }
+        ],
+    }
+    assert notifications.discover(path)[0].name == "alias"
+    (selected,) = _installed(path, summary, fleet=False)
+    assert selected.row.parent_path == parent and selected.row.source == "guided"
+    assert selected in notifications.discover(path, name=selected.name)

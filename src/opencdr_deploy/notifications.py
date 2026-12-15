@@ -599,16 +599,28 @@ def _installed(registry, summary, *, fleet):
         fleet_targets = [row["config"].get("fleet") for row in parent["cohorts"]]
         mode = "fleet" if any(fleet_targets) else "core"
         if mode == "fleet":
-            stack_ids = {t["stack_id"] for t in fleet_targets if t}
             require(
-                all(fleet_targets) and len(stack_ids) == 1,
+                all(t and t == fleet_targets[0] for t in fleet_targets),
                 "Choose one Fleet with ocdr notifications setup.",
             )
-    choices = targets.discover(registry)
+            if fleet_targets[0].get("stack_id"):
+                stack_ids = {fleet_targets[0]["stack_id"]}
+            else:
+                # Combined plans create Fleet in the first regional child. The
+                # original parent cannot contain its future physical stack ID.
+                receipt = regional_install.receipt_for(
+                    plan, parent, parent["cohorts"][0], create=False
+                )
+                require(receipt, "Check the original Fleet installation receipt.")
+                child, config = receipt
+                saved = fleet_installation.read_local(child, config)
+                stack_ids = {saved["fleet"]["stack_id"]}
+    choices = targets.discover(registry, for_install=True)
     if mode == "fleet":
-        return [
+        matches = [
             t for t in choices if t.mode == mode and t.row.stack_id and t.row.stack_id in stack_ids
         ]
+        return [t for t in matches if t.row.source != "registry"] or matches
     deployed = {
         (row["account_id"], row["region"])
         for row in summary["targets"]

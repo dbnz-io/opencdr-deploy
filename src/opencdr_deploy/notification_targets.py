@@ -196,7 +196,9 @@ def _candidate(path, data, row):
     return None
 
 
-def discover(registry_path: Path, *, name: str | None = None) -> list[Target]:
+def discover(
+    registry_path: Path, *, name: str | None = None, for_install: bool = False
+) -> list[Target]:
     """Enumerate local evidence only. Never query AWS or use a workspace observer."""
     path = Path(registry_path).expanduser().absolute()
     path = path.parent.resolve() / path.name
@@ -211,6 +213,7 @@ def discover(registry_path: Path, *, name: str | None = None) -> list[Target]:
 
     rows = installation_commands._visible(path, data)
     results = {}
+    installations = []
     names = set()
     for row in sorted(rows, key=lambda item: item.source != "registry"):
         if name is not None and row.name != name:
@@ -228,7 +231,10 @@ def discover(registry_path: Path, *, name: str | None = None) -> list[Target]:
                 "Saved endpoints disagree. Review ocdr list -a and specify one exact --name."
             )
         results.setdefault(key, target)
-    return list(results.values())
+        installations.append(target)
+    # A saved alias without a stack ID must never hide the exact installation
+    # receipt in the last step. The ordinary picker still lists one row per scope.
+    return installations if for_install else list(results.values())
 
 
 def agents(api: FleetAPI) -> dict[str, str]:
