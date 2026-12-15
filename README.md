@@ -79,6 +79,11 @@ and Esc or `/back` to go back during setup. Type `/exit` to pause.
 `NO_COLOR=1` turns off colors. Type `/stage` at a Region prompt to
 change the default environment name, `prod`.
 
+Review steps display **Type exactly:** followed by the required confirmation on
+its own indented line in bold cyan. Explanations and the `details` / Enter
+options stay separate. The label and spacing remain when color is disabled;
+only the requested confirmation approves the action.
+
 The installer checks the selected AWS profiles and discovers the account IDs,
 Regions and eligible Organization targets. It checks for a verified package
 before setting up deployment storage. With an approved signed catalogue or

@@ -191,6 +191,13 @@ def print_wrapped(text, *, indent="  ", continuation=None, color=None):
     print(_style(wrapped, color) if color else wrapped)
 
 
+def confirmation_instructions(phrase, *, details, cancel):
+    """Separate required input from explanations and optional review/cancel actions."""
+    print_wrapped("Type exactly:", color="1")
+    print_wrapped(phrase, indent="    ", color="1;36")
+    print_wrapped(f"Type details to {details}. Press Enter to {cancel}.")
+
+
 def print_choices(labels):
     digits = len(str(len(labels)))
     for index, label in enumerate(labels, 1):
@@ -1722,9 +1729,11 @@ def confirm(path, pin, action, *, digest=None, show_review=True, native_path=Non
     print_wrapped(action, color="1;36")
     if show_review:
         guided_review.summarize(document, native)
-    print_wrapped("Type details for the full review. Press Enter to pause without approving.")
     while True:
-        reply = ask("Confirm this exact action? Type yes", "no").casefold()
+        confirmation_instructions(
+            "yes", details="inspect the full review", cancel="pause without approving"
+        )
+        reply = ask("Confirm this exact action", "no").casefold()
         if reply == "details":
             print_wrapped(f"Review SHA-256 · {pin}")
             display(document)

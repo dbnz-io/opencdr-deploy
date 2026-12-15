@@ -291,6 +291,8 @@ def test_confirmed_aws_removal_requires_exact_event_and_retained_storage(setup):
     env = setup
     out = env.invoke(*env.command, "--aws", replies=["details", env.phrase])
     assert "WorkerA" in out and "retained" in out
+    assert "Type exactly: " + env.phrase in out
+    assert "Type details to inspect every resource. Press Enter to cancel." in out
     env.cfn.delete_stack.assert_called_once()
     env.cfn.describe_stack_events.assert_called_with(StackName=env.stack_id)
     env.ddb.delete_table.assert_not_called()
@@ -304,12 +306,14 @@ def test_confirmed_aws_removal_requires_exact_event_and_retained_storage(setup):
     assert env.plan.exists()
 
 
-@pytest.mark.parametrize("fault", ["phrase", "account", "stack", "protection", "template"])
+@pytest.mark.parametrize("fault", ["phrase", "empty", "account", "stack", "protection", "template"])
 def test_unapproved_or_unverified_stack_cannot_pause_workers_or_disappear(setup, fault):
     env = setup
     replies = []
     if fault == "phrase":
         replies = [env.phrase.replace(ACCOUNT, OTHER)]
+    elif fault == "empty":
+        replies = [""]
     elif fault == "account":
         env.sts.get_caller_identity.return_value["Account"] = OTHER
     elif fault == "stack":

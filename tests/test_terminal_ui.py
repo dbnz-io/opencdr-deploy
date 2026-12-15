@@ -100,6 +100,28 @@ def test_terminal_override_and_color(monkeypatch):
     assert not terminal_ui.interactive()
 
 
+@pytest.mark.parametrize("mode", ["color", "no-color", "simple", "dumb", "redirected"])
+def test_confirmation_instructions_stay_distinct_without_color(monkeypatch, capsys, mode):
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: mode != "redirected")
+    monkeypatch.setenv("TERM", "dumb" if mode == "dumb" else "xterm")
+    monkeypatch.setenv("COLUMNS", "80")
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.delenv("OCDR_SIMPLE_TERMINAL", raising=False)
+    if mode == "no-color":
+        monkeypatch.setenv("NO_COLOR", "1")
+    if mode == "simple":
+        monkeypatch.setenv("OCDR_SIMPLE_TERMINAL", "1")
+    phrase = "uninstall 096560879047 us-east-2 prod fleet"
+    wizard.confirmation_instructions(phrase, details="inspect every resource", cancel="cancel")
+    output = capsys.readouterr().out
+    if mode == "color":
+        assert f"\033[1;36m    {phrase}\033[0m" in output
+    else:
+        assert "\033[" not in output
+        assert output.splitlines()[:2] == ["  Type exactly:", f"    {phrase}"]
+    assert "Type details to inspect every resource. Press Enter to cancel." in output
+
+
 def test_trust_summary_and_native_review_pinned_on_both_sides(tmp_path, monkeypatch, capsys):
     guide = wizard.guide
     native = guide.private_write(

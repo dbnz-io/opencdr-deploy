@@ -310,11 +310,10 @@ def _summarize(plan):
 
 def _approve(row, plan):
     phrase = f"uninstall {row.account_id} {row.region} {row.stage} {row.part}"
-    wizard.print_wrapped("Type details to inspect every resource. Press Enter to cancel.")
     while True:
-        reply = wizard.ask(
-            f"Confirm dependencies are disconnected and work is drained. Type {phrase}"
-        )
+        wizard.print_wrapped("Confirm dependencies are disconnected and work is drained.")
+        wizard.confirmation_instructions(phrase, details="inspect every resource", cancel="cancel")
+        reply = wizard.ask("Confirmation")
         if reply != "details":
             return reply == phrase
         for item in plan["resources"]:
