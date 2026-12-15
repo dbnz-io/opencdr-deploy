@@ -101,8 +101,8 @@ def test_registry_is_redacted_and_legacy_missing_scope_is_unknown(tmp_path, caps
         "admin profile",
         "fleet-owner",
         "unknown",
-        "configured",
-        "stack observed",
+        "Configured",
+        "Stack observed",
         "Current AWS state",
     ):
         assert word in output.out
@@ -320,6 +320,8 @@ def test_stackset_without_member_profile_never_inherits_admin(tmp_path, monkeypa
     (row,) = inventory(tmp_path / "registry.json")
     assert row.account_id == MEMBER_ACCOUNT
     assert row.profile is None and row.stack_id is None
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    monkeypatch.setenv("NO_COLOR", "1")
     print_list([row])
     output = capsys.readouterr().out
     assert "member" not in output and "unknown" in output
@@ -356,11 +358,14 @@ def test_guided_and_adopted_references_retain_distinct_profiles(tmp_path, monkey
     rows = inventory(registry)
     assert {r.profile: r.path for r in rows} == {"observer": registry, "core": plan}
     assert all(r.stack_id == stack for r in rows)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    monkeypatch.setenv("NO_COLOR", "1")
     print_list(rows)
     output = capsys.readouterr().out.splitlines()
     assert all(len(line) <= 80 for line in output)
     assert any(all(s in line for s in ("observer", ACCOUNT, REGION)) for line in output)
-    assert any(all(s in line for s in ("Ref", rows[1].name, "apply attempted")) for line in output)
+    assert any(rows[1].name in line for line in output)
+    assert any("Unverified" in line for line in output)
 
 
 def test_old_core_reference_cannot_conflict_with_reinstalled_fleet(tmp_path):

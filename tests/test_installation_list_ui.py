@@ -47,47 +47,46 @@ def render(monkeypatch, capsys):
     return show
 
 
-def test_counts_only_installation_records_and_separates_retained_storage(render):
+def test_one_header_one_line_per_record_with_full_names_and_no_panels(render):
     other = replace(CORE, name="core-east", region="us-east-1")
     text = render(DATA, CORE, FLEET, other)
-    assert "Current AWS state has not been checked" in text
+    header, data, core, fleet, second, note = text.splitlines()
+    assert " ".join(header.split()) == "TYPE AWS ACCOUNT REGION AWS PROFILE STAGE LOCAL STATUS NAME"
+    assert "Current AWS state not checked" in note
     assert "hidden-plan-path" not in text and "\x1b" not in text
-    fleet, other_groups = text.split("OpenCDR Core  ·  2 records")
-    assert "Fleet Manager  ·  1 record" in fleet
-    assert FLEET.name in fleet and DATA.name not in fleet
-    assert "Fleet details saved" in fleet and "us-east-2" not in fleet
-    core, data = other_groups.split("Retained data  ·  1 record")
-    assert CORE.name in core and other.name in core and "Activation recorded" in core
-    assert DATA.name in data and "Fleet data only" in data and "us-east-2" in data
-    assert "Excluded from installation counts" in data
-    for group in (fleet, core, data):
-        assert all(label in group for label in ("AWS account", "Region", "AWS profile", "Stage"))
-        assert FLEET.account_id in group and FLEET.profile in group
-        assert max(map(len, group.splitlines())) <= 80
+    assert "─" not in text and "ocdr remove" not in text
+    assert fleet.startswith("Fleet ") and "Handoff saved" in fleet
+    assert data.startswith("Data ") and "Fleet data only" in data
+    assert core.startswith("Core ") and "Activated" in core
+    for record, line in ((DATA, data), (CORE, core), (FLEET, fleet), (other, second)):
+        for value in (record.account_id, record.region, record.profile, record.stage, record.name):
+            assert value in line
+        assert line.index(record.name) == header.index("NAME")
 
 
-def test_retained_only_explains_why_there_are_no_installations(render):
+def test_retained_data_never_looks_like_an_installed_fleet(render):
     text = render(DATA)
-    assert "No installation records" in text and "Fleet Manager" not in text
-    assert "Storage kept after Fleet removal" in text and DATA.name in text
+    assert "Fleet Manager" not in text and DATA.name in text
+    assert text.splitlines()[1].split()[0] == "Data"
 
 
 def test_empty_list_has_no_phantom_sections(render):
     text = render()
     assert "No matching local records" in text
-    assert "AWS profile" not in text and "Retained data" not in text
+    assert "AWS PROFILE" not in text and "Retained data" not in text
 
 
 def test_filtered_core_view_does_not_infer_a_fleet_count_or_live_status(render):
     text = render(replace(CORE, status="apply attempted; unverified", profile=None))
-    assert "OpenCDR Core  ·  1 record" in text and "Fleet" not in text
-    assert "Unverified" in text and "unknown" in text and "StackSet" in text
-    assert "apply attempted" in text and "ready" not in text.lower()
+    assert "Core" in text and "Fleet" not in text
+    assert "Unverified" in text and "unknown" in text and "ready" not in text.lower()
 
 
 @pytest.mark.parametrize("columns", [32, 40, 72])
 def test_narrow_layout_preserves_long_identifiers_and_strips_controls(render, monkeypatch, columns):
     monkeypatch.setenv("COLUMNS", str(columns))
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setenv("NO_COLOR", "1")
     long_profile = "operations-" + "a" * 100
     unsafe = replace(FLEET, profile=long_profile, stage="prod\x1b[2J\n\x07")
     text = render(unsafe, DATA)
@@ -103,10 +102,11 @@ def test_color_hierarchy_respects_no_color(render, monkeypatch):
     monkeypatch.setenv("TERM", "xterm-256color")
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
     colored = render(FLEET, DATA)
-    assert "\x1b[1;36mFleet Manager" in colored and "\x1b[2mRetained data" in colored
+    assert "\x1b[1;36mTYPE" in colored and "\x1b[2mCurrent AWS state" in colored
     monkeypatch.setenv("NO_COLOR", "1")
     plain = render(FLEET, DATA)
     assert "\x1b" not in plain and FLEET.name in plain and DATA.name in plain
+    assert max(map(len, plain.splitlines())) <= 80
 
 
 def test_core_sso_inventory_shows_the_role_without_resolving_credentials(render):

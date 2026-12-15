@@ -460,117 +460,78 @@ def inventory(registry_path: Path, *, include=None) -> list[Installation]:
 
 
 _EVIDENCE = {
-    "handoff recorded": "Fleet details saved",
-    "configured": "Locally configured",
-    "stack observed": "AWS stack observed",
-    "adopted": "Imported stack",
-    "deployment receipt": "Deployment recorded",
-    "activation recorded": "Activation recorded",
-    "existing reference": "Existing Fleet",
+    "handoff recorded": "Handoff saved",
+    "configured": "Configured",
+    "stack observed": "Stack observed",
+    "adopted": "Imported",
+    "deployment receipt": "Deployed",
+    "activation recorded": "Activated",
+    "existing reference": "Referenced",
     "retained data": "Fleet data only",
-    "conflicting stack IDs": "Stack ID conflict",
+    "conflicting stack IDs": "ID conflict",
     _ATTEMPT: "Unverified",
 }
 
 
 def _list_row(record):
+    kind = {"retained": "Data", "partial": "Rollout"}.get(record.source, record.part.title())
+    status = record.status if record.source == "partial" else _EVIDENCE[record.status]
     return tuple(
         terminal_ui.clean(value)
         for value in (
+            kind,
             record.account_id or "unknown",
             record.region,
             sso_access.display_profile(record.profile) or "unknown",
             record.stage,
-            _EVIDENCE[record.status],
+            status,
+            record.name,
         )
     )
 
 
-def _list_text(text, width, *, color="2", indent="  "):
-    line = textwrap.fill(
-        text, width, initial_indent=indent, subsequent_indent=indent, break_on_hyphens=False
-    )
-    print(terminal_ui.style(line, color))
-
-
-def _list_reference(record, width):
-    name = terminal_ui.clean(record.name)
-    source = {
-        "registry": "Saved name",
-        "guided": "Guided install",
-        "stackset": "StackSet",
-        "reused": "Reused Fleet",
-        "retained": "",
-    }[record.source]
-    detail = "  ·  " + source if source else ""
-    if record.status == _ATTEMPT:
-        detail += "  ·  apply attempted"
-    # On narrow screens give the reference its own line to keep it copyable.
-    if len(name) + 8 > width:
-        _list_text("Ref" + detail, width)
-        _list_text(name, width)
-    else:
-        _list_text(f"Ref {name}{detail}", width, indent="    ")
-
-
-def _list_section(title, records, width, *, retained=False):
-    count = len(records)
-    label = f"{title}  ·  {count} {'record' if count == 1 else 'records'}"
-    rule = "─" * max(0, width - len(label) - 4)
-    print()
-    heading = terminal_ui.style(label, "2" if retained else "1;36")
-    print("  " + heading + (terminal_ui.style("  " + rule, "2") if rule else ""))
-    if retained:
-        _list_text("Storage kept after Fleet removal. Excluded from installation counts.", width)
-        print()
-
-    labels = ("AWS account", "Region", "AWS profile", "Stage", "Local evidence")
+def print_list(records, *, hidden=(), kind=None):
+    """One table for local evidence. Preserve full names even in a narrow terminal."""
+    labels = ("TYPE", "AWS ACCOUNT", "REGION", "AWS PROFILE", "STAGE", "LOCAL STATUS", "NAME")
     rows = [_list_row(record) for record in records]
-    widths = [max(map(len, col)) for col in zip(labels, *rows, strict=True)]
-    compact = sum(widths) + 2 * len(widths) > width
+    widths = [max(map(len, column)) for column in zip(labels, *rows, strict=True)]
+    # Pipes get one unabridged line per entry regardless of the parent terminal.
+    width = max(30, shutil.get_terminal_size().columns) if sys.stdout.isatty() else None
 
-    def line(fields):
-        cells = (field.ljust(size) for field, size in zip(fields, widths, strict=True))
-        return "  " + "  ".join(cells).rstrip()
+    def fits(sizes, padding):
+        return width is None or sum(sizes) + padding * (len(sizes) - 1) <= width
 
-    if not compact:
-        print(terminal_ui.style(line(labels), "2"))
-    for i, (record, row) in enumerate(zip(records, rows, strict=True)):
-        warning = record.status in {_ATTEMPT, "conflicting stack IDs"}
-        color = "2" if retained else "33" if warning else "1"
-        if compact:
-            if i:
-                print()
-            for key, value in zip(labels, row, strict=True):
-                prefix = f"  {key:<14}  "
-                if len(prefix) + len(value) <= width:
-                    print(terminal_ui.style(prefix, "2") + terminal_ui.style(value, color))
-                else:
-                    _list_text(key, width)
-                    _list_text(value, width, color=color, indent="    ")
-        else:
-            print(terminal_ui.style(line(row), color))
-        _list_reference(record, width)
+    # Tighten column spacing before moving names to a second line.
+    sizes = widths if fits(widths, 1) else widths[:-1]
+    separator = "  " if fits(sizes, 2) else " "
 
+    def line(values):
+        cells = (v.ljust(size) for v, size in zip(values, sizes, strict=True))
+        return separator.join(cells).rstrip()
 
-def print_list(records):
-    """Separate installation records from storage kept after a Fleet removal."""
-    width = max(30, min(110, shutil.get_terminal_size().columns))
-    print(terminal_ui.style("\n  OpenCDR  ·  Local inventory", "1"))
-    _list_text("Current AWS state has not been checked.", width)
-    if not records:
-        print()
-        _list_text("No matching local records found.", width, color="1")
-        return
+    def wrap(text):
+        return textwrap.fill(text, width, break_on_hyphens=False) if width else text
 
-    groups = defaultdict(list)
-    for row in records:
-        groups["retained" if row.source == "retained" else row.part].append(row)
-    if not groups["fleet"] and not groups["core"]:
-        print("\n  No installation records.")
-    for part, title in (("fleet", "Fleet Manager"), ("core", "OpenCDR Core")):
-        if groups[part]:
-            _list_section(title, groups[part], width)
-    if groups["retained"]:
-        _list_section("Retained data", groups["retained"], width, retained=True)
-    print()
+    if not rows:
+        print(wrap("No matching installations." if hidden else "No matching local records found."))
+    elif sizes == widths:
+        print(terminal_ui.style(line(labels), "1;36"))
+        for row in rows:
+            print(line(row))
+    elif fits(sizes, 1):
+        print(terminal_ui.style(line(labels[:-1]), "1;36"))
+        for row in rows:
+            print(line(row[:-1]))
+            print(terminal_ui.style(wrap("  " + row[-1]), "2"))
+    else:
+        for row in rows:
+            print(terminal_ui.style(wrap(f"{row[0]}  {row[-1]}"), "1;36"))
+            print(wrap(f"{row[1]}  {row[2]}  {row[4]}"))
+            print(wrap(f"Profile  {row[3]}"))
+            print(wrap(f"Status   {row[5]}"))
+
+    note = "Current AWS state not checked."
+    if hidden:
+        command = f"ocdr list {kind} -a" if kind else "ocdr list -a"
+        note += f"  {command} shows {' and '.join(hidden)}."
+    print(terminal_ui.style(wrap(note), "2"))

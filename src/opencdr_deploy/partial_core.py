@@ -101,7 +101,7 @@ def resume(registry, reference):
     wizard.terminal()
     require(
         guide.matches(r"rollout-[0-9a-f]{12}", reference),
-        "Use a rollout reference from ocdr list core.",
+        "Use a rollout reference from ocdr list core -a.",
     )
     with Draft.open(registry):
         found = {
@@ -112,7 +112,7 @@ def resume(registry, reference):
             and r.plan_sha256
             and "rollout-" + r.plan_sha256[:12] == reference
         }
-        require(len(found) == 1, "Choose one unambiguous rollout reference from ocdr list core.")
+        require(len(found) == 1, "Choose one unambiguous rollout reference from ocdr list core -a.")
         row = next(iter(found.values()))
         try:
             parent = _source(row, resume=True)
@@ -127,8 +127,12 @@ def resume(registry, reference):
 
 def candidates(registry):
     """List one read-only review per incomplete plan, even after local archival."""
+    return candidates_from(installation_inventory.inventory(registry))
+
+
+def candidates_from(members):
     found = {}
-    for row in installation_inventory.inventory(registry):
+    for row in members:
         if (
             row.source != "stackset"
             or not row.parent_path
@@ -149,7 +153,7 @@ def candidates(registry):
                 source="partial",
                 status="Unfinished StackSet · check AWS to identify failed accounts",
             )
-        except (FleetManagerError, *_READ_ERRORS):
+        except (FleetManagerError, RecursionError, OverflowError, *_READ_ERRORS):
             continue
     return list(found.values())
 
@@ -474,7 +478,7 @@ def run(row, recheck, *, dry_run):
             raise
         raise FleetManagerError(
             f"{error}\n  Check again without making AWS changes\n"
-            f"    ocdr remove core --name {row.name} --aws --dry-run"
+            f"    ocdr remove core --name {row.name} --dry-run"
         ) from None
     except (BotoCoreError, ClientError, *_READ_ERRORS) as error:
         raise FleetManagerError(_KEEP) from error

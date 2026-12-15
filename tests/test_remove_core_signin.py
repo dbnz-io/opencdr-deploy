@@ -18,7 +18,7 @@ PROFILE = "opencdr-prod"
 PRIVATE = "sensitive-provider-detail"
 PIN = "0123456789abcdef" * 4
 REF = "rollout-" + PIN[:12]
-ARGS = ["remove", "core", "--name", REF, "--aws"]
+ARGS = ["remove", "core", "--name", REF]
 RECHECK = "ocdr " + " ".join([*ARGS, "--dry-run"])
 
 
@@ -76,7 +76,7 @@ def invoke(tmp_path, monkeypatch, capsys):
             aws.cfn.describe_stack_set.side_effect = error
         else:
             aws.sts.get_caller_identity.side_effect = error
-        result = cli.main(ARGS + (["--dry-run"] if dry_run else []))
+        result = cli.main(ARGS + (["--dry-run"] if dry_run else ["--aws"]))
         out, err = capsys.readouterr()
         assert result == 1 and (out + err).count("ERROR:") == 1, (out, err)
         assert PRIVATE not in out + err

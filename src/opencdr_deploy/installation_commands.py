@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 from . import cli, retained_fleet, sso_access
@@ -17,14 +18,32 @@ ARCHIVED = "archived_installations"
 
 def configure(commands):
     listing = commands.add_parser(
-        "list", help="list local Fleet and Core records without AWS calls"
+        "list",
+        help="list local Fleet and Core records without AWS calls",
+        description="List local installations and rollouts that need review. No AWS calls.",
+        epilog="To resume a rollout, use ocdr install core --resume-rollout NAME.",
     )
-    listing.add_argument("kind", choices=("fleet", "core", "all"), nargs="?", default="all")
+    listing.add_argument(
+        "kind",
+        choices=("fleet", "core", "all"),
+        nargs="?",
+        help="filter by service, or use all to include history",
+    )
+    listing.add_argument(
+        "-a",
+        "--all",
+        action="store_true",
+        dest="show_all",
+        help="include retained Fleet data and cleared Core rollouts",
+    )
     remove = commands.add_parser(
-        "remove", help="remove one record locally or review an AWS uninstall"
+        "remove",
+        help="remove one record locally or review an AWS uninstall",
+        description="Select a record and choose local removal or AWS review in the terminal. "
+        "Use --name NAME --dry-run to check a rollout in AWS. Deletion requires confirmation.",
     )
     remove.add_argument("kind", choices=("fleet", "core"))
-    remove.add_argument("--name", help="exact name or reference shown by ocdr list")
+    remove.add_argument("--name", help="exact name or reference shown by ocdr list -a")
     scope = remove.add_mutually_exclusive_group()
     scope.add_argument("--local", action="store_true", help="only remove the selected local record")
     scope.add_argument(
@@ -38,7 +57,8 @@ def configure(commands):
     remove.add_argument(
         "--dry-run",
         action="store_true",
-        help="inspect without writes (choose --local or --aws and --name outside a terminal)",
+        help="inspect without writes. Outside a terminal use --name and select --local or "
+        "--aws. A Core rollout name needs no scope flag.",
     )
 
 
@@ -82,7 +102,9 @@ def _summary(row):
 def _select(records, name):
     if name:
         matches = [r for r in records if r.name == name]
-        guide.require(len(matches) == 1, "Choose one unambiguous name or reference from ocdr list.")
+        guide.require(
+            len(matches) == 1, "Choose one unambiguous name or reference from ocdr list -a."
+        )
         return matches[0]
     # Selection is distinct from approval, even when only one row exists.
     choices = {str(i): _summary(row) for i, row in enumerate(records, 1)}
@@ -167,6 +189,70 @@ def _removal_mode(args, path, row):
     return wizard.choose("What should be removed?", choices)
 
 
+def _listed(records, path, kind, show_all):
+    """Use complete rollout evidence without reviving archived installations."""
+    hidden = []
+    if not show_all and any(r.source == "retained" for r in records):
+        hidden.append("retained data")
+        records = [r for r in records if r.source != "retained"]
+    if kind != "fleet":
+        from . import partial_core, rollout_inventory
+
+        members = inventory.inventory(path)
+        visible = set(records)
+        for attempt in partial_core.candidates_from(members):
+            state = rollout_inventory.describe(attempt)
+            group = [r for r in members if _belongs_to(r, attempt)]
+            records = [r for r in records if not _belongs_to(r, attempt)]
+            if state.cleared and not show_all and "rollout history" not in hidden:
+                hidden.append("rollout history")
+            for member in group:
+                if not show_all and (member not in visible or member.account_id in state.cleared):
+                    continue
+                if member.account_id in state.preserved:
+                    status = "Stack kept"
+                elif member.account_id in state.cleared:
+                    status = "Cleared"
+                else:
+                    status = state.status
+                records.append(replace(member, source="partial", name=attempt.name, status=status))
+            if not state.cleared and not show_all and visible.isdisjoint(group):
+                # Keep a recovery reference even if all member records were archived.
+                records.append(replace(attempt, status=state.status))
+    inventory.print_list(records, hidden=hidden, kind=kind)
+
+
+def _belongs_to(row, attempt):
+    return (
+        row.source == "stackset"
+        and row.status == inventory._ATTEMPT
+        and not row.stack_id
+        and row.path == attempt.path
+        and row.plan_sha256 == attempt.plan_sha256
+    )
+
+
+def _removal_records(records, path, name):
+    from . import partial_core, rollout_inventory
+
+    attempts = partial_core.candidates(path)
+    if name:
+        return attempts + records
+    pending = []
+    for attempt in attempts:
+        state = rollout_inventory.describe(attempt)
+        if state.status == "Needs review":
+            pending.append(attempt)
+        else:
+            # Neither recorded cleanup nor a subsequent reinstall is a new removal.
+            records = [
+                r
+                for r in records
+                if not (_belongs_to(r, attempt) and r.account_id in state.cleared)
+            ]
+    return pending + records
+
+
 def run(args, path):
     guide.require(not args.deployment, "Use the name or reference from ocdr list.")
     guide.require(
@@ -176,23 +262,9 @@ def run(args, path):
     if path.exists():
         inventory._read(path, registry=True)
     data = cli.load_registry(path)
-    records = [row for row in _visible(path, data) if args.kind == "all" or row.part == args.kind]
+    records = [r for r in _visible(path, data) if args.kind in (None, "all", r.part)]
     if args.command == "list":
-        inventory.print_list(records)
-        if args.kind in {"core", "all"}:
-            from . import partial_core
-
-            for attempt in partial_core.candidates(path):
-                wizard.print_wrapped(
-                    f"Unfinished rollout · {attempt.region} · {attempt.stage} · {attempt.name}",
-                    color="1;36",
-                )
-                wizard.print_wrapped(
-                    f"ocdr remove core --name {attempt.name} --aws --dry-run", indent="    "
-                )
-                wizard.print_wrapped(
-                    f"ocdr install core --resume-rollout {attempt.name}", indent="    "
-                )
+        _listed(records, path, args.kind, args.show_all or args.kind == "all")
         return 0
     guide.require(
         not args.delete_data or (args.aws and args.kind == "fleet"),
@@ -201,17 +273,18 @@ def run(args, path):
     if args.kind == "core" and not args.local:
         from . import partial_core
 
-        # Archiving local entries cannot establish deletion in AWS. Offer
-        # an explicit read-only rollout check without reviving those entries.
-        records = partial_core.candidates(path) + records
+        records = _removal_records(records, path, args.name)
     if not records:
         print(f"No local {args.kind.title()} records found. Nothing changed.")
         return 1 if args.name else 0
-    if not (args.name and args.dry_run and (args.local or args.aws)):
+    # Infer the read-only scope from an exact, unique rollout record, never a name prefix.
+    named = [r for r in records if r.name == args.name]
+    rollout = len(named) == 1 and named[0].source == "partial"
+    if not (args.name and args.dry_run and (args.local or args.aws or rollout)):
         guide.require(
             sys.stdin.isatty() and sys.stdout.isatty(),
             "Use a terminal to select and confirm one removal. For a read-only review, "
-            "supply --name with --dry-run and either --local or --aws.",
+            "supply --name with --dry-run. Add --local or --aws for individual installations.",
         )
     try:
         wizard.heading(f"Remove {args.kind.title()}")
@@ -219,8 +292,18 @@ def run(args, path):
         if row is None:
             return 0
         wizard.print_wrapped(_summary(row), color="1;36")
-        wizard.print_wrapped(f"Local evidence · {row.status}")
         if row.source == "partial":
+            from . import rollout_inventory
+
+            state = rollout_inventory.describe(row)
+            if state.status != "Needs review" and not args.dry_run:
+                result = "Failed accounts cleared" if state.cleared else state.status
+                wizard.print_wrapped(
+                    f"Local record · {result}. Continue with "
+                    f"ocdr install core --resume-rollout {row.name}"
+                )
+                return 0
+            wizard.print_wrapped(f"Local evidence · {state.status}")
 
             def verify_plan():
                 guide.require(
@@ -230,6 +313,7 @@ def run(args, path):
                 )
 
             return partial_core.run(row, verify_plan, dry_run=args.dry_run)
+        wizard.print_wrapped(f"Local evidence · {row.status}")
         mode = _removal_mode(args, path, row)
         if mode == "cancel":
             return 0

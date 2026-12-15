@@ -315,13 +315,22 @@ physical IDs recorded at rollback separately from verified live resources.
 Use the exact reference from the list in place of `REFERENCE`.
 
 ```sh
-ocdr remove core --name REFERENCE --aws --dry-run
+ocdr remove core --name REFERENCE --dry-run
 ```
 
-This checks the original rollout and storage metadata without scanning
+A rollout has one review path, so the `--aws` flag is optional for that
+reference. This checks the original rollout and storage metadata without scanning
 table contents or applying changes. Unverified ownership stops cleanup.
 For a compatible regional plan, `ocdr install core --resume-rollout REFERENCE`
 opens that plan even when another setup was saved more recently.
+
+After the failed accounts are cleared, use `ocdr list core -a` to find
+the original rollout name. Each row shows one account. **Cleared** means
+that the installer recorded cleanup for that account. **Stack kept** means
+the original stack was outside that cleanup. Both describe the recorded
+operation. Check AWS separately for current health. If you want to
+reinstall the cleared members, resume that same rollout. You don't need
+to run removal again.
 
 If the first check in interactive removal detects an expired SSO sign-in,
 the installer offers to open AWS sign-in. With your approval it verifies
@@ -585,12 +594,22 @@ connection review. `ocdr remove fleet` leaves this separate stack in place.
 
 ## Remove one installation
 
-Run `ocdr list all`, `ocdr list fleet` or `ocdr list core` to inspect local
-registry entries and guided installer records. Entries include the profile
-used, AWS account, Region, stage and a local reference. Check the evidence
-label before assuming deployment completed. **Retained data** lists storage
-kept after Fleet removal separately. It does not count toward the Fleet Manager
-total. Listing records makes no AWS calls.
+Run `ocdr list` for a compact table of local installations and rollouts
+that need review. Filter it with `ocdr list fleet` or `ocdr list core`.
+Each row shows the AWS account, Region, profile, stage, local status and
+name. Listing makes no AWS calls.
+
+Use `ocdr list -a` or `ocdr list all` to include retained Fleet storage and
+Core rollout history. You can also add `-a` to either filter. A **Data**
+row represents storage left after Fleet removal. It may still incur costs.
+A **Rollout** name identifies the whole operation across its member rows.
+Use the interactive picker to forget a single local member record.
+
+You can run `ocdr remove core` or `ocdr remove fleet` without flags in a
+terminal. Use `--aws` to go straight to AWS review or `--local` to forget a
+record. A noninteractive dry run for an individual installation requires
+`--name` and one of those two flags. A unique rollout name needs only
+`--name` and `--dry-run`.
 
 - `ocdr remove fleet` and `ocdr remove core` let you choose one record.
   Add `--dry-run` to inspect the selection without applying changes.
@@ -608,7 +627,7 @@ The Fleet AWS choices have different consequences.
 
 - **Keep Fleet tables and data buckets** removes the application stack and
   leaves its storage. This is the default for `--aws`. The retained entry
-  appears in `ocdr list fleet` after a confirmed uninstall.
+  appears in `ocdr list fleet -a` after a confirmed uninstall.
 - **Permanently delete** checks the stack first and requires a second exact
   phrase for storage after stack removal. It erases the verified Fleet
   DynamoDB tables, data buckets, object versions, delete markers and unfinished
@@ -616,7 +635,7 @@ The Fleet AWS choices have different consequences.
   Previously retained data needs only the storage confirmation.
 - Preview the full scope without writes using
   `ocdr remove fleet --name REFERENCE --aws --delete-data --dry-run`.
-  Use the reference from `ocdr list fleet`. A read-only check cannot prove
+  Use the reference from `ocdr list fleet -a`. A read-only check cannot prove
   that the profile can perform every delete operation.
 
 Keep private receipts and leave external writers stopped throughout removal.
@@ -624,10 +643,10 @@ AWS history must confirm the original stack and storage identities. In
 particular, the original S3 creation event must still be available within
 the 90-day CloudTrail lookup window. If evidence is missing or storage is
 protected, the CLI stops. Removal across resources is not atomic. After an
-interruption, use `ocdr list fleet` to find the current retained reference
+interruption, use `ocdr list fleet -a` to find the current retained reference
 and reopen that data review. Confirmed absences are checked again on resume.
 
-For a read-only AWS review, use
+For a read-only AWS review of one Core installation, use
 `ocdr remove core --name REFERENCE --aws --dry-run`. Before confirming a
 real uninstall, stop incoming work, disable dependent registrations,
 disconnect integrations and back up data. The installer checks resource

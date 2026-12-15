@@ -159,7 +159,9 @@ def fleet(setup, monkeypatch):
 def archive(env):
     env.invoke(*env.command, "--aws", replies=[env.phrase])
     env.pins.assert_not_called()
-    rows = env.invoke("list", "fleet")
+    concise = env.invoke("list", "fleet")
+    assert "retained data" in concise and env.reference not in concise
+    rows = env.invoke("list", "fleet", "-a")
     assert "Fleet data only" in rows and env.reference in rows and env.ref not in rows
     assert env.cfn.delete_stack.call_count == 1 and env.effects == []
 
@@ -215,7 +217,7 @@ def test_second_confirmation_can_stop_at_retained_data(fleet, reply):
         reply = env.erase.replace(env.reference, env.ref)
     env.invoke(*env.command, *PURGE, replies=[env.phrase, reply], expected=1)
     assert env.journal("done").exists() and not env.journal("purge").exists()
-    assert env.reference in env.invoke("list", "fleet") and not env.effects
+    assert env.reference in env.invoke("list", "fleet", "-a") and not env.effects
     env.cfn.delete_stack.assert_called_once()
 
 
@@ -261,7 +263,7 @@ def test_lost_ack_after_effect_resumes_from_absence_without_replay(fleet, after)
     env.placeholder = env.failed_review
     env.invoke(*env.saved, *PURGE, replies=[env.erase], expected=1)
     assert env.effects[-1] == after and not env.journal(f"purge-{after}.done").exists()
-    assert env.reference in env.invoke("list", "fleet") and not env.journal("purged").exists()
+    assert env.reference in env.invoke("list", "fleet", "-a") and not env.journal("purged").exists()
     before = list(env.effects)
     env.invoke(*env.saved, *PURGE, "--dry-run", tty=False)
     assert env.effects == before and not env.journal(f"purge-{after}.done").exists()
@@ -317,7 +319,7 @@ def test_pin_drift_between_stack_and_data_reviews_keeps_data(fleet):
 
     env.pins.side_effect = replaced
     env.invoke(*env.command, *PURGE, replies=[env.phrase], expected=1)
-    assert env.reference in env.invoke("list") and not env.effects
+    assert env.reference in env.invoke("list", "all") and not env.effects
     assert not env.journal("purge").exists()
 
 
@@ -347,7 +349,7 @@ def test_uncertain_stack_delete_must_reconcile_before_reviewing_data(fleet):
     env.invoke(*env.command, *PURGE, expected=1)
     assert not env.effects and not env.journal("purge").exists()
     env.invoke(*env.command, "--aws")
-    assert env.reference in env.invoke("list", "fleet")
+    assert env.reference in env.invoke("list", "fleet", "-a")
     env.invoke(*env.saved, *PURGE, replies=[env.erase])
     completed(env)
 
