@@ -281,21 +281,61 @@ with retained resources needs separate recovery.
 
 ### When a StackSet partially succeeds
 
-Keep the saved plan and the successful member stacks. On resume the installer
-checks the original operation and, where the original review and AWS identity
-still match, displays the current ZIP policy check, each instance and stack
-status, and CloudFormation's retention history. This check is read-only.
-The count of retained resources comes from `DELETE_SKIPPED` events. Verify
-that those names still belong to this installation before planning recovery.
-A missing count means the inventory is unverified.
+Run `ocdr install core` and resume the saved plan. Keep the original private
+files, including the regional plan and every companion file. Leave the
+successful members and the retained storage in place.
 
-A historical S3 denial can appear alongside a grant added later. Changing
-permissions alone cannot restart the failed operation. Before attempting a
-new deployment, review access to the exact ZIP for the affected execution
-roles and check each retained table and bucket for name conflicts. Keep
-existing data until ownership and recovery are settled. The installer
-requires a verified deployment for every selected member before activating
-feeds. It cannot accept an unrelated manual retry as the original receipt.
+Guided recovery supports the pinned Core 1.3.1 release on `prod`, one Region,
+review-first Organization enrollment, no forwarding or exclusions, and up to
+10 failed member accounts. It checks for a failed initial StackSet CREATE
+where every failure was an S3 GetObject denial for the Core ZIP, the failed
+stacks have rolled back to DELETE_COMPLETE, and the administrator's artifact
+bucket is outside the failed accounts. Other failures need separate review.
+
+**Check ownership first.** The installer reads the original operation, live
+StackSet membership, member identities and CloudFormation retention history.
+It requires all 14 tables and four buckets in each failed account, including
+the two buckets with generated names. It checks the account, Region, physical
+IDs, current table IDs and AWS CloudFormation stack ID, stack name and logical
+ID tags. If a resource is missing, ambiguous or inaccessible, stop and
+reconcile the original stack history and resource metadata with the AWS
+administrator. Do not recreate tags, delete storage or start a new plan to
+bypass this check. A resource name or a DELETE_SKIPPED event alone cannot
+prove ownership.
+
+**Review the changes.** Enter `details` for the exact review, `yes` to
+approve, or press Enter to pause. The approval lasts 24 hours. An eligible
+recovery keeps every account on `prod` and performs these steps.
+
+1. Verify both immutable deployment objects. If needed, update the managed
+   deployment bucket through CloudFormation to allow the affected StackSets
+   roles to read the exact ZIP. If a member recovery role also needs access,
+   the review shows its temporary read grant for the ZIP and template.
+   This second grant expires with the review. The expired statement remains
+   in the policy. The installer does not edit custom bucket policies.
+2. In each failed account, import the existing storage into a replacement
+   stack. Verify the physical IDs and drift. Review the runtime changes
+   automatically against the pinned template. Only additions and the
+   in-place ingestion notification change are permitted. This restores IAM
+   resources and can start event processing or incur charges.
+3. Detach only the failed StackSet entries with `RetainStacks=true`, import
+   the verified replacement stacks by ID and check every original target.
+   A separate receipt records the recovery. The original operation remains
+   failed. Detection backfill, activation, Fleet registration, collection
+   checks and detection package setup continue through their usual steps.
+
+The operator needs read access to the deployment history, IAM role metadata,
+storage metadata, notifications, policy, queue and drift checks. Restoring a
+member also requires permission to import resources, create and execute
+change sets and deploy the reviewed runtime under that member profile.
+The StackSet administrator needs permission to maintain the scoped artifact
+policy and detach and import the selected stack instances.
+
+If interrupted, resume the same plan. The installer checks recorded
+operations and stops on uncertain execution, expired approval, changed
+ownership, missing change-set IDs or unexpected changes. An AWS administrator
+must reconcile these cases with the original change sets and operation IDs
+before further changes. Recovery does not automatically undo partial work.
 
 ### Deployment steps
 

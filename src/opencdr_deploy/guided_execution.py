@@ -170,6 +170,15 @@ def _backfill(args, config, context):
             and observed["job_id"],
             "The retained event scan needs verification.",
         )
+        if guide.companion(args.plan, "core", "recovery-approved.json").exists():
+            live = guided_members.backfill(wizard.step_args(args, **member, apply=False), config)
+            guide.require(
+                live.get("retained_scan_verified") is True
+                and live.get("state") == "completed"
+                and live.get("job_id") == observed["job_id"]
+                and live.get("deployment") == observed.get("deployment"),
+                "Recheck the retained scan against the recovered physical stack.",
+            )
         return observed["job_id"]
 
     def inspect():
@@ -400,6 +409,14 @@ def _summary(data):
         _rollout_summary(region, report)
     for row in data["targets"]:
         wizard.print_wrapped(f"{row['account_id']} · {row['region']}", color="36")
+        if "recovery_region" in data and "original_result" in row:
+            message = (
+                "Original deployment succeeded · Excluded from recovery"
+                if row["original_result"] == "succeeded"
+                else "Original deployment failed · Recovery incomplete"
+            )
+            wizard.print_wrapped(message, indent="    ")
+            continue
         if "stackset_result" in row:
             wizard.print_wrapped(
                 f"Original StackSet instance · {row['stackset_result']} · Feed activation blocked",
@@ -428,13 +445,19 @@ def _summary(data):
         )
     for missed in data["excluded"]:
         wizard.print_wrapped(f"Excluded · {missed['account_id']} · {missed['region']}", color="33")
-    if any(
+    if "recovery_region" not in data and any(
         "stackset_result" not in row and row["collection"] not in {"not used", "verified"}
         for row in data["targets"]
     ):
         wizard.print_wrapped("Fleet detection collection still needs verification.", color="33")
     wizard.print_wrapped(f"Private installation plan saved at {terminal_ui.clean(data['plan'])}")
-    if any("stackset_result" in row for row in data["targets"]):
+    if "recovery_region" in data:
+        wizard.print_wrapped(
+            "Core recovery is incomplete. Keep your data and use ocdr install core to "
+            "resume this saved plan. Do not start over or delete retained resources.",
+            color="33",
+        )
+    elif any("stackset_result" in row for row in data["targets"]):
         wizard.print_wrapped(
             "Feed activation requires every member in the region to succeed. Resume checks "
             "the original operation without retrying it. Keep this plan and successful members. "
@@ -471,7 +494,24 @@ def run(args, plan):
             wizard.heading(f"Checking Core deployment · {region}")
             try:
                 child, config = regional.checked_cohort(args, plan, cohort)
-                _deploy(child, config)
+                try:
+                    _deploy(child, config)
+                except _StackSetStopped as stopped:
+                    from . import guided_recovery
+
+                    if not guided_recovery.eligible(child, plan, stopped.current):
+                        raise
+                    data["recovery_region"] = region
+                    outcomes = {item["account_id"]: item for item in stopped.targets}
+                    for row in rows:
+                        row["original_result"] = outcomes[row["account_id"]]["state"]
+                    guided_recovery.run(child, config, cohort["members"], stopped.current, _poll)
+                    verified = guide.status(child, config)["parts"]["core"]
+                    guide.require(
+                        verified.get("deployment_verified") and verified.get("recovery"),
+                        "Recheck the saved recovery before continuing detection setup.",
+                    )
+                    del data["recovery_region"]
                 if config["mode"] == "organization":
                     receipt = guide.companion(child.plan, "core", "stackset-receipt.json")
                     if not receipt.exists():

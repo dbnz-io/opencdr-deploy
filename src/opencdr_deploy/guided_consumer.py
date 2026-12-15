@@ -125,7 +125,13 @@ def _live_member(args, core, review, agent, fleet):
     guide.require(
         stack
         and stack.get("StackId") == stack_id
-        and stack.get("StackStatus") == "CREATE_COMPLETE"
+        and (
+            stack.get("StackStatus") == "CREATE_COMPLETE"
+            or stack.get("StackStatus") == "UPDATE_COMPLETE"
+            and getattr(member, "recovered_at", None)
+            and stack.get("LastUpdatedTime") is not None
+            and stack["LastUpdatedTime"].isoformat() == member.recovered_at
+        )
         and activation.digest(template) == snapshot["template_sha256"]
         and storage_bindings.current_binding(template) is None
         and len(roles) == 1

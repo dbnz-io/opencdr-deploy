@@ -99,10 +99,13 @@ def _guided_grant(resource, prefixes, organization):
 
 def is_guided_grant(statement, scope):
     """Recognize only our canonical grant, including for earlier releases or members."""
+    from . import recovery_reader
     from .stackset_deploy import MAX_ACCOUNTS
 
     if not isinstance(statement, dict):
         return False
+    if isinstance(statement.get("Resource"), list):
+        return recovery_reader.matches(statement, scope)
     principal, resource = statement.get("Principal"), statement.get("Resource")
     if not isinstance(principal, dict) or not isinstance(resource, str):
         return False
@@ -112,15 +115,26 @@ def is_guided_grant(statement, scope):
     accounts = [root.partition("::")[2].partition(":")[0] for root in roots]
     previous = scope | {"target_account_id": accounts}
     try:
-        arn, prefixes = _inputs(previous, {"runtime_key": resource.partition("/")[2]}, {})
-    except FleetManagerError:
+        artifact = {"runtime_key": resource.partition("/")[2]}
+        arn, prefixes = _inputs(previous, artifact, {})
+        if statement == _guided_grant(arn, prefixes, scope["organization_id"]):
+            return True
+        roles = _values(statement["Condition"]["ArnEquals"]["aws:PrincipalArn"])
+        if len(roles) != len(prefixes):
+            return False
+        return statement == runtime_reader_statement(
+            previous, artifact, execution_role=dict(zip(prefixes, roles, strict=True))
+        )
+    except (FleetManagerError, KeyError, TypeError):
         return False
-    return statement == _guided_grant(arn, prefixes, scope["organization_id"])
 
 
-def guided_runtime_policy(policy, scope, artifact):
-    """Extend the verified managed bucket policy for one greenfield rollout, offline."""
-    resource, missing = _inputs(scope, artifact, {})
+def guided_runtime_policy(policy, scope, artifact, *, execution_role=None):
+    """Extend a managed bucket policy for a new rollout or exact observed recovery roles."""
+    roles = {} if execution_role is None else execution_role
+    resource, missing = _inputs(scope, artifact, roles)
+    if execution_role is not None and roles.keys() != missing.keys():
+        raise FleetManagerError("Verify the exact execution role of each failed member.")
     proposed = deepcopy(policy)
     rows = proposed.get("Statement") if isinstance(proposed, dict) else None
     if not isinstance(rows, list) or not rows:
@@ -131,10 +145,21 @@ def guided_runtime_policy(policy, scope, artifact):
         if not is_guided_grant(row, scope):
             raise FleetManagerError("An unrecognized bucket grant needs bucket owner review.")
         if row["Resource"] == resource:
+            # A previous exact grant cannot cover a different or not-yet-known role.
+            exact = row["Condition"].get("ArnEquals")
             for root in row["Principal"]["AWS"]:
-                missing.pop(root.split(":")[4], None)
+                account = root.split(":")[4]
+                if not exact or roles.get(account) in exact["aws:PrincipalArn"]:
+                    missing.pop(account, None)
     if missing:
-        rows.append(_guided_grant(resource, missing, scope["organization_id"]))
+        if execution_role is None:
+            rows.append(_guided_grant(resource, missing, scope["organization_id"]))
+        else:
+            rows.append(
+                runtime_reader_statement(
+                    scope, artifact, execution_role={a: roles[a] for a in missing}
+                )
+            )
     if len(json.dumps(proposed, separators=(",", ":")).encode()) > 20 * 1024:
         raise FleetManagerError(
             "The proposed S3 bucket policy exceeds 20 KiB. Review existing grants with the owner."

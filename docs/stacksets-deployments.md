@@ -76,8 +76,10 @@ ocdr stacksets observe --plan core-stackset-plan.json \
 If the operation fails, keep the original plan and results. Inspect the failed
 members' CloudFormation events for the first failure and check resources
 marked `DELETE_SKIPPED`. A rollback can leave tables and buckets behind.
-Resuming observes the same operation. It cannot repair a failed deployment
-or turn another operation into a successful receipt for this plan.
+The low-level observe command keeps the original result. For an eligible
+guided installation, resume the saved plan with `ocdr install core` and
+review the [same-stage recovery steps](regional-installation.md#when-a-stackset-partially-succeeds).
+A separate recovery receipt links the failed operation and verified replacements.
 
 Observe each account and Region. A successful parent operation is not a
 substitute for its per-instance result. Before enrolling the next batch,

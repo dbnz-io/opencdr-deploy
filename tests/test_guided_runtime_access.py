@@ -422,3 +422,176 @@ def test_refused_execute_explains_permission_and_can_retry(aws):
     aws.cfn.execute_change_set.side_effect = aws.execute
     aws.ensure(intent)
     aws.cfn.create_change_set.assert_called_once()
+
+
+ROLE_NAME = "stacksets-exec-" + "ab" * 16
+
+
+def _recover(aws, failed, intent, recheck=lambda: None):
+    access.recovery_ensure(aws.outer, aws.native, "synthetic", failed, ROLE_NAME, intent, recheck)
+
+
+def test_recovery_uses_only_failed_members_and_a_fresh_review(aws):
+    aws.native["created_at"] = "2000-01-01T00:00:00Z"
+    aws.current = {"ExecutionRoleName": ROLE_NAME}
+    original = deepcopy(aws.native)
+    failed = [ADMIN, ACCOUNT]
+    before = deepcopy(aws.template)
+    intent = access.recovery_prepare(aws.native, "synthetic", failed, ROLE_NAME)
+    access.recovery_validate(aws.native, failed, ROLE_NAME, intent)
+    statement = intent["statement"]
+    assert statement["Principal"]["AWS"] == [f"arn:aws:iam::{ACCOUNT}:root"]
+    assert statement["Condition"]["ArnEquals"]["aws:PrincipalArn"] == [
+        f"arn:aws:iam::{ACCOUNT}:role/{ROLE_NAME}"
+    ]
+    assert "*" not in json.dumps(statement) and "?" not in json.dumps(statement)
+    aws.cfn.create_change_set.assert_not_called()
+    for step in ("prepare", "change", "execute"):
+        access.guide.private_write(
+            access.guide.companion(aws.outer.plan, "core", f"zip-{step}.json"), {"original": True}
+        )
+    check = Mock(return_value=None)
+    _recover(aws, failed, intent, check)
+    assert check.call_count >= 3
+    access._policy(before)["Statement"].append(statement)
+    assert aws.template == before
+    assert aws.native == original
+    assert access.recovery_prepare(aws.native, "synthetic", failed, ROLE_NAME) is None
+    _recover(aws, failed, intent)
+    _recover(aws, failed, None)
+    aws.cfn.create_change_set.assert_called_once()
+    aws.cfn.execute_change_set.assert_called_once()
+    aws.cfn.create_stack_instances.assert_not_called()
+    aws.s3.put_bucket_policy.assert_not_called()
+    # Retain the prior exact statement while adding another failed account.
+    extra = access.recovery_prepare(aws.native, "synthetic", aws.members, ROLE_NAME)
+    assert extra["statement"]["Principal"]["AWS"] == [f"arn:aws:iam::{aws.members[1]}:root"]
+    # A future StackSet may receive a different generated role even on this same ZIP.
+    aws.native["scope"]["target_account_id"] = [ACCOUNT]
+    assert "ArnLike" in aws.prepare()["statement"]["Condition"]
+
+
+def test_owner_only_no_policy_delta_or_bucket_write(aws):
+    assert access.recovery_prepare(aws.native, "synthetic", [ADMIN], ROLE_NAME) is None
+    _recover(aws, [ADMIN], None)
+    aws.cfn.describe_stacks.assert_not_called()
+    aws.cfn.create_change_set.assert_not_called()
+
+
+def test_recovery_existing_customer_policy_read_only_and_gap_never_auto_repaired(aws):
+    scope = aws.native["scope"]
+    scope["artifact_bucket"] = "customer-artifacts"
+    policy = access._render(aws.template, scope)
+    untouched = json.dumps(policy)
+    policy["Statement"].append(
+        {
+            "Effect": "Allow",
+            "Resource": f"arn:aws:s3:::customer-artifacts/{aws.native['artifact']['runtime_key']}",
+            "Action": "s3:GetObject",
+            "Principal": {"AWS": f"arn:aws:iam::{ACCOUNT}:role/{ROLE_NAME}"},
+        }
+    )
+    aws.s3.get_bucket_policy.return_value = {"Policy": json.dumps(policy)}
+    assert access.recovery_prepare(aws.native, "synthetic", [ACCOUNT], ROLE_NAME) is None
+    _recover(aws, [ACCOUNT], None)
+    aws.s3.get_bucket_policy.return_value = {"Policy": untouched}
+    with pytest.raises(FleetManagerError, match="s3:GetObject"):
+        _recover(aws, [ACCOUNT], None)
+    with pytest.raises(FleetManagerError, match="original OpenCDR"):
+        access.recovery_prepare(aws.native, "synthetic", [ACCOUNT], ROLE_NAME)
+    aws.cfn.describe_stacks.assert_not_called()
+    aws.cfn.create_change_set.assert_not_called()
+    aws.s3.put_bucket_policy.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "role",
+        "family",
+        "member",
+        "owner",
+        "resource",
+        "sha",
+        "unchanged",
+        "empty",
+        "duplicate",
+        "outside",
+    ],
+)
+def test_recovery_rejects_widening_before_review_or_dispatch(aws, invalid):
+    failed, role = [ACCOUNT], ROLE_NAME
+    intent = access.recovery_prepare(aws.native, "synthetic", failed, role)
+    if invalid == "role":
+        role = ROLE_NAME[:-1] + "c"
+    elif invalid == "family":
+        intent = aws.prepare()
+        failed = aws.members
+    elif invalid == "member":
+        intent = access.recovery_prepare(aws.native, "synthetic", aws.members, role)
+    elif invalid == "owner":
+        failed = [ADMIN]
+    elif invalid == "resource":
+        intent["statement"]["Resource"] += "*"
+    elif invalid == "sha":
+        intent["after_sha256"] = "bad"
+    elif invalid == "unchanged":
+        intent["after_sha256"] = intent["before_sha256"]
+    elif invalid == "empty":
+        failed = []
+    elif invalid == "duplicate":
+        failed *= 2
+    else:
+        failed.append("999999999999")
+    aws.sts.get_caller_identity.reset_mock()
+    with pytest.raises(FleetManagerError):
+        access.recovery_validate(aws.native, failed, role, intent)
+    with pytest.raises(FleetManagerError):
+        access.recovery_ensure(aws.outer, aws.native, "synthetic", failed, role, intent, Mock())
+    aws.sts.get_caller_identity.assert_not_called()
+    aws.cfn.create_change_set.assert_not_called()
+    aws.cfn.execute_change_set.assert_not_called()
+
+
+@pytest.mark.parametrize("stage", ["before-create", "before-execute", "readback"])
+def test_recovery_rechecks_the_failed_rollout_before_each_write_and_after_readback(aws, stage):
+    failed = aws.members
+    intent = access.recovery_prepare(aws.native, "synthetic", failed, ROLE_NAME)
+
+    def recheck():
+        if (
+            stage == "before-create"
+            or (stage == "before-execute" and aws.cfn.create_change_set.called)
+            or (stage == "readback" and aws.cfn.execute_change_set.called)
+        ):
+            raise FleetManagerError("Stale recovery")
+
+    with pytest.raises(FleetManagerError, match="Stale recovery"):
+        _recover(aws, failed, intent, recheck)
+    assert aws.cfn.create_change_set.call_count == int(stage != "before-create")
+    assert aws.cfn.execute_change_set.call_count == int(stage == "readback")
+
+
+@pytest.mark.parametrize("stage", ["create", "execute"])
+def test_recovery_lost_response_never_redispatches_or_adopts_another_review(aws, stage):
+    failed = aws.members
+    intent = access.recovery_prepare(aws.native, "synthetic", failed, ROLE_NAME)
+
+    def interrupt(**params):
+        (aws.create_change if stage == "create" else aws.execute)(**params)
+        raise KeyboardInterrupt
+
+    method = aws.cfn.create_change_set if stage == "create" else aws.cfn.execute_change_set
+    method.side_effect = interrupt
+    with pytest.raises(KeyboardInterrupt):
+        _recover(aws, failed, intent)
+    if stage == "create":
+        with pytest.raises(FleetManagerError, match="unidentified"):
+            _recover(aws, failed, intent)
+    else:
+        _recover(aws, failed, intent)
+        aws.outer.review_sha256 = "b" * 64
+        with pytest.raises(FleetManagerError):
+            _recover(aws, failed, intent)
+    aws.cfn.create_change_set.assert_called_once()
+    assert aws.cfn.execute_change_set.call_count == int(stage == "execute")

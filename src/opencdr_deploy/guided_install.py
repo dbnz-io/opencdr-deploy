@@ -977,6 +977,7 @@ def verify_member_evidence(member, account, stack_id, refs, target):
     receipt = read_receipt(refs["receipt"], refs["receipt_sha256"])
     require(
         all(receipt[key] == observed[key] for key in ("stack_set_arn", "operation_id", "targets"))
+        and receipt.get("recovery") == observed.get("recovery")
         and member_stack(account) == stack_id,
         "Stored member receipt differs from the observed AWS operation",
     )
@@ -1140,7 +1141,24 @@ def status(args, config):
             record = read_review(args, part, config)
             if record["kind"] == "stackset":
                 native = native_args(args, config, record)
-                observed = stackset_deploy.observe(native, include_auto_deploy=True)
+                recovery_receipt = companion(args.plan, part, "stackset-receipt.json")
+                if companion(args.plan, part, "recovery-approved.json").exists() and (
+                    recovery_receipt.exists()
+                ):
+                    from . import stackset_activation
+
+                    _, pin = read_pinned_json(recovery_receipt, private=True)
+                    restored = stackset_activation.verify_deployment(
+                        deployment_plan=native.plan,
+                        deployment_plan_sha256=native.plan_sha256,
+                        receipt=recovery_receipt,
+                        receipt_sha256=pin,
+                        admin_profile=native.profile,
+                    )
+                    require("recovery" in restored.receipt, "Missing the original recovery receipt")
+                    observed = restored.receipt
+                else:
+                    observed = stackset_deploy.observe(native, include_auto_deploy=True)
                 auto_deploy = observed.pop("stackset_auto_deploy", None)
                 auto_deploy_observed_at = observed.pop("stackset_auto_deploy_observed_at", None)
                 result.update({**observed, "targets": [dict(row) for row in observed["targets"]]})
@@ -1148,7 +1166,9 @@ def status(args, config):
                     (
                         native,
                         observed,
-                        stackset_member_reader(native, observed),
+                        restored.member_arn_for_status
+                        if "recovery" in observed
+                        else stackset_member_reader(native, observed),
                     )
                     if observed["deployment_verified"]
                     else None
@@ -1526,7 +1546,19 @@ def verified_member(args, config, record):
         receipt_sha256=args.stackset_receipt_sha256,
         admin_profile=core["profile"],
     )
-    return proof.member_arn(account, core["region"]), {
+    stack_id = proof.member_arn(account, core["region"])
+    if "recovery" in proof.receipt:
+        from . import stackset_recovery
+        from .detection_activation import template_body
+
+        member = own_session(core | {"account_id": account, "profile": args.profile})
+        cfn = member.client("cloudformation", config=stackset_deploy.CONFIG)
+        live = described_stack(cfn, stack_id)
+        require(live, "The original recovered member is unavailable.")
+        template = template_body(cfn, StackName=stack_id)
+        _, review = stackset_recovery.load_receipt(args.stackset_receipt, proof.receipt)
+        stackset_recovery.verify_runtime(member, live, template, proof, account, stack_id, review)
+    return stack_id, {
         "stackset_plan": native.plan,
         "stackset_plan_sha256": native.plan_sha256,
         "stackset_receipt": args.stackset_receipt,

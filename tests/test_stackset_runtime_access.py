@@ -235,3 +235,50 @@ def test_maximum_cohort_and_policy_size_limit():
     policy["Statement"][0]["Sid"] = "a" * (20 * 1024)
     with pytest.raises(FleetManagerError, match="20 KiB"):
         guided_runtime_policy(policy, scope, ARTIFACT)
+
+
+def test_recovery_retains_previous_exact_and_family_grants_without_assuming_old_role():
+    earlier = {FIRST: ROLE[:-32] + "1" * 32}
+    policy = guided_runtime_policy(_bootstrap(), SINGLE, ARTIFACT, execution_role=earlier)
+    exact = policy["Statement"][-1]
+    assert is_guided_grant(exact, SCOPE | {"target_account_id": [SECOND]})
+    assert guided_runtime_policy(policy, SINGLE, ARTIFACT, execution_role=earlier) == policy
+    fresh = guided_runtime_policy(policy, SINGLE, ARTIFACT)
+    assert fresh["Statement"][:-1] == policy["Statement"]
+    assert "ArnLike" in fresh["Statement"][-1]["Condition"]
+    family = guided_runtime_policy(policy, SCOPE | {"target_account_id": [SECOND]}, ARTIFACT)
+    observed = {a: ROLE.replace(FIRST, a) for a in (FIRST, SECOND)}
+    updated = guided_runtime_policy(family, SCOPE, ARTIFACT, execution_role=observed)
+    assert updated["Statement"][:-1] == family["Statement"]
+    assert updated["Statement"][-1] == runtime_reader_statement(
+        SINGLE, ARTIFACT, execution_role={FIRST: ROLE}
+    )
+    require_runtime_readers(updated, SCOPE, ARTIFACT, execution_role=observed)
+    assert guided_runtime_policy(updated, SCOPE, ARTIFACT, execution_role=observed) == updated
+
+
+def test_recovery_never_accepts_incomplete_or_widened_exact_grants():
+    for roles in ({}, {FIRST: ROLE}):
+        with pytest.raises(FleetManagerError):
+            guided_runtime_policy(_bootstrap(), SCOPE, ARTIFACT, execution_role=roles)
+    grant = runtime_reader_statement(SINGLE, ARTIFACT, execution_role={FIRST: ROLE})
+    conditions = grant["Condition"]
+    for invalid in (
+        grant | {"Principal": {"AWS": [f"arn:aws:iam::{OWNER}:root"]}},
+        grant | {"Action": "s3:*"},
+        grant | {"Resource": ZIP + "*"},
+        grant | {"Condition": conditions | {"Bool": {}}},
+        grant | {"Condition": conditions | {"ArnEquals": {"aws:PrincipalArn": [ROLE + "*"]}}},
+        grant
+        | {
+            "Condition": conditions
+            | {"ArnEquals": {"aws:PrincipalArn": [ROLE.replace(FIRST, SECOND)]}}
+        },
+        grant | {"Condition": conditions | {"ArnLike": {"aws:PrincipalArn": "*"}}},
+        grant | {"Condition": None},
+    ):
+        assert not is_guided_grant(invalid, SCOPE)
+        with pytest.raises(FleetManagerError, match="unrecognized"):
+            guided_runtime_policy(
+                {"Statement": [invalid]}, SINGLE, ARTIFACT, execution_role={FIRST: ROLE}
+            )

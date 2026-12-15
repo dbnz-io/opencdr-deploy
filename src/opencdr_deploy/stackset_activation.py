@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -46,6 +47,11 @@ def read_receipt(path, pin):
         receipt = json.loads(raw, object_pairs_hook=deploy.unique_fields)
     except (ValueError, RecursionError):
         raise FleetManagerError("Invalid StackSet observation receipt") from None
+    if isinstance(receipt, dict) and "recovery" in receipt:
+        from . import stackset_recovery
+
+        stackset_recovery.load_receipt(path, receipt)
+        return receipt
     require(
         isinstance(receipt, dict)
         and set(receipt)
@@ -112,6 +118,9 @@ class ReviewedStackSet:
     def scope(self):
         return self.plan["scope"]
 
+    def member_arn_for_status(self, account_id):
+        return self.member_arn(account_id, self.scope["region"])
+
     def member_arn(self, account_id, region):
         """Read the exact member stack in the approved current deployment."""
         require(
@@ -143,6 +152,17 @@ class ReviewedStackSet:
             ) from None
         instance = response.get("StackInstance", {})
         stack_id = instance.get("StackId")
+        if "recovery" in self.receipt:
+            from . import stackset_recovery
+
+            operation_matches = stackset_recovery.member_matches(
+                instance, self.receipt, self.current
+            )
+        else:
+            operation_matches = (
+                instance.get("LastOperationId") in self.operation_ids
+                and instance.get("ParameterOverrides", []) == []
+            )
         prefix = f"arn:{deploy.partition(region)}:cloudformation:{region}:{account_id}:stack/"
         require(
             isinstance(stack_id, str)
@@ -154,8 +174,7 @@ class ReviewedStackSet:
             and instance.get("OrganizationalUnitId") == expected_ou
             and instance.get("Status") == "CURRENT"
             and instance.get("StackInstanceStatus", {}).get("DetailedStatus") == "SUCCEEDED"
-            and instance.get("LastOperationId") in self.operation_ids
-            and instance.get("ParameterOverrides", []) == [],
+            and operation_matches,
             "StackSet member stack, rollout identity or reviewed scope changed",
         )
         return stack_id
@@ -196,6 +215,13 @@ def verify_deployment(
             profile_name=admin_profile, region_name=scope["region"]
         )
         identity = caller_identity(admin, scope["account_id"], scope["region"])
+        if "recovery" in observed:
+            from . import stackset_recovery
+
+            current = stackset_recovery.verify(
+                receipt, observed, deployment_plan, deployment_plan_sha256, reviewed, admin
+            )
+            return ReviewedStackSet(reviewed, observed, admin, identity, current, frozenset())
         guarded_update = "member_barrier" in reviewed
         if guarded_update:
             from .stackset_upgrade import principal, verify_submission
@@ -291,21 +317,28 @@ class MemberRuntime:
     def client(self, service):
         return self.session.client(service, config=deploy.CONFIG)
 
-    def verify_member_template(self, live, template):
+    def verify_member_template(self, live, template, *, recovered_at=None):
+        if recovered_at:
+            valid_state = (
+                live.get("StackStatus") == "UPDATE_COMPLETE"
+                and isinstance(live.get("LastUpdatedTime"), datetime)
+                and live["LastUpdatedTime"].isoformat() == recovered_at
+            )
+        else:
+            valid_state = (
+                live.get("StackStatus") == "CREATE_COMPLETE"
+                or self.allow_updated
+                and live.get("StackStatus") == "UPDATE_COMPLETE"
+            ) and (
+                self.allow_updated
+                or live.get("LastUpdatedTime") in (None, live.get("CreationTime"))
+            )
         values = live.get("Parameters", [])
         parameters = {entry["ParameterKey"]: entry["ParameterValue"] for entry in values}
         require(
             live.get("StackId") == self.stack_id
             and live.get("StackName") == self.stack_id.split("/")[1]
-            and (
-                live.get("StackStatus") == "CREATE_COMPLETE"
-                or self.allow_updated
-                and live.get("StackStatus") == "UPDATE_COMPLETE"
-            )
-            and (
-                self.allow_updated
-                or live.get("LastUpdatedTime") in (None, live.get("CreationTime"))
-            )
+            and valid_state
             and not live.get("ParentId")
             and not live.get("RootId")
             and len(parameters) == len(values)
@@ -368,6 +401,11 @@ class MemberActivation(MemberRuntime):
         return "member_barrier" in self.deployment.plan
 
     @property
+    def recovered_at(self):
+        proof = self.deployment.receipt.get("recovery", {})
+        return proof.get("last_updated", {}).get(self.account_id)
+
+    @property
     def pending_deployment(self):
         return "stackset-upgrade#" + self.deployment.plan["plan_id"] if self.allow_updated else None
 
@@ -376,7 +414,21 @@ class MemberActivation(MemberRuntime):
             not self.allow_updated or live.get("StackStatus") == "UPDATE_COMPLETE",
             "The guarded member upgrade has not completed",
         )
-        super().verify_member_template(live, template)
+        super().verify_member_template(live, template, recovered_at=self.recovered_at)
+        if self.recovered_at:
+            from . import stackset_recovery
+
+            _, review = stackset_recovery.load_receipt(
+                self.refs["receipt"], self.deployment.receipt
+            )
+            stackset_recovery.verify_storage(
+                self.session,
+                self.stack_id,
+                template,
+                review,
+                self.account_id,
+                self.deployment.scope,
+            )
 
     def verify_activation_barrier(self, snapshot, head):
         if not self.allow_updated:
