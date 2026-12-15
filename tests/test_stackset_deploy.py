@@ -99,7 +99,8 @@ def release(path, version="1.2.3", *, guarded=False, mutate=None):
 
 
 class Provider:
-    def __init__(self):
+    def __init__(self, *, missing_suffix="Exception"):
+        self.missing_suffix = missing_suffix
         self.session = MagicMock()
         self.sts, self.org, self.cfn, self.s3 = (MagicMock() for _ in range(4))
         self.session.client.side_effect = self.client
@@ -179,12 +180,12 @@ class Provider:
 
     def describe(self, **_):
         if self.current is None:
-            raise cf_error("StackSetNotFound")
+            raise cf_error("StackSetNotFound" + self.missing_suffix)
         return {"StackSet": deepcopy(self.current)}
 
     def operation(self, *, OperationId, **_):
         if OperationId not in self.operations:
-            raise cf_error("OperationNotFound")
+            raise cf_error("OperationNotFound" + self.missing_suffix)
         return {"StackSetOperation": self.operations[OperationId]}
 
     def bind_template(self, options):
@@ -308,8 +309,9 @@ def install(tmp_path, provider, initial=None):
     return plan, args
 
 
-def test_readonly_plan_create_replay_observe(tmp_path):
-    provider = Provider()
+@pytest.mark.parametrize("suffix", ["", "Exception"])
+def test_readonly_plan_create_replay_observe(tmp_path, suffix):
+    provider = Provider(missing_suffix=suffix)
     built = release(tmp_path / "initial", guarded=True)
     plan = deploy.plan(args_for(built), provider.session)
     assert plan["operation"] == "create" and plan["baseline"] is None
@@ -518,6 +520,35 @@ def test_status_only_observes_explicit_auto_deployment_setting(tmp_path):
     )
 
 
+def test_missing_stackset_cannot_verify_or_recreate_a_pinned_upgrade(tmp_path):
+    provider = Provider()
+    _, original = install(tmp_path, provider)
+    changed = release(tmp_path / "second", "1.2.4")
+    plan = deploy.plan(args_for(changed, stack_set_arn=SET_ARN), provider.session)
+    args = reviewed_args(tmp_path / "update.json", plan, changed)
+    provider.current = None
+    provider.s3.put_object.reset_mock()
+    with pytest.raises(FleetManagerError, match="not yet available"):
+        deploy.observe(original, provider.session)
+    with pytest.raises(FleetManagerError, match="no longer available"):
+        deploy.apply(args, provider.session)
+    provider.s3.put_object.assert_not_called()
+    provider.cfn.create_stack_set.assert_called_once()
+    provider.cfn.update_stack_set.assert_not_called()
+
+
+@pytest.mark.parametrize("code", ["AccessDenied", "ValidationError", "StackSetNotFoundException"])
+def test_operation_lookup_requires_an_exact_missing_operation(tmp_path, code):
+    provider = Provider()
+    built = release(tmp_path / "initial")
+    plan = deploy.plan(args_for(built), provider.session)
+    args = reviewed_args(tmp_path / "create.json", plan, built)
+    provider.cfn.describe_stack_set_operation.side_effect = cf_error(code)
+    with pytest.raises(FleetManagerError, match="observe this same plan"):
+        deploy.apply(args, provider.session)
+    provider.cfn.create_stack_instances.assert_not_called()
+
+
 def test_safe_runtime_only_update(tmp_path):
     provider = Provider()
     install(tmp_path, provider)
@@ -615,14 +646,24 @@ def test_delegated_plan_verifies_member_integration_and_active_caller(tmp_path):
     provider = Provider()
     management = "222222222222"
     provider.org.describe_organization.return_value["Organization"]["MasterAccountId"] = management
+    members = _members(provider, 3)
     args = args_for(
-        release(tmp_path / "initial"), management_account_id=management, call_as="delegated-admin"
+        release(tmp_path / "initial"),
+        management_account_id=management,
+        call_as="delegated-admin",
+        target_account_id=members,
+        parallel_create=True,
     )
     delegate = {"Id": ADMIN, "State": "ACTIVE"}
     provider.org.list_delegated_administrators.return_value = {
         "DelegatedAdministrators": [delegate]
     }
-    assert deploy.plan(args, provider.session)["organizational_parents"] == {ACCOUNT: OU}
+    plan = deploy.plan(args, provider.session)
+    assert plan["operation"] == "create"
+    assert plan["organizational_parents"] == dict.fromkeys(members, OU)
+    provider.cfn.describe_stack_set.assert_called_once_with(
+        StackSetName=NAME, CallAs="DELEGATED_ADMIN"
+    )
     provider.org.list_delegated_administrators.assert_called_once_with(
         ServicePrincipal="member.org.stacksets.cloudformation.amazonaws.com"
     )
@@ -725,13 +766,14 @@ def test_keeps_original_receipt_after_lost_submission_ack(tmp_path):
     provider.cfn.create_stack_instances.assert_called_once()
 
 
-def test_refuses_factory_same_name_and_unknown_aws_denial(tmp_path):
+@pytest.mark.parametrize("code", ["AccessDenied", "ValidationError", "OperationNotFoundException"])
+def test_refuses_factory_same_name_and_unknown_aws_denial(tmp_path, code):
     provider = Provider()
     install(tmp_path, provider)
     built = release(tmp_path / "second", "1.2.4")
     with pytest.raises(FleetManagerError, match="automatic adoption"):
         deploy.plan(args_for(built), provider.session)
-    provider.cfn.describe_stack_set.side_effect = cf_error("AccessDenied")
+    provider.cfn.describe_stack_set.side_effect = cf_error(code)
     with pytest.raises(FleetManagerError, match="could not verify") as failure:
         deploy.plan(args_for(built), provider.session)
     assert "private aws details" not in str(failure.value)

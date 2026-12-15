@@ -17,6 +17,7 @@ from .artifacts import load_release, sha256
 from .deployment_template import digest, materialize
 from .fleet_api import FleetManagerError
 from .sso_access import open_session
+from .stacksets import STACK_SET_NOT_FOUND_CODES
 from .storage_bindings import METADATA_KEY
 
 SCHEMA = "opencdr.stackset-deployment-plan/v1"
@@ -494,7 +495,7 @@ def describe_set(cfn, scope, *, observe_auto_deploy=False):
     try:
         current = cfn.describe_stack_set(**client_request(scope))["StackSet"]
     except ClientError as exc:
-        if error_code(exc) == "StackSetNotFound":
+        if error_code(exc) in STACK_SET_NOT_FOUND_CODES:
             return None
         raise
     set_id = current.get("StackSetId")
@@ -561,7 +562,7 @@ def operation_state(cfn, scope, current, plan):
             "StackSetOperation"
         ]
     except ClientError as exc:
-        if error_code(exc) == "OperationNotFound":
+        if error_code(exc) in ("OperationNotFound", "OperationNotFoundException"):
             return None
         raise
     status = operation.get("Status")

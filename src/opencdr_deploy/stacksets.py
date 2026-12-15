@@ -16,6 +16,8 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 TARGET_SCHEMA = "opencdr.stackset-targets/v1"
 REPORT_SCHEMA = "opencdr.stackset-inventory/v1"
+# AWS has returned both spellings for a StackSet that does not exist.
+STACK_SET_NOT_FOUND_CODES = ("StackSetNotFound", "StackSetNotFoundException")
 MAX_TARGETS = 1000
 MAX_MANIFEST_BYTES = 128 * 1024
 MAX_PAGES = 100
@@ -320,7 +322,7 @@ def aws_error_code(exc):
         code = exc.response.get("Error", {}).get("Code")
         if code in ("AccessDenied", "AccessDeniedException", "UnauthorizedOperation"):
             return "access_denied"
-        if code == "StackSetNotFound":
+        if code in STACK_SET_NOT_FOUND_CODES:
             return "stack_set_not_found"
     return "request_failed"
 

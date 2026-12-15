@@ -418,6 +418,19 @@ def test_ambiguous_s3_head_is_unverified_and_scoped_to_exact_owner(aws):
     assert not observation["missing_permissions"]
 
 
+@pytest.mark.parametrize("code", ["StackSetNotFound", "StackSetNotFoundException"])
+def test_stackset_preflight_allows_new_delegated_set(aws, code):
+    aws.stub("cloudformation").add_client_error(
+        "describe_stack_set",
+        service_error_code=code,
+        expected_params={"StackSetName": "reviewed-set", "CallAs": "DELEGATED_ADMIN"},
+    )
+    result = preflight._stack_read(
+        aws, EAST, "stackset-admin", "pilot", "DELEGATED_ADMIN", "reviewed-set"
+    )
+    assert result["state"] == "allowed" and result["resource_state"] == "absent"
+
+
 def test_stackset_admin_reports_exact_read_permission_and_delegated_call_as(aws):
     aws.caller()
     aws.inventory([(EAST, "opt-in-not-required")])

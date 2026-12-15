@@ -16,6 +16,7 @@ from botocore.exceptions import (
 
 from .fleet_api import FleetManagerError
 from .sso_access import open_session
+from .stacksets import STACK_SET_NOT_FOUND_CODES
 
 SCHEMA = "opencdr.regional-preflight/v1"
 AWS_CONFIG = Config(
@@ -330,13 +331,9 @@ def _stack_read(session, region, kind, stage, call_as, stack_set_name):
                 and error.get("Message") == f"Stack with id {exact_name} does not exist"
             )
             stackset_missing = (
-                method == "DescribeStackSet" and error.get("Code") == "StackSetNotFoundException"
+                method == "DescribeStackSet" and error.get("Code") in STACK_SET_NOT_FOUND_CODES
             )
-            if (
-                exact_missing
-                or stackset_missing
-                or (method == "DescribeStackSet" and error.get("Code") == "StackSetNotFound")
-            ):
+            if exact_missing or stackset_missing:
                 return _observation(action, "allowed", resource_state="absent")
         return _err(action, exc)
     if method in {"DescribeStackSet", "DescribeStacks"}:

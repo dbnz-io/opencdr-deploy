@@ -307,6 +307,21 @@ def test_stackset_identity_and_permission_model_are_pinned(tmp_path, capsys, pro
     assert "unexpected_count" not in report
 
 
+@pytest.mark.parametrize("code", ["StackSetNotFound", "StackSetNotFoundException"])
+def test_missing_stackset_inventory_is_unavailable(tmp_path, capsys, provider, code):
+    *_, formation = provider
+    formation.describe_stack_set.side_effect = ClientError(
+        {"Error": {"Code": code, "Message": SECRET}}, "DescribeStackSet"
+    )
+    assert cli.main(arguments(tmp_path)) == 1
+    formation.list_stack_instances.assert_not_called()
+    output = capsys.readouterr()
+    assert SECRET not in output.out + output.err
+    report = json.loads(output.out)
+    assert report["state"] == "unavailable" and report["error_code"] == "stack_set_not_found"
+    assert {row["state"] for row in report["targets"]} == {"unavailable"}
+
+
 DENIED = ClientError({"Error": {"Code": "AccessDenied", "Message": SECRET}}, "List")
 
 
