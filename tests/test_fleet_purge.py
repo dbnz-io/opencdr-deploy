@@ -76,7 +76,9 @@ def _storage_stack(env):
         cfn.describe_stack_events.return_value["StackEvents"].extend(events)
         return {}
 
-    cfn.delete_stack.side_effect = delete
+    # Give monkeypatch a real attribute to restore after the empty-review retry.
+    # A lazily generated Mock child can be deleted when the patch is undone.
+    cfn.delete_stack = Mock(side_effect=delete)
 
 
 @pytest.fixture
