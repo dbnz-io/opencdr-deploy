@@ -623,18 +623,15 @@ def operation_state(cfn, scope, current, plan, *, observing=False):
     if "operation_preferences" in plan:
         actual = operation.get("OperationPreferences")
         expected = plan["operation_preferences"]
-        # CloudFormation can omit ConcurrencyMode from the operation readback.
-        # Report progress/failures without claiming success or authorizing a write.
-        if (
-            observing
-            and status != "SUCCEEDED"
-            and isinstance(actual, dict)
-            and "ConcurrencyMode" not in actual
-        ):
+        # CloudFormation can omit ConcurrencyMode in readback, even after success.
+        # Only observation tolerates its absence. Apply and replay require the full mode.
+        if observing and isinstance(actual, dict) and "ConcurrencyMode" not in actual:
             expected = {k: v for k, v in expected.items() if k != "ConcurrencyMode"}
         require(
             isinstance(actual, dict)
             and actual.get("RegionOrder") in (None, [], [scope["region"]])
+            and type(actual.get("FailureToleranceCount")) is int
+            and type(actual.get("MaxConcurrentCount")) is int
             and {k: v for k, v in actual.items() if k != "RegionOrder"} == expected,
             "AWS did not confirm the original reviewed StackSet concurrency settings",
         )

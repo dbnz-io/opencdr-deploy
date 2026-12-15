@@ -253,6 +253,34 @@ Region. AWS can run fewer accounts concurrently. The first failure stops
 new work, but queued operations can finish. Previously prepared serial plans
 keep their original settings. Activation and registration remain per account.
 
+### Core ZIP access for member accounts
+
+When a new StackSet needs cross-account access, **Apply core infrastructure**
+shows the exact ZIP, member accounts, Organization and role pattern. Enter
+`details` to inspect the full change. Approval lets CloudFormation update the
+policy on the original OpenCDR deployment bucket before Core rolls out.
+Use a deployment profile that can inspect the stack and bucket, create and
+execute change sets and update the bucket policy. Leave other changes to
+this stack on hold until the operation finishes.
+
+The grant permits only `s3:GetObject` over TLS for this immutable ZIP.
+It remains in place for roles in the listed accounts in this Organization
+named `stacksets-exec-` followed by 32 characters. It excludes role paths
+and the `stacksets-exec-custom-` prefix. The [IAM pattern](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_condition_operators.html#Conditions_ARN)
+can match future roles and cannot prove who created them. Review this access
+with the bucket owner. The installer keeps existing protection rules and
+previous guided grants. Custom buckets require owner-managed access.
+
+The installer checks the updated stack and S3 policy before deployment.
+It stops on unexpected changes. A separate AWS policy can still deny a read.
+If interrupted, resume the same plan to check the recorded change set.
+If its original ID is missing or AWS rolled back the update, ask the bucket
+owner to reconcile the change set and stack events before preparing another
+review. Previously approved plans gain no new permissions. A failed StackSet
+with retained resources needs separate recovery.
+
+### Deployment steps
+
 Core releases that include read-only CloudTrail management events can
 increase the number of events processed or forwarded, and AWS charges.
 This is a property of the infrastructure template and applies even if

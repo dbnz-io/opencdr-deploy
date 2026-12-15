@@ -557,8 +557,78 @@ def test_failed_operation_without_mode_diagnoses_denied_zip_without_exposing_aws
         deploy.observe(args, aws.session)
     op["OperationPreferences"]["MaxConcurrentCount"] = 3
     op["Status"] = "SUCCEEDED"
+    assert not deploy.observe(args, aws.session)["deployment_verified"]
+
+
+@pytest.fixture
+def parallel_success(tmp_path):
+    aws = Provider()
+    members = _members(aws, 3)
+    built = release(tmp_path / "initial")
+    native = deploy.plan(
+        args_for(built, target_account_id=members, parallel_create=True), aws.session
+    )
+    args = reviewed_args(tmp_path / "parallel.json", native, built)
+    deploy.apply(args, aws.session)
+    op = aws.operations[native["plan_id"]]
+    op["Status"] = "SUCCEEDED"
+    aws.results = [{"Account": a, "Region": REGION, "Status": "SUCCEEDED"} for a in members]
+    return aws, args, op
+
+
+def test_success_without_mode_requires_complete_evidence_and_rejects_replay(parallel_success):
+    aws, args, op = parallel_success
+    expected = deploy.observe(args, aws.session)
+    assert expected["deployment_verified"] and not expected["runtime_verified"]
+
+    prefs = op["OperationPreferences"]
+    prefs.pop("ConcurrencyMode")
+    assert deploy.observe(args, aws.session) == expected
+    for order in ([], [REGION]):
+        prefs["RegionOrder"] = order
+        assert deploy.observe(args, aws.session) == expected
+    with pytest.raises(FleetManagerError, match="concurrency"):
+        deploy.apply(args, aws.session)
+    aws.cfn.create_stack_instances.assert_called_once()
+
+    last = aws.results.pop()
+    assert not deploy.observe(args, aws.session)["deployment_verified"]
+    aws.results.append(last)
+    op["OperationId"] = "wrong-id"
+    with pytest.raises(FleetManagerError, match="operation identity"):
+        deploy.observe(args, aws.session)
+    op["OperationId"] = expected["operation_id"]
+    aws.current["TemplateBody"] = "{}"
+    assert not deploy.observe(args, aws.session)["deployment_verified"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"ConcurrencyMode": "STRICT_FAILURE_TOLERANCE"},
+        {"ConcurrencyMode": None},
+        {"FailureToleranceCount": 1},
+        {"FailureToleranceCount": False},
+        {"MaxConcurrentCount": 3.0},
+        None,
+        {"RegionOrder": ["us-west-2"]},
+        {"RegionConcurrencyType": "PARALLEL"},
+        {"MaxConcurrentPercentage": 100},
+    ],
+)
+def test_success_rejects_conflicting_or_incomplete_preferences(parallel_success, change):
+    aws, args, op = parallel_success
+    prefs = op["OperationPreferences"]
+    prefs.pop("ConcurrencyMode")
+    if change is None:
+        prefs.pop("MaxConcurrentCount")
+    else:
+        prefs.update(change)
     with pytest.raises(FleetManagerError, match="concurrency"):
         deploy.observe(args, aws.session)
+    with pytest.raises(FleetManagerError, match="concurrency"):
+        deploy.apply(args, aws.session)
+    aws.cfn.create_stack_instances.assert_called_once()
 
 
 def test_status_only_observes_explicit_auto_deployment_setting(tmp_path):

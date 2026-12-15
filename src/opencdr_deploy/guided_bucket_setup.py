@@ -91,7 +91,7 @@ def _review_status(cfn, target, operation):
     return change
 
 
-def _active_change_set(cfn, target):
+def _active_changes(cfn, target):
     active = []
     options = {"StackName": target.stack}
     for _ in range(8):
@@ -106,6 +106,11 @@ def _active_change_set(cfn, target):
         options["NextToken"] = page["NextToken"]
     else:
         guide.require(False, "Could not check all existing bucket change sets")
+    return active
+
+
+def _active_change_set(cfn, target):
+    active = _active_changes(cfn, target)
     if active:
         guide.require(
             len(active) == 1 and guide.matches(NAME, active[0].get("ChangeSetName")),

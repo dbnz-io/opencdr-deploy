@@ -726,6 +726,16 @@ def prepare(args, config):
                 sha256=target["release_sha256"],
             )
         )
+        # Include any required policy change in the same digest-pinned Core approval.
+        # Complete read-only discovery before creating either exclusive review file.
+        if target["artifact_bucket"] == artifacts._artifact_bucket_name(
+            target["account_id"], target["region"]
+        ):
+            from . import guided_runtime_access
+
+            access = guided_runtime_access.prepare(native, target["profile"])
+            if access is not None:
+                record["runtime_access"] = access
         private_write(companion(args.plan, part, "stackset.json"), native)
         record.update(
             kind="stackset",
@@ -815,6 +825,10 @@ def apply(args, config):
         native = native_args(args, config, record)
         claim = companion(args.plan, part, "apply-started.json")
         if not claim.exists():
+            if "runtime_access" in record:
+                from . import guided_runtime_access
+
+                guided_runtime_access.ensure(args, native, record["runtime_access"])
             stackset_deploy.check_guided_readers(native)
             with suppress(FileExistsError):
                 private_write(claim, {"review_sha256": args.review_sha256, "kind": "stackset"})

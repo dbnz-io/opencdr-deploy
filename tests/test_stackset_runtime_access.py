@@ -1,9 +1,16 @@
+import json
 from copy import deepcopy
+from fnmatch import fnmatchcase
 
 import pytest
 
 from opencdr_deploy.fleet_api import FleetManagerError
-from opencdr_deploy.stackset_runtime_access import require_runtime_readers, runtime_reader_statement
+from opencdr_deploy.stackset_runtime_access import (
+    guided_runtime_policy,
+    is_guided_grant,
+    require_runtime_readers,
+    runtime_reader_statement,
+)
 
 OWNER = "111111111111"
 FIRST = "222222222222"
@@ -132,3 +139,99 @@ def test_proposal_never_guesses_or_widens_roles(roles):
 def test_proposal_refuses_key_wildcards():
     with pytest.raises(FleetManagerError):
         runtime_reader_statement(SCOPE, {"runtime_key": KEY + "*"}, execution_role={FIRST: ROLE})
+
+
+def _bootstrap():
+    from opencdr_deploy.artifacts import artifact_bucket_template
+
+    template = artifact_bucket_template(OWNER, SCOPE["region"])
+    policy = template["Resources"]["ArtifactBucketPolicy"]["Properties"]["PolicyDocument"]
+    bucket = "arn:aws:s3:::approved-artifacts"
+    policy["Statement"][0]["Resource"] = [bucket, bucket + "/*"]
+    for statement in policy["Statement"][1:]:
+        statement["Resource"] = bucket + "/opencdr-stacksets/*"
+    return policy
+
+
+def test_guided_policy_preserves_bootstrap_and_matches_roles_before_and_after_creation():
+    policy = _bootstrap()
+    proposed = guided_runtime_policy(policy, SCOPE, ARTIFACT)
+    assert policy == _bootstrap()
+    assert proposed["Statement"][:-1] == policy["Statement"]
+    assert guided_runtime_policy(policy, SCOPE | {"target_account_id": [OWNER]}, ARTIFACT) == policy
+    assert guided_runtime_policy(proposed, SCOPE, ARTIFACT) == proposed
+    grant = proposed["Statement"][-1]
+    assert is_guided_grant(grant, SCOPE)
+    assert grant["Effect"] == "Allow"
+    assert grant["Action"] == "s3:GetObject"
+    assert grant["Resource"] == ZIP
+    assert grant["Principal"] == STARTER["Principal"]
+    conditions = grant["Condition"]
+    assert conditions["Bool"] == {"aws:SecureTransport": "true"}
+    assert conditions["StringEquals"] == {"aws:PrincipalOrgID": SCOPE["organization_id"]}
+    positive = conditions["ArnLike"]["aws:PrincipalArn"]
+    negative = conditions["ArnNotLike"]["aws:PrincipalArn"]
+    assert positive == [
+        f"arn:aws:iam::{a}:role/stacksets-exec-" + "?" * 32 for a in (FIRST, SECOND)
+    ]
+    assert fnmatchcase(ROLE, positive[0]) and not any(fnmatchcase(ROLE, p) for p in negative)
+    for suffix in ("custom-" + "a" * 25, "path/" + "a" * 27):
+        role = ROLE[:-32] + suffix
+        assert fnmatchcase(role, positive[0]) and any(fnmatchcase(role, p) for p in negative)
+    require_runtime_readers(proposed, SCOPE, ARTIFACT)
+    roles = {a: ROLE.replace(FIRST, a) for a in (FIRST, SECOND)}
+    require_runtime_readers(proposed, SCOPE, ARTIFACT, execution_role=roles)
+
+
+def test_prior_guided_grants_stay_bound_to_original_keys_and_members():
+    previous = guided_runtime_policy(_bootstrap(), SINGLE, ARTIFACT)
+    next_key = {"runtime_key": KEY.replace("1.3.1", "1.3.2").replace("e" * 64, "f" * 64)}
+    other = SCOPE | {"target_account_id": [SECOND]}
+    next_policy = guided_runtime_policy(previous, other, next_key)
+    assert next_policy["Statement"][:-1] == previous["Statement"]
+    assert is_guided_grant(next_policy["Statement"][-1], SINGLE)
+    with pytest.raises(FleetManagerError, match=FIRST):
+        require_runtime_readers(next_policy, SCOPE, next_key)
+    with pytest.raises(FleetManagerError, match=SECOND):
+        require_runtime_readers(next_policy, SCOPE, ARTIFACT)
+    expanded = guided_runtime_policy(next_policy, SCOPE, ARTIFACT)
+    assert expanded["Statement"][-1]["Principal"]["AWS"] == [f"arn:aws:iam::{SECOND}:root"]
+    assert guided_runtime_policy(expanded, SINGLE, ARTIFACT) == expanded
+
+
+def test_guided_policy_refuses_noncanonical_grants():
+    policy = guided_runtime_policy(_bootstrap(), SINGLE, ARTIFACT)
+    grant = policy["Statement"][-1]
+    conditions = grant["Condition"]
+    for invalid in (
+        STARTER,
+        grant | {"Action": "s3:*"},
+        grant | {"Resource": ZIP.replace("runtime.zip", "*")},
+        grant | {"Resource": ZIP.replace("approved-artifacts", "other")},
+        grant | {"Resource": ZIP.replace("1.3.1", "..")},
+        grant | {"NotPrincipal": "*"},
+        grant | {"Principal": {"AWS": ["*"]}},
+        grant | {"Principal": {"AWS": [f"arn:aws:iam::{SECOND}:root"]}},
+        grant
+        | {"Condition": conditions | {"StringEquals": {"aws:PrincipalOrgID": "o-otherorgxx"}}},
+        grant | {"Condition": conditions | {"ArnLike": {"aws:PrincipalArn": ROLE[:-32] + "*"}}},
+        grant | {"Condition": conditions | {"ArnNotLike": {}}},
+        grant | {"Condition": conditions | {"Bool": {}}},
+    ):
+        assert not is_guided_grant(invalid, SCOPE)
+        with pytest.raises(FleetManagerError, match="unrecognized"):
+            guided_runtime_policy({"Statement": [invalid]}, SCOPE, ARTIFACT)
+
+
+def test_maximum_cohort_and_policy_size_limit():
+    accounts = [f"{i:012d}" for i in range(1, 51)]
+    scope = SCOPE | {"target_account_id": accounts}
+    policy = guided_runtime_policy(_bootstrap(), scope, ARTIFACT)
+    assert len(json.dumps(policy).encode()) < 20 * 1024
+    assert is_guided_grant(policy["Statement"][-1], scope)
+    reversed_scope = scope | {"target_account_id": accounts[::-1]}
+    assert guided_runtime_policy(_bootstrap(), reversed_scope, ARTIFACT) == policy
+    require_runtime_readers(policy, scope, ARTIFACT)
+    policy["Statement"][0]["Sid"] = "a" * (20 * 1024)
+    with pytest.raises(FleetManagerError, match="20 KiB"):
+        guided_runtime_policy(policy, scope, ARTIFACT)

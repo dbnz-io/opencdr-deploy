@@ -4,7 +4,9 @@ A candidate Allow cannot establish effective access. AWS evaluates identity poli
 explicit denies, additional conditions and the actual role selected at deployment.
 """
 
+import json
 import re
+from copy import deepcopy
 from fnmatch import fnmatchcase
 
 from .fleet_api import FleetManagerError
@@ -24,11 +26,14 @@ def _inputs(scope, artifact, roles):
     partition = deploy.partition(scope["region"])
     bucket, key = scope["artifact_bucket"], artifact["runtime_key"]
     accounts = sorted(set(scope["target_account_id"]) - {scope["artifact_bucket_owner"]})
-    runtime = rf"{deploy.PREFIX}opencdr/[0-9A-Za-z.-]+/{deploy.HASH}/runtime\.zip"
+    version = r"[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?"
+    runtime = rf"{deploy.PREFIX}opencdr/{version}/{deploy.HASH}/runtime\.zip"
     deploy.require(
         deploy.matches(deploy.BUCKET, bucket)
         and deploy.matches(r"o-[a-z0-9]{10,32}", scope["organization_id"])
         and deploy.matches(runtime, key)
+        and len(accounts) <= deploy.MAX_ACCOUNTS
+        and scope.get("management_account_id") not in accounts
         and all(deploy.matches(deploy.ACCOUNT, account) for account in accounts),
         "Use the reviewed StackSet scope and exact runtime ZIP key.",
     )
@@ -68,6 +73,75 @@ def runtime_reader_statement(scope, artifact, *, execution_role):
     }
 
 
+_ROLE_SUFFIX = "?" * 32
+
+
+def _exclusions(partition):
+    # '?' matches any character. Exclude custom StackSets roles and IAM paths.
+    prefix = f"arn:{partition}:iam::*:role/stacksets-exec-"
+    return {"aws:PrincipalArn": [prefix + "custom-*", prefix + "*/*"]}
+
+
+def _guided_grant(resource, prefixes, organization):
+    return {
+        "Effect": "Allow",
+        "Action": "s3:GetObject",
+        "Resource": resource,
+        "Principal": {"AWS": [_account_arn(p) for p in prefixes.values()]},
+        "Condition": {
+            "StringEquals": {"aws:PrincipalOrgID": organization},
+            "ArnLike": {"aws:PrincipalArn": [p + _ROLE_SUFFIX for p in prefixes.values()]},
+            "ArnNotLike": _exclusions(resource.split(":")[1]),
+            "Bool": {"aws:SecureTransport": "true"},
+        },
+    }
+
+
+def is_guided_grant(statement, scope):
+    """Recognize only our canonical grant, including for earlier releases or members."""
+    from .stackset_deploy import MAX_ACCOUNTS
+
+    if not isinstance(statement, dict):
+        return False
+    principal, resource = statement.get("Principal"), statement.get("Resource")
+    if not isinstance(principal, dict) or not isinstance(resource, str):
+        return False
+    roots = _values(principal.get("AWS"))
+    if not 1 <= len(roots) <= MAX_ACCOUNTS:
+        return False
+    accounts = [root.partition("::")[2].partition(":")[0] for root in roots]
+    previous = scope | {"target_account_id": accounts}
+    try:
+        arn, prefixes = _inputs(previous, {"runtime_key": resource.partition("/")[2]}, {})
+    except FleetManagerError:
+        return False
+    return statement == _guided_grant(arn, prefixes, scope["organization_id"])
+
+
+def guided_runtime_policy(policy, scope, artifact):
+    """Extend the verified managed bucket policy for one greenfield rollout, offline."""
+    resource, missing = _inputs(scope, artifact, {})
+    proposed = deepcopy(policy)
+    rows = proposed.get("Statement") if isinstance(proposed, dict) else None
+    if not isinstance(rows, list) or not rows:
+        raise FleetManagerError("Verify the original managed bucket policy before setup.")
+    for row in rows:
+        if isinstance(row, dict) and row.get("Effect") == "Deny":
+            continue
+        if not is_guided_grant(row, scope):
+            raise FleetManagerError("An unrecognized bucket grant needs bucket owner review.")
+        if row["Resource"] == resource:
+            for root in row["Principal"]["AWS"]:
+                missing.pop(root.split(":")[4], None)
+    if missing:
+        rows.append(_guided_grant(resource, missing, scope["organization_id"]))
+    if len(json.dumps(proposed, separators=(",", ":")).encode()) > 20 * 1024:
+        raise FleetManagerError(
+            "The proposed S3 bucket policy exceeds 20 KiB. Review existing grants with the owner."
+        )
+    return proposed
+
+
 def _candidate(row, account, prefix, observed, resource, organization):
     if not isinstance(row, dict) or row.get("Effect") != "Allow":
         return False
@@ -93,6 +167,12 @@ def _candidate(row, account, prefix, observed, resource, organization):
     if not isinstance(conditions, dict):
         return False
     for operator, clauses in conditions.items():
+        if operator == "ArnNotLike" and isinstance(clauses, dict):
+            excluded = _values(clauses.get("aws:PrincipalArn"))
+            expected = _exclusions(prefix.split(":")[1])["aws:PrincipalArn"]
+            if len(clauses) == 1 and set(excluded) == set(expected):
+                continue
+            return False
         if operator not in ("ArnEquals", "ArnLike", "StringEquals", "StringLike", "Bool"):
             return False
         if not isinstance(clauses, dict):
@@ -101,7 +181,9 @@ def _candidate(row, account, prefix, observed, resource, organization):
             options = _values(value)
             key = str(key).lower()
             if key == "aws:principalarn":
-                family = operator in ("ArnLike", "StringLike") and prefix + "*" in options
+                family = operator in ("ArnLike", "StringLike") and (
+                    prefix + "*" in options or prefix + _ROLE_SUFFIX in options
+                )
                 if not family and not any(role_matches(arn) for arn in options):
                     return False
                 scoped = True

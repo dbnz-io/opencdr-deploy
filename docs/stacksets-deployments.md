@@ -57,10 +57,12 @@ limited to the reviewed ZIP, accounts and Organization. Preserve the existing
 write protections and S3 Block Public Access. See the
 [member permissions guide](stacksets-implementation-guidelines.md#member-account-roles).
 
-The installer checks for a matching bucket policy grant before submitting
-a rollout. It does not grant access or simulate all IAM policies. A matching
-grant cannot rule out another policy denying access. Apply only the approved
-plan using the approved administrator credentials.
+The direct `ocdr stacksets apply` command checks for an existing grant and
+leaves the bucket policy unchanged. In the [guided Core installation](regional-installation.md#deploy-and-verify-core),
+the infrastructure approval can include a policy update on the original
+OpenCDR deployment bucket. Both paths check the policy before submission.
+Another AWS policy can still deny access. Apply only the approved plan
+using the approved administrator credentials.
 
 ```sh
 ocdr stacksets apply --plan core-stackset-plan.json \

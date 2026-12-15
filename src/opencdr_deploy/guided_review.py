@@ -94,6 +94,20 @@ def summarize(document, native=None):
             "Only the reviewed accounts in the listed OUs will receive Core. "
             "Automatic enrollment stays off."
         )
+        if "runtime_access" in document:
+            from . import guided_runtime_access
+
+            grant = guided_runtime_access.reviewed_grant(native, document["runtime_access"])
+            accounts = ", ".join(root.split(":")[4] for root in grant["Principal"]["AWS"])
+            _line("First, update the OpenCDR deployment bucket policy.", warning=True)
+            _line(f"Allow s3:GetObject over HTTPS for this Core ZIP only · {grant['Resource']}")
+            _line(f"Member accounts · {accounts} · Organization {scope['organization_id']}")
+            _line(
+                "Access stays in place for matching roles, including future roles named "
+                "stacksets-exec- followed by 32 characters. Custom StackSets roles and IAM "
+                "paths are excluded. This grants no write or delete access.",
+                warning=True,
+            )
         if preferences := native.get("operation_preferences"):
             _line(
                 f"StackSets can start up to {preferences['MaxConcurrentCount']} accounts "
