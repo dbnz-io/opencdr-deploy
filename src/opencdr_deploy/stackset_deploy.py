@@ -1050,6 +1050,9 @@ def plan(args, session=None, *, member_profiles=None):
             require(
                 current is None, "Greenfield name already exists; automatic adoption is prohibited"
             )
+            from . import cohort_scope
+
+            cohort_scope.recheck(cfn, scope)
             baseline = None
         else:
             # Preserve an existing regional bucket on runtime-only upgrades. The
@@ -1098,7 +1101,7 @@ def plan(args, session=None, *, member_profiles=None):
     return result
 
 
-def apply(args, session=None, *, member_profiles=None):
+def apply(args, session=None, *, member_profiles=None, before_instances=None):
     """Apply only the exact approved plan, using its stable AWS idempotency token."""
     reviewed = read_plan(args.plan, args.plan_sha256, applying=True)
     require(
@@ -1116,6 +1119,7 @@ def apply(args, session=None, *, member_profiles=None):
             body,
             member_profiles=member_profiles,
             plan_sha256=args.plan_sha256,
+            before_instances=before_instances,
         )
     except (BotoCoreError, ClientError):
         raise FleetManagerError(
@@ -1124,7 +1128,16 @@ def apply(args, session=None, *, member_profiles=None):
 
 
 def submit(
-    profile, session, reviewed, deployed, runtime, body, *, member_profiles=None, plan_sha256=None
+    profile,
+    session,
+    reviewed,
+    deployed,
+    runtime,
+    body,
+    *,
+    member_profiles=None,
+    plan_sha256=None,
+    before_instances=None,
 ):
     scope, artifact, op = reviewed["scope"], reviewed["artifact"], reviewed["plan_id"]
     session = client_session(profile, scope, session)
@@ -1134,6 +1147,14 @@ def submit(
     submitted, _ = validate_live_plan(cfn, s3, current, reviewed, deployed)
     if submitted:
         return {"stack_set_arn": current["StackSetARN"], "operation_id": op, "state": "submitted"}
+    from . import cohort_scope
+
+    if reviewed["operation"] == "create":
+        require(
+            not cohort_scope.separate(scope) or callable(before_instances),
+            "Use the original guided Core installation to verify members before deployment.",
+        )
+        cohort_scope.recheck(cfn, scope, own_id=current["StackSetId"] if current else None)
     org = session.client("organizations", config=CONFIG)
     check_runtime_access(s3, scope, artifact, current)
     require(
@@ -1164,6 +1185,7 @@ def submit(
     }
     if reviewed["operation"] == "create":
         if current is None:
+            cohort_scope.recheck(cfn, scope)
             result = cfn.create_stack_set(
                 **client_request(scope),
                 **configuration,
@@ -1185,6 +1207,27 @@ def submit(
                 current is not None and current["StackSetId"] == result["StackSetId"],
                 "AWS could not read back the created StackSet",
             )
+            submitted, _ = validate_live_plan(cfn, s3, current, reviewed, deployed)
+            if submitted:
+                return {
+                    "stack_set_arn": current["StackSetARN"],
+                    "operation_id": op,
+                    "state": "submitted",
+                }
+        # A previous attempt may have stopped after creating an empty StackSet.
+        # Never repeat greenfield member checks on an already submitted operation.
+        if before_instances is not None:
+            before_instances(reviewed)
+            require(
+                verify_organization(org, scope) == reviewed["organizational_parents"],
+                "AWS Organizations membership changed during the final member checks",
+            )
+        cohort_scope.recheck(cfn, scope, own_id=current["StackSetId"])
+        if before_instances is not None:
+            # Member reads can take time. Re-read the exact empty set before
+            # dispatch, including its template, tags and any concurrent submission.
+            current = describe_set(cfn, scope | {"stack_set_arn": current["StackSetARN"]})
+            require(current is not None, "The reviewed StackSet disappeared during member checks")
             submitted, _ = validate_live_plan(cfn, s3, current, reviewed, deployed)
             if submitted:
                 return {

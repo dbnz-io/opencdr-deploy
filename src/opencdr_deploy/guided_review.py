@@ -51,11 +51,19 @@ def summarize(document, native=None):
         for part, release in document["releases"].items():
             target = document["config"][part]
             _location(target)
-            _line(f"{release['stack']} · version {release['version']}")
-            _line(
-                f"Upload the verified package to s3://{target['artifact_bucket']} and "
-                "prepare a CloudFormation change set. Deployment needs separate approval."
-            )
+            organization = document["config"].get("organization") if part == "core" else None
+            if organization:
+                _line(f"StackSet · {organization['stack_set_name']} · version {release['version']}")
+                _line(
+                    f"Prepare a new StackSet for the selected accounts with the verified package "
+                    f"in s3://{target['artifact_bucket']}. Deployment needs separate approval."
+                )
+            else:
+                _line(f"{release['stack']} · version {release['version']}")
+                _line(
+                    f"Upload the verified package to s3://{target['artifact_bucket']} and "
+                    "prepare a CloudFormation change set. Deployment needs separate approval."
+                )
             _resources(release["resource_types"])
             _roles(target.get("principal_arns", []))
         _permissions(document)
@@ -94,6 +102,8 @@ def summarize(document, native=None):
             "Only the reviewed accounts in the listed OUs will receive Core. "
             "Automatic enrollment stays off."
         )
+        if accounts := scope.get("target_account_id"):
+            _line(f"Core accounts · {', '.join(accounts)}")
         if (
             native.get("artifact", {}).get("archive_naming") == "regional-v1"
             and native["operation"] == "create"

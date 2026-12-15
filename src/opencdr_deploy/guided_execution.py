@@ -153,6 +153,19 @@ def _deploy(args, config):
         )
         if step == "prepare Core" and config["mode"] == "organization":
             _delegation(args, config)
+        if part == "core" and config.get("organization"):
+            from . import cohort_scope
+
+            if cohort_scope.separate(
+                {
+                    "stage": config["core"]["stage"],
+                    "stack_set_name": config["organization"]["stack_set_name"],
+                }
+            ):
+                wizard.print_wrapped(
+                    "Checking the separate StackSet, member stacks, storage names and Fleet "
+                    "registrations. These checks can take a few minutes."
+                )
         attempted.add(step)
         wizard.infrastructure_step(args, config, step)
         polls = rechecks = 0

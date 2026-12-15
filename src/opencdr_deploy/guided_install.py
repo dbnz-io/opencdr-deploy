@@ -393,7 +393,11 @@ def plan(config, output):
             "resource_types": dict(
                 Counter(item["Type"] for item in template["Resources"].values())
             ),
-            "stack": stack_name(config, part),
+            "stack": (
+                config["organization"]["stack_set_name"]
+                if part == "core" and config["mode"] == "organization"
+                else stack_name(config, part)
+            ),
         }
     reviewed["effects"] = {
         "prepare": (
@@ -726,6 +730,9 @@ def prepare(args, config):
                 sha256=target["release_sha256"],
             )
         )
+        from . import cohort_scope
+
+        cohort_scope.check_install(args, config, native)
         # Include any required policy change in the same digest-pinned Core approval.
         # Complete read-only discovery before creating either exclusive review file.
         if target["artifact_bucket"] == artifacts._artifact_bucket_name(
@@ -823,8 +830,14 @@ def apply(args, config):
         )
     if record["kind"] == "stackset":
         native = native_args(args, config, record)
+        from . import cohort_scope
+
         claim = companion(args.plan, part, "apply-started.json")
+        separate = cohort_scope.separate(scope_arguments(config))
         if not claim.exists():
+            if separate:
+                reviewed = stackset_deploy.read_plan(native.plan, native.plan_sha256, applying=True)
+                cohort_scope.check_install(args, config, reviewed)
             if "runtime_access" in record:
                 from . import guided_runtime_access
 
@@ -836,6 +849,13 @@ def apply(args, config):
             read_json(claim).get("review_sha256") == args.review_sha256,
             "A different StackSet review was already attempted",
         )
+        if separate:
+            return stackset_deploy.apply(
+                native,
+                before_instances=lambda reviewed: cohort_scope.check_install(
+                    args, config, reviewed
+                ),
+            )
         return stackset_deploy.apply(native)
     session = own_session(target)
     cfn = aws_client(session, "cloudformation")

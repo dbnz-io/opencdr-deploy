@@ -279,6 +279,32 @@ owner to reconcile the change set and stack events before preparing another
 review. Previously approved plans gain no new permissions. A failed StackSet
 with retained resources needs separate recovery.
 
+### Install Core in additional accounts
+
+In `ocdr install core`, select one Region and only the new accounts. Keep
+your existing stage. If the default StackSet already covers other accounts,
+the guided review-first flow checks the existing StackSets and proposes a
+separate name such as `opencdr-prod-cohort-<id>`. The original membership,
+operation and recovery plan stay unchanged. A failed account still belongs to
+its original rollout until that membership is removed.
+
+Review the **StackSet name**, **AWS accounts** and any **Core ZIP access**
+change. The installer checks member stacks, fixed storage names from the
+selected release and registrations in the connected Fleet. The added reads
+include CloudFormation ListStackSets, ListStacks and DescribeStacks, DynamoDB
+DescribeTable and S3 GetBucketTagging. If a conflict or uncertain read blocks
+the review, check the reported account before continuing. Use `ocdr list core`
+to find an existing local plan. Resume the original plan for a deployment
+that has already started.
+
+If an interruption leaves the new StackSet empty, keep its original child
+plan, member profiles and approval. The wizard checks for an existing
+operation. If the result is uncertain, stop and reconcile it in CloudFormation.
+Only after confirming the exact empty StackSet has no operations or instances
+and resolving the reported conflict, use the [guided Core apply command](manual-installation.md)
+with the original child plan and review digests. It rechecks the members before
+requesting instances. Do not create another plan to bypass this check.
+
 ### Identify the failed rollout first
 
 Use `ocdr list core` to find an unfinished rollout, even if you previously

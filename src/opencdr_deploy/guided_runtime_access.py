@@ -227,7 +227,10 @@ def _recheck(session, cfn, args, native):
         deploy.read_plan(args.plan, args.plan_sha256, applying=True) == native,
         "Core release or approved StackSet plan changed. Check the original installation.",
     )
+    from . import cohort_scope
+
     deploy.reviewed_source(args.directory, native)
+    cohort_scope.recheck(cfn, scope)
     org = session.client("organizations", config=deploy.CONFIG)
     guide.require(
         deploy.verify_organization(org, scope) == native["organizational_parents"]

@@ -648,7 +648,10 @@ def _new_scope(row):
             **row,
             "state": "existing-installation",
             "message": (
-                "This stack already exists. Resume its original installation, or review "
+                "This StackSet name is already in use. Use ocdr list core to find its plan. "
+                "For additional accounts, select one Region and only new accounts."
+                if row["kind"] == "stackset-admin"
+                else "This stack already exists. Resume its original installation, or review "
                 "the existing stack before choosing a different environment."
             ),
         }
@@ -675,7 +678,9 @@ def _administrator(core, org, region, seed):
     )
 
 
-def _cohort_candidates(base, org, profiles, parents, regions, seed, *, forwarding=False):
+def _cohort_candidates(
+    base, org, profiles, parents, regions, seed, *, forwarding=False, streamlined=False
+):
     reports = []
     excluded = []
     candidates = []
@@ -692,16 +697,52 @@ def _cohort_candidates(base, org, profiles, parents, regions, seed, *, forwardin
             if org and len(regions) > 1 and not forwarding
             else org
         )
-        admin = _new_scope(_administrator(core, per_region_org, region, seed))
-        reports.append(admin)
+        admin = _administrator(core, per_region_org, region, seed)
+        members = {
+            account: _new_scope(
+                _check(profiles[account], account, region, seed, "member", core["stage"])
+            )
+            for account in accounts
+            if org and account in profiles
+        }
+        if (
+            streamlined
+            and per_region_org
+            and not forwarding
+            and len(regions) == 1
+            and per_region_org.get("enrollment_mode") == "review-first"
+            and per_region_org["stack_set_name"] == "opencdr-" + core["stage"]
+            and admin["state"] == "available"
+            and any(
+                check.get("action") == "cloudformation:DescribeStackSet"
+                and check.get("resource_state") == "present"
+                for check in admin.get("checks", [])
+            )
+            and all(a in members and members[a]["state"] == "available" for a in accounts)
+        ):
+            from . import cohort_scope
+
+            wizard.print_wrapped("Checking which accounts the existing StackSet covers…")
+            name = _read_with_sso(
+                per_region_org.get("management_profile") or core["profile"],
+                cohort_scope.select,
+                core,
+                per_region_org,
+                {a: profiles[a] for a in accounts},
+            )
+            per_region_org = {**per_region_org, "stack_set_name": name}
+            admin = _administrator(core, per_region_org, region, seed)
+            if _new_scope(admin)["state"] == "available":
+                wizard.print_wrapped(
+                    f"The existing StackSet covers other accounts. Review a separate StackSet "
+                    f"{name} for the selected accounts. The stage stays {core['stage']}. "
+                    "The original StackSet and its members stay unchanged."
+                )
+        admin = _new_scope(admin)
+        reports.extend([admin, *members.values()])
         selected = {}
         for account in accounts:
-            member = admin
-            if org and account in profiles:
-                member = _new_scope(
-                    _check(profiles[account], account, region, seed, "member", core["stage"])
-                )
-                reports.append(member)
+            member = members.get(account, admin)
             reasons = (
                 _scope_reasons(admin, member) if member is not admin else _scope_reasons(admin)
             )
@@ -845,6 +886,7 @@ def _gather_core(local, mode, fleet, requested_mode, *, core_only=False):
         requested,
         seed,
         forwarding=topology == "forward",
+        streamlined=core_only,
     )
     _display_preflight(reports)
     guide.require(candidates, "No deployment Region passed preflight for the selected accounts")
@@ -998,6 +1040,8 @@ def _display_plan(topology, fleet, cohorts, routes, excluded, *, core_only=False
     for cohort in cohorts:
         stage = cohort["config"]["core"]["stage"]
         print(f"  {cohort['region']} · stage {stage}")
+        if org := cohort["config"].get("organization"):
+            wizard.print_wrapped(f"StackSet · {org['stack_set_name']}", indent="    ")
         accounts = ", ".join(sorted(cohort["members"]))
         wizard.print_wrapped(f"AWS accounts: {accounts}", indent="    ")
 
