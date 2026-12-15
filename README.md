@@ -22,6 +22,15 @@ The tool is an orchestrator, not a second infrastructure engine. OpenCDR Core's
 [SOC operator walkthrough](https://github.com/dbnz-io/opencdr-deploy/blob/main/docs/operator-walkthrough.md). It gives one sequence
 of commands, expected results and troubleshooting, without requiring a Core clone.
 
+## Detection rules
+
+Run `ocdr rules` to choose one Core or a set of Fleet agents. Start with
+`ocdr rules packages` to compare packages, then use `ocdr rules status`
+and `ocdr rules coverage` to check installed rules and event sources.
+See [Manage detection rules](docs/rules.md) for changes, simulations and
+approval recovery. Guided edits need a newer Core than v1.3.1 or an
+existing owner grant that permits the requested change.
+
 ## Optional detection notifications
 
 Run `ocdr notifications setup` at the end of installation or later. Use

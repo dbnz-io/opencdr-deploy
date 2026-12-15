@@ -49,6 +49,7 @@ ocdr = "opencdr_deploy.cli:main"
 packages = ["src/opencdr_deploy"]
 
 [tool.hatch.build.targets.wheel.force-include]
+"docs/rules.md" = "opencdr_deploy/docs/rules.md"
 "docs/notifications.md" = "opencdr_deploy/docs/notifications.md"
 "docs/manual-installation.md" = "opencdr_deploy/docs/manual-installation.md"
 "docs/prebuilt-releases.md" = "opencdr_deploy/docs/prebuilt-releases.md"

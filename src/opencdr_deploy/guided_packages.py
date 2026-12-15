@@ -309,19 +309,22 @@ def _description(profile, catalog):
     }
 
 
-def _sources(profile):
-    requirements = profile.get("telemetry_requirements", [])
-    sources = {source for row in requirements for source in row["telemetry"]}
+def source_names(sources):
     names = {
         "cloudtrail-management-events": "CloudTrail management events",
         "cloudtrail-read-management-events": "CloudTrail read-only management events",
+        "cloudtrail-signin-events": "CloudTrail sign-in events",
         "cloudtrail-data-events": "CloudTrail data events",
         "guardduty-findings": "GuardDuty findings",
     }
+    return ", ".join(names.get(src, terminal_ui.clean(src)) for src in sorted(sources))
+
+
+def _sources(profile):
+    requirements = profile.get("telemetry_requirements", [])
+    sources = {source for row in requirements for source in row["telemetry"]}
     if sources:
-        listed = ", ".join(
-            names.get(source, terminal_ui.clean(source)) for source in sorted(sources)
-        )
+        listed = source_names(sources)
         say(f"Required event sources · {listed}")
     else:
         say("The package does not list its required event sources. Check with the Core owner.")
@@ -713,7 +716,7 @@ def _report(target, result):
     return {**target.deployment, **result}
 
 
-def configure(args, targets, *, results=None):
+def configure(args, targets, *, results=None, package_id=None):
     """One selection for the verified scope, independent outcomes for each physical Core."""
     wizard.heading("Detection packages")
     say("Checking the rules and review settings on each Core…")
@@ -742,11 +745,20 @@ def configure(args, targets, *, results=None):
     guide.require(len(resumed) <= 1, "Resume the individual package reviews with the Core owner.")
     if resumed:
         name = next(iter(resumed))
+        guide.require(
+            package_id in (None, name),
+            "A different package is under review. Resume the original selection first.",
+        )
         say("Continuing with the package from the original review.", color="36")
     else:
-        name = _choose(catalog)
+        name = package_id if package_id is not None else _choose(catalog)
+        guide.require(
+            name == "later" or name in _profiles(catalog),
+            "Choose a package from this Core release.",
+        )
     if name == "later":
         say("Package setup deferred. These empty catalogs have no rules for new events.")
+        say("Choose a package later with ocdr rules install.")
         results.extend({**item["target"].deployment, "state": "deferred"} for item in ready)
         return results
     profile = _profiles(catalog)[name]
@@ -825,6 +837,7 @@ def _run(args, plan=None, config=None, summary=None):
         say(f"Detection packages stored · {ready} of {len(results)} checked installations")
         if ready:
             say("Confirm that new events reach Core before relying on these detections.")
+            say("Run ocdr rules coverage to check event sources and alert settings.")
         if ready == len(results):
             return
         if summary is not None and any(

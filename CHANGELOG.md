@@ -2,6 +2,10 @@
 
 ## 0.15.0 (unreleased)
 
+- Add `ocdr rules` for package comparison, status, coverage and sample tests
+  across standalone Core and Fleet selections. Review edits, preserve custom
+  rules and alert preferences, and resume an interrupted owner review.
+
 - Offer optional, reviewed notifications at the end of installation. Configure
   one central destination per channel on Fleet or send directly from one Core.
 - Add guided setup, list, test, remove and resume commands. Private prompts
