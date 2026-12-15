@@ -19,13 +19,13 @@ ARCHIVED = "archived_installations"
 def configure(commands):
     listing = commands.add_parser(
         "list",
-        help="list local Fleet and Core records without AWS calls",
+        help="list local Fleet, Core or MCP records without AWS calls",
         description="List local installations and rollouts that need review. No AWS calls.",
         epilog="To resume a rollout, use ocdr install core --resume-rollout NAME.",
     )
     listing.add_argument(
         "kind",
-        choices=("fleet", "core", "all"),
+        choices=("fleet", "core", "mcp", "all"),
         nargs="?",
         help="filter by service, or use all to include history",
     )
@@ -38,14 +38,18 @@ def configure(commands):
     )
     remove = commands.add_parser(
         "remove",
-        help="remove one record locally or review an AWS uninstall",
-        description="Select a record and choose local removal or AWS review in the terminal. "
+        help="disconnect MCP, remove a local record or review an AWS uninstall",
+        description="MCP removal only changes local files. For Fleet or Core, choose local "
+        "removal or AWS review in the terminal. "
         "Use --name NAME --dry-run to check a rollout in AWS. Deletion requires confirmation.",
     )
-    remove.add_argument("kind", choices=("fleet", "core"))
-    remove.add_argument("--name", help="exact name or reference shown by ocdr list -a")
+    remove.add_argument("kind", choices=("fleet", "core", "mcp"))
+    remove.add_argument("--name", help="name from ocdr list -a or ocdr list mcp")
     scope = remove.add_mutually_exclusive_group()
-    scope.add_argument("--local", action="store_true", help="only remove the selected local record")
+    scope.add_argument(
+        "--local", action="store_true",
+        help="remove the local record only. For MCP, disconnect and keep the server installed",
+    )
     scope.add_argument(
         "--aws", action="store_true", help="review one AWS uninstall before approval"
     )
@@ -57,8 +61,8 @@ def configure(commands):
     remove.add_argument(
         "--dry-run",
         action="store_true",
-        help="inspect without writes. Outside a terminal use --name and select --local or "
-        "--aws. A Core rollout name needs no scope flag.",
+        help="inspect without writes. Outside a terminal use --name. Add --local or --aws "
+        "for individual Fleet and Core installations.",
     )
 
 
@@ -254,6 +258,10 @@ def _removal_records(records, path, name):
 
 
 def run(args, path):
+    if args.kind == "mcp":
+        from . import mcp_setup
+
+        return mcp_setup.run(args, path)
     guide.require(not args.deployment, "Use the name or reference from ocdr list.")
     guide.require(
         not Path(args.registry).expanduser().is_symlink(),

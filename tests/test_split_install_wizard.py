@@ -467,7 +467,7 @@ def test_install_connect_uses_only_saved_verified_fleet(tmp_path, monkeypatch, c
 
 
 def test_fleet_finish_offers_delegation_and_command_resumes_same_fleet(tmp_path, monkeypatch):
-    from opencdr_deploy import fleet_delegation, fleet_installation
+    from opencdr_deploy import fleet_delegation, fleet_installation, mcp_setup
 
     registry = tmp_path / "registry.json"
     monkeypatch.setattr(guided_wizard, "terminal", lambda: None)
@@ -478,6 +478,10 @@ def test_fleet_finish_offers_delegation_and_command_resumes_same_fleet(tmp_path,
     guide.private_write(fleet_installation.local_path(args), {})
     states = iter(["pending", "ready"])
     calls = []
+    offers = []
+    monkeypatch.setattr(
+        mcp_setup, "offer", lambda path, plan, *, fleet: offers.append((path, plan, fleet))
+    )
 
     def delegate(ref, path):
         calls.append((ref, path))
@@ -485,7 +489,11 @@ def test_fleet_finish_offers_delegation_and_command_resumes_same_fleet(tmp_path,
 
     def choose(label, options):
         assert label == "What next?"
-        assert list(options) == ["connect", "delegate", "core", "status", "notifications", "exit"]
+        assert list(options) == [
+            "connect", "delegate", "core", "status", "notifications", "mcp", "exit"
+        ]
+        if not offers:
+            return "mcp"
         return "exit" if calls else "delegate"
 
     monkeypatch.setattr(guided_wizard, "choose", choose)
@@ -493,4 +501,5 @@ def test_fleet_finish_offers_delegation_and_command_resumes_same_fleet(tmp_path,
     completed = {**original, "setup": "complete", "deployment_verified": True}
     assert guided_wizard.offer_core(registry, completed)["delegation"] == "pending"
     assert cli.main(["--registry", str(registry), "install", "delegate"]) == 0
+    assert offers == [(registry, original, True)]
     assert calls == [(original, registry)] * 2

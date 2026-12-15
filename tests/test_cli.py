@@ -71,7 +71,8 @@ def test_mcp_install_rejects_unsafe_version():
         deploy.mcp_package_spec("0.1.0 /tmp/package")
 
 
-def test_mcp_status_reports_absent_package(monkeypatch, capsys):
+def test_mcp_status_reports_absent_package(monkeypatch, capsys, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(deploy, "installed_mcp_version", lambda: None)
     assert deploy.main(["mcp", "status"]) == 1
     assert json.loads(capsys.readouterr().out) == {
@@ -82,7 +83,8 @@ def test_mcp_status_reports_absent_package(monkeypatch, capsys):
     }
 
 
-def test_mcp_status_reports_package_and_executable(monkeypatch, capsys):
+def test_mcp_status_reports_package_and_executable(monkeypatch, capsys, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(deploy, "installed_mcp_version", lambda: "0.1.0")
     monkeypatch.setattr(deploy, "mcp_executable", lambda: "/venv/bin/opencdr-mcp")
     assert deploy.main(["mcp", "status"]) == 0

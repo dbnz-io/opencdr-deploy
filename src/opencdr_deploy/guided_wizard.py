@@ -1717,6 +1717,7 @@ def _welcome(registry_path):
         except FleetManagerError as error:
             print_wrapped(_setup_error(error), color="33")
     choices["agent"] = "Connect an existing Core to Fleet Manager"
+    choices["mcp"] = "Connect an AI assistant (MCP)"
     choices["exit"] = "Exit"
     return choose("What would you like to do?", choices)
 
@@ -1777,6 +1778,10 @@ def _after_core(result, registry_path=None, *, fleet_reference=None):
         from . import notifications
 
         notifications.offer(registry_path, result)
+        if not installed:
+            from . import mcp_setup
+
+            mcp_setup.offer(registry_path, result)
     if registry_path and installed and result["setup"] == "complete":
         print_wrapped(
             "Optional · run ocdr install connect to connect this Fleet to the Control Plane."
@@ -1809,6 +1814,11 @@ def start(registry_path, requested_enrollment_mode=None, *, phase=None):
                 reference = fleet_wizard.last_installation(registry_path)
                 guide.require(reference, "Reopen the original Fleet installation to check it.")
                 return _connect(reference)
+            if choice == "mcp":
+                from . import mcp_setup
+
+                code = mcp_setup.start(registry_path)
+                return {"setup": "partial" if code else "exited"}
             if choice == "agent":
                 from . import guided_agent
 
@@ -1864,11 +1874,18 @@ def offer_core(registry_path, result, requested_enrollment_mode=None):
         options["status"] = "Check Fleet Manager status"
         if core is None and alerts != "missing":
             options["notifications"] = "Set up Fleet notifications (optional)"
+        if core is None:
+            options["mcp"] = "Connect an AI assistant (MCP)"
         options["exit"] = "Finish for now"
         try:
             step = choose("What next?", options)
             if step == "view":
                 fleet_wizard.view_connection(plan)
+                continue
+            if step == "mcp":
+                from . import mcp_setup
+
+                mcp_setup.offer(registry_path, plan, fleet=True)
                 continue
             if step == "notifications":
                 from . import notifications

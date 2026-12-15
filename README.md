@@ -433,32 +433,30 @@ history. Use `fleet worker-identity NAME` and the separate
 [principal handoff procedure](https://github.com/dbnz-io/opencdr/blob/main/docs/detection-handoffs.md) in the
 workspace for that review. These implementations still need live acceptance.
 
-## Install the optional MCP client
+## Connect an AI assistant to Fleet or Core
 
-OpenCDR's MCP management server is distributed independently and is not required
-by Core. Install it into the same Python environment as `ocdr`.
+Run `ocdr install mcp` to set up the optional
+[OpenCDR MCP server](https://github.com/dbnz-io/opencdr-mcp).
+Choose Fleet Manager for managed agents or standalone Core for one account.
+Start with **Observer** for read-only tools. Setup uses your existing AWS
+profile and grants no new permissions.
+
+Select Codex, Claude Code, Claude Desktop, Cursor or a JSON export for
+another app. Close the selected clients, review the local changes and
+approve the check. Restart the clients after setup.
 
 ```bash
-ocdr mcp install
-ocdr mcp status
-
-# Upgrade to the latest published release, or select an exact version.
-ocdr mcp install --upgrade
-ocdr mcp install --version 0.1.0
+ocdr list mcp
+ocdr mcp test
 ```
 
-If you installed the CLI with `pipx`, the MCP package goes into the same isolated
-environment and places `opencdr-mcp` beside `ocdr`. Use `--dry-run` to
-show the exact pip command without changing the environment.
+The list is local. The test starts MCP and reads deployment status for
+each saved connection. See [MCP setup and recovery](docs/mcp.md) for client
+paths, access levels, reconfiguration and removal. The older
+`ocdr mcp install` command only installs the package in the Python environment
+running `ocdr`.
 
-MCP 0.3.0 supports IAM-capable Core releases with an API URL, expected deployment
-identity and scoped AWS profile. Legacy API-key connections remain available for
-migration. Installation does not read
-credentials from the deployment registry or silently configure an MCP client.
-See the [opencdr-mcp documentation](https://github.com/dbnz-io/opencdr-mcp) for
-profiles and client registration.
-
-For local development:
+## Local development
 
 ```bash
 python3 -m venv .venv

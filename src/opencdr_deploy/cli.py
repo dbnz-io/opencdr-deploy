@@ -1499,6 +1499,7 @@ def build_parser() -> argparse.ArgumentParser:
             "ocdr install           Start or resume setup\n"
             "ocdr install fleet     Set up Fleet Manager\n"
             "ocdr install core      Monitor one or more AWS accounts\n"
+            "ocdr install mcp       Connect an AI assistant to Fleet or Core\n"
             "ocdr install connect   Connect Fleet to the Control Plane\n"
             "ocdr rules             Inspect, test and manage detection rules\n"
             "ocdr notifications     Set up or test alert destinations\n"
@@ -1622,7 +1623,11 @@ def build_parser() -> argparse.ArgumentParser:
     apply.add_argument("--artifact-root", default=str(DEFAULT_ARTIFACT_ROOT))
     apply.add_argument("--dry-run", action="store_true")
 
-    mcp = commands.add_parser("mcp", help="install or inspect the optional OpenCDR MCP client")
+    mcp = commands.add_parser(
+        "mcp",
+        help="manage AI client connections and the optional MCP server",
+        description="Start with ocdr install mcp. Use ocdr list mcp to see saved connections.",
+    )
     mcp_commands = mcp.add_subparsers(dest="mcp_command", required=True)
     mcp_install = mcp_commands.add_parser(
         "install", help="install opencdr-mcp into this Python environment"
@@ -1630,7 +1635,13 @@ def build_parser() -> argparse.ArgumentParser:
     mcp_install.add_argument("--version", help="install an exact PyPI version")
     mcp_install.add_argument("--upgrade", action="store_true", help="upgrade an existing install")
     mcp_install.add_argument("--dry-run", action="store_true")
-    mcp_commands.add_parser("status", help="show the installed MCP package and executable")
+    for task, label in (
+        ("setup", "add a connection or change its profile and AI clients"),
+        ("status", "check saved clients and deployment access, or show package status"),
+        ("test", "start MCP over stdio and check tools and the selected deployment"),
+    ):
+        action = mcp_commands.add_parser(task, help=label)
+        action.add_argument("--name", help="one connection from ocdr list mcp")
 
     artifacts.configure_parser(commands)
 
@@ -1762,8 +1773,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(values)
     if args.command == "doctor" and args.deployment is None:
         return cmd_local_doctor()
-    registry_path = _path(args.registry)
     try:
+        if (
+            getattr(args, "install_command", None) == "mcp"
+            or getattr(args, "mcp_command", None) == "setup"
+        ) and Path(args.registry).expanduser().is_symlink():
+            raise DeployError("Use a regular registry file for MCP discovery.")
+        registry_path = _path(args.registry)
+        if args.command == "mcp":
+            if args.mcp_command == "install":
+                return cmd_mcp(args)
+            from . import mcp_setup
+
+            return mcp_setup.run(args, registry_path)
         if args.command == "rules":
             from . import rule_cli
 
@@ -1843,8 +1865,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             return cmd_apply(args, registry, registry_path)
         if args.command == "release":
             return artifacts.run(args)
-        if args.command == "mcp":
-            return cmd_mcp(args)
         if not args.deployment:
             raise DeployError(f"{args.command!r} requires --deployment NAME")
         name = require_name(args.deployment)
