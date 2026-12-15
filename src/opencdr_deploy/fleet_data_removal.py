@@ -27,6 +27,7 @@ TABLES = {
     "RegistryTable": "agents",
     "StatusTable": "status",
     "ConfigurationTable": "configuration",
+    "NotificationTable": "notifications",
 }
 BUCKETS = {"LibraryBucket", "CaseBucket", "DetectionBucket"}
 ROW_KEYS = {"logical_id", "physical_id", "type", "action"}
@@ -205,13 +206,17 @@ def _eligible_table(ddb, identity, stack, item):
     )
     tagged = _lineage(_table_tags(ddb, item["resource_arn"]), identity, stack, item["logical_id"])
     _require(tagged or "deleted_at" in identity)
+    if item["logical_id"] == "NotificationTable":
+        uninstall_safety.notification_table_contract(ddb, table)
     return table
 
 
-def _table_work(ddb, item):
+def _table_work(session, ddb, item):
     logical = item["logical_id"]
     if logical in uninstall_safety._FIELDS:
-        uninstall_safety._check_work(ddb, item["resource_arn"], logical)
+        uninstall_safety._check_work(ddb, item["resource_arn"], logical, stack_id=item["stack_id"])
+    if logical == "NotificationTable":
+        uninstall_safety.require_no_notification_parameters(session, item["physical_id"])
 
 
 def _bucket_request(identity, item):
@@ -527,9 +532,9 @@ def _remove_bucket(s3, trail, identity, stack, item):
     _require(not _bucket_exists(s3, identity, stack, item, request), RECHECK)
 
 
-def _remove_table(ddb, identity, stack, item):
+def _remove_table(session, ddb, identity, stack, item):
     _eligible_table(ddb, identity, stack, item)
-    _table_work(ddb, item)
+    _table_work(session, ddb, item)
     _eligible_table(ddb, identity, stack, item)
     ddb.delete_table(TableName=item["resource_arn"])
     for attempt in range(MAX_TABLE_CHECKS):
@@ -581,7 +586,7 @@ def inventory(session, identity, resources):
                     table_id=table["TableId"],
                     created_at=_time(table["CreationDateTime"]).isoformat(),
                 )
-                _table_work(ddb, item)
+                _table_work(session, ddb, item)
             else:
                 s3 = aws_client(session, "s3")
                 created_at, event_id = _bucket_create_event(
@@ -604,7 +609,7 @@ def remove(session, identity, item):
         )
         verify_account(session, identity["account_id"])
         if item["type"] == TABLE:
-            _remove_table(aws_client(session, "dynamodb"), identity, stack, item)
+            _remove_table(session, aws_client(session, "dynamodb"), identity, stack, item)
         else:
             _remove_bucket(
                 aws_client(session, "s3"), aws_client(session, "cloudtrail"), identity, stack, item

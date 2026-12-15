@@ -22,6 +22,16 @@ The tool is an orchestrator, not a second infrastructure engine. OpenCDR Core's
 [SOC operator walkthrough](https://github.com/dbnz-io/opencdr-deploy/blob/main/docs/operator-walkthrough.md). It gives one sequence
 of commands, expected results and troubleshooting, without requiring a Core clone.
 
+## Optional detection notifications
+
+Run `ocdr notifications setup` at the end of installation or later. Use
+Fleet Manager for a shared destination or standalone Core for one account.
+Choose Slack, Discord, email via SNS, Security Hub, Jira or an HTTPS webhook.
+
+This feature needs a notification-capable service. Fleet v0.2.0 and Core v1.3.1
+lack this API. See [Notification setup and testing](docs/notifications.md)
+for version checks, permissions, test messages and removal.
+
 ## Install from source
 
 Run these commands from a checkout of this repository.

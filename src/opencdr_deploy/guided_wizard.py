@@ -1722,7 +1722,7 @@ def _after_core(result, registry_path=None, *, fleet_reference=None):
     from .guided_collection import offer_collection
 
     reference = fleet_reference
-    if registry_path and result.get("setup") == "complete":
+    if not reference and registry_path and result.get("setup") == "complete":
         try:
             reference = fleet_wizard.last_installation(registry_path)
         except regional_install.REGIONAL_FAILURES:
@@ -1735,6 +1735,10 @@ def _after_core(result, registry_path=None, *, fleet_reference=None):
         from .guided_execution import print_summary
 
         print_summary(result)
+    if registry_path and result["setup"] == "complete":
+        from . import notifications
+
+        notifications.offer(registry_path, result)
     if registry_path and installed and result["setup"] == "complete":
         print_wrapped(
             "Optional · run ocdr install connect to connect this Fleet to the Control Plane."
@@ -1817,11 +1821,18 @@ def offer_core(registry_path, result, requested_enrollment_mode=None):
         if not options:
             break
         options["status"] = "Check Fleet Manager status"
+        if core is None:
+            options["notifications"] = "Set up Fleet notifications (optional)"
         options["exit"] = "Finish for now"
         try:
             step = choose("What next?", options)
             if step == "view":
                 fleet_wizard.view_connection(plan)
+                continue
+            if step == "notifications":
+                from . import notifications
+
+                notifications.offer(registry_path, plan, fleet=True)
                 continue
             if step == "status":
                 fleet_wizard.check_status(plan)
@@ -1841,7 +1852,7 @@ def offer_core(registry_path, result, requested_enrollment_mode=None):
             )
             if selected.get("setup") in {"back", "fleet"}:
                 continue
-            core = _after_core(selected, fleet_reference=plan)
+            core = _after_core(selected, registry_path, fleet_reference=plan)
             if core.get("setup") != "complete" or not _used_fleet(core, plan):
                 break
         except Back:

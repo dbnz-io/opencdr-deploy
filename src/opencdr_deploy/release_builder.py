@@ -9,6 +9,56 @@ from pathlib import Path
 from .artifacts import PRODUCTS, sha256
 from .fleet_api import FleetManagerError
 
+NOTIFICATION_MAPPING = "NotificationStreamMapping"
+NOTIFICATION_WORKER = "NotificationDeliveryLambdaFunction"
+MAPPING_TYPE = "AWS::Lambda::EventSourceMapping"
+NOTIFICATION_RESOURCES = {"NotificationTable", NOTIFICATION_MAPPING, NOTIFICATION_WORKER}
+STREAM_ENABLED = {"Fn::If": ["DetectionPollingEnabled", True, False]}
+
+
+def notification_stream(resources, *, exporting=False):
+    """Only the native, filtered detection stream may follow Fleet polling."""
+    if NOTIFICATION_RESOURCES.isdisjoint(resources):
+        return False
+    try:
+        table = resources["NotificationTable"]
+        source = resources["DetectionTable"]["Properties"]
+        worker = resources[NOTIFICATION_WORKER]
+        env = worker["Properties"]["Environment"]["Variables"]
+        mapping = resources[NOTIFICATION_MAPPING]
+        props = mapping["Properties"]
+        (pattern,) = props["FilterCriteria"]["Filters"]
+        stream = {"Fn::GetAtt": ["DetectionTable", "StreamArn"]}
+        valid = (
+            table["Type"] == "AWS::DynamoDB::Table"
+            and table["DeletionPolicy"] == table["UpdateReplacePolicy"] == "Retain"
+            and source["StreamSpecification"] == {"StreamViewType": "KEYS_ONLY"}
+            and worker["Type"] == "AWS::Lambda::Function"
+            and env["NOTIFICATION_STACK_ID"] == {"Ref": "AWS::StackId"}
+            and env["NOTIFICATION_TABLE"] == {"Ref": "NotificationTable"}
+            and env["NOTIFICATION_STREAM_ARN"] == stream
+            and env["DETECTION_POLLING_ENABLED"] == {"Ref": "DetectionPollingEnabled"}
+            and mapping["Type"] == MAPPING_TYPE
+            and props["FunctionName"] == {"Fn::GetAtt": [NOTIFICATION_WORKER, "Arn"]}
+            and props["EventSourceArn"] == stream
+            and props["StartingPosition"] == "LATEST"
+            and json.loads(pattern["Pattern"])
+            == {
+                "eventName": ["INSERT"],
+                "dynamodb": {"Keys": {"sk": {"S": [{"prefix": "DETECTION#"}]}}},
+            }
+            and (
+                type(props["Enabled"]) is bool
+                if exporting
+                else json.dumps(props["Enabled"]) == json.dumps(STREAM_ENABLED)
+            )
+        )
+    except (KeyError, TypeError, ValueError):
+        valid = False
+    if not valid:
+        raise FleetManagerError("Fleet notification delivery is not bound to the polling switch.")
+    return True
+
 
 def export_release(
     template_path, runtime_path, destination, *, product, version, stage, region, account_id
@@ -253,6 +303,11 @@ def export_release(
                 resource["Properties"]["ScalingConfig"]["MaximumConcurrency"] = {
                     "Ref": "DetectionPollConcurrency"
                 }
+    if product == "opencdr-fleet-manager" and notification_stream(
+        template["Resources"], exporting=True
+    ):
+        # A compiled default must never start delivery on a newly created Fleet.
+        template["Resources"][NOTIFICATION_MAPPING]["Properties"]["Enabled"] = STREAM_ENABLED
     destination = Path(destination)
     destination.mkdir(parents=True, exist_ok=False)
     (destination / "template.json").write_text(json.dumps(template, indent=2) + "\n")

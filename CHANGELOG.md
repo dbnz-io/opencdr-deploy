@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.15.0 (unreleased)
+
+- Offer optional, reviewed notifications at the end of installation. Configure
+  one central destination per channel on Fleet or send directly from one Core.
+- Add guided setup, list, test, remove and resume commands. Private prompts
+  keep webhook credentials out of command arguments and local setup records.
+- Include Fleet delivery resources in collection review and storage checks.
+  Preserve Core package restrictions when adding a notification review.
+
 ## 0.14.0 (unreleased)
 
 - Use named guided approvals with a safe initial selection. Keep exact

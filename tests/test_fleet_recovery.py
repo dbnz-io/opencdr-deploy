@@ -85,7 +85,13 @@ def environment(monkeypatch):
         }
         tables[name] = table
         table_tags[table["TableArn"]] = tags(logical)
-    ddb.describe_table.side_effect = lambda TableName: {"Table": copy.deepcopy(tables[TableName])}
+
+    def describe_table(TableName):
+        if TableName not in tables:
+            raise error("ResourceNotFoundException")
+        return {"Table": copy.deepcopy(tables[TableName])}
+
+    ddb.describe_table.side_effect = describe_table
     ddb.list_tags_of_resource.side_effect = lambda ResourceArn: {
         "Tags": [{"Key": k, "Value": v} for k, v in table_tags[ResourceArn].items()]
     }
@@ -781,3 +787,22 @@ def test_recovered_cli_build_and_first_runtime_keep_storage_and_pause(
         assert "--param=pollingEnabled=false" in command
         assert "--param=detectionPollingEnabled=false" in command
         assert "--param=detectionEvidenceBucketName=" + BUCKET in command
+
+
+def test_notification_storage_cannot_be_imported_by_legacy_plan(environment):
+    env = environment
+    saved = plan(env)
+    env.tables[STACK + "-notifications"] = {"TableName": STACK + "-notifications"}
+    with pytest.raises(FleetManagerError, match="notification storage"):
+        plan(env)
+    with pytest.raises(FleetManagerError, match="notification storage"):
+        apply(env, saved)
+    env.cf.create_change_set.assert_not_called()
+    env.cf.execute_change_set.assert_not_called()
+
+
+def test_recovery_rejects_notification_stream_even_if_other_tables_match(environment):
+    template = plan(environment)["template"]
+    template["Resources"]["NotificationStreamMapping"] = {}
+    with pytest.raises(FleetManagerError, match="notification stream"):
+        recovery.verify_recovery_template(template, {})

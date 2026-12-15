@@ -473,3 +473,133 @@ def test_unexpired_provider_request_requires_wait():
         env.inspect()
     request["expires_at"] = {"N": "1"}
     assert env.inspect()[0]["action"] == "retain"
+
+
+def _wire(pk, sk, **columns):
+    return {
+        "pk": {"S": pk},
+        "sk": {"S": sk},
+        **{key: {"S": value} for key, value in columns.items()},
+    }
+
+
+@pytest.mark.parametrize("state", ["unknown", "pending", "queued", "sending", "future-state"])
+def test_pending_and_uncertain_notification_claims_block_uninstall(state):
+    from opencdr_deploy import uninstall_safety as safety
+
+    ddb = Mock()
+    ddb.scan.return_value = {
+        "Items": [_wire("ATTEMPT#email", "id", kind="delivery", request_id="id", state=state)]
+    }
+    with pytest.raises(FleetManagerError, match="uncertain Fleet notifications"):
+        safety._check_work(ddb, "table", "NotificationTable", stack_id=STACK)
+
+
+def test_notification_review_and_latest_pointers_require_closed_work_across_pages():
+    from opencdr_deploy import uninstall_safety as safety
+
+    ddb = Mock()
+    review = _wire("REVIEW", "token") | {"expires_at": {"N": "9999999999"}}
+    first = [_wire("LATEST#slack", "delivery", request_id="one"), review]
+    second = [
+        _wire("ATTEMPT#slack", "one", kind="delivery", request_id="one", state="accepted"),
+        _wire("ATTEMPT#slack", "two", kind="test", request_id="two", state="failed"),
+        _wire("NOTIFICATIONS", "CONFIG", stack_id=STACK) | {"targets": {"M": {}}},
+        _wire("CHANGE", "three")
+        | {"result": {"M": {"state": {"S": "removed"}, "request_id": {"S": "three"}}}},
+    ]
+    ddb.scan.return_value = {"Items": first}
+    with pytest.raises(FleetManagerError, match="reviews to expire"):
+        safety._check_work(ddb, "table", "NotificationTable", stack_id=STACK)
+    review["expires_at"]["N"] = "1"
+    with pytest.raises(FleetManagerError, match="uncertain Fleet notifications"):
+        safety._check_work(ddb, "table", "NotificationTable", stack_id=STACK)
+    ddb.scan.side_effect = [
+        {"Items": first, "LastEvaluatedKey": {"cursor": {"N": "1"}}},
+        {"Items": second},
+    ]
+    safety._check_work(ddb, "table", "NotificationTable", stack_id=STACK)
+
+
+def test_active_owner_policy_notification_approval_blocks_uninstall():
+    env = Inventory()
+    env.add("CaseTable", TABLE, "Retain")
+    kind = {"S": "fleet.notifications.setup"}
+    for key in ("kind", "content", "material"):
+        kind = {"M": {key: kind}}
+    rows = [
+        _wire("REVIEW#1", "PLAN") | {"binding": kind},
+        _wire("REVIEW#1", "META", state="approved") | {"expires_at": {"N": "9999999999"}},
+    ]
+    env.ddb.scan.return_value = {"Items": rows}
+    with pytest.raises(FleetManagerError, match="notification approvals"):
+        env.inspect("fleet")
+    rows[1]["state"] = {"S": "withdrawn"}
+    assert env.inspect("fleet")[0]["action"] == "retain"
+
+
+def test_native_fleet_stream_and_table_are_reviewed_without_tearing_down_credentials():
+    from test_artifacts import fleet_notifications
+
+    env = Inventory()
+    stack = "opencdr-fleet-manager-prod"
+    env.stack["StackId"] = STACK.replace("opencdr-test", stack)
+    name = stack + "-notifications"
+    resources = fleet_notifications()
+    resources["DetectionTable"]["DeletionPolicy"] = "Retain"
+    worker = resources["NotificationDeliveryLambdaFunction"]["Properties"]
+    worker["Environment"]["Variables"]["DETECTION_POLLING_ENABLED"] = {
+        "Ref": "DetectionPollingEnabled"
+    }
+    resources["NotificationStreamMapping"]["Properties"]["Enabled"] = {
+        "Fn::If": ["DetectionPollingEnabled", True, False]
+    }
+    for logical, resource in resources.items():
+        env.add(logical, resource["Type"])
+        if logical == "NotificationTable":
+            env.page[-1]["PhysicalResourceId"] = name
+    env.template["Resources"] = resources
+
+    ssm = Mock()
+    ssm.describe_parameters.return_value = {"Parameters": []}
+    previous = env.session.client.side_effect
+    env.session.client.side_effect = lambda service, **kw: (
+        ssm if service == "ssm" else previous(service, **kw)
+    )
+    original = env.ddb.describe_table.side_effect
+
+    def describe(TableName):
+        response = original(TableName)
+        if TableName == name:
+            response["Table"].update(
+                AttributeDefinitions=[
+                    {"AttributeName": key, "AttributeType": "S"} for key in ("pk", "sk")
+                ],
+                KeySchema=[
+                    {"AttributeName": "pk", "KeyType": "HASH"},
+                    {"AttributeName": "sk", "KeyType": "RANGE"},
+                ],
+            )
+        return response
+
+    env.ddb.describe_table.side_effect = describe
+    env.ddb.describe_time_to_live.return_value = {
+        "TimeToLiveDescription": {"TimeToLiveStatus": "ENABLED", "AttributeName": "expires_at"}
+    }
+    rows = env.inspect("fleet")
+    actions = {row["logical_id"]: row["action"] for row in rows}
+    assert actions == {
+        "DetectionTable": "retain",
+        "NotificationTable": "retain",
+        "NotificationDeliveryLambdaFunction": "delete",
+        "NotificationStreamMapping": "delete",
+    }
+    ssm.describe_parameters.assert_called_once()
+    ssm.describe_parameters.return_value = {"Parameters": [{"Name": "redacted"}]}
+    with pytest.raises(FleetManagerError, match="Parameter Store"):
+        env.inspect("fleet")
+    resources["NotificationTable"]["DeletionPolicy"] = "Delete"
+    with pytest.raises(FleetManagerError, match="notification delivery"):
+        env.inspect("fleet")
+    env.ddb.delete_table.assert_not_called()
+    ssm.delete_parameter.assert_not_called()

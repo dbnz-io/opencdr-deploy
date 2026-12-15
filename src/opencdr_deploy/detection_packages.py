@@ -157,7 +157,7 @@ def inventory(api, actor, catalog):
     )
     setup = report["review_setup"]
     effect = None
-    if setup == "empty" and "available" in states.values():
+    if setup in {"empty", "notification-only"} and "available" in states.values():
         effect = setup_effect(api.config["deployment"], actor)
     guide.require(
         digest(report["review_setup_effect"]) == digest(effect),

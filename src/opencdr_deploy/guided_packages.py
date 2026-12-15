@@ -170,10 +170,16 @@ def _problem(error):
 
 def _initialize(args, ready, profile, results):
     """Never change an existing owner's policy. New registry setup has a separate approval."""
-    empty = [item for item in ready if item["setup"] == "empty"]
+    empty = [item for item in ready if item["setup"] in ("empty", "notification-only")]
     if not empty:
         return
-    wizard.heading("First-time Core approval settings")
+    wizard.heading("Set up detection package approvals")
+    if any(item["setup"] == "notification-only" for item in empty):
+        say(
+            "Adding this package to your existing notification policy can invalidate earlier "
+            "setup reviews. Existing notification access will not be renewed.",
+            color="33",
+        )
     say("These Core installations have no package reviewers yet.")
     for item in empty:
         say(f"{item['target'].label} · {item['binding']['profile']}", color="36")
@@ -184,8 +190,8 @@ def _initialize(args, ready, profile, results):
         "share this access."
     )
     say(
-        "The Core policy stays in place after access expires. It permits package.apply "
-        "only and allows this identity to approve its own changes as sole reviewer. "
+        "The Core policy stays in place after access expires. It allows this identity "
+        "to approve its own package as sole reviewer. "
         "This step does not install rules or change AWS IAM.",
         color="33",
     )
@@ -193,12 +199,13 @@ def _initialize(args, ready, profile, results):
         args,
         "Set up package review for these installations?",
         {
-            "action": "Initialize a new package-only policy and 30-minute owner grant",
+            "action": "Grant one package for 30 minutes. Keep notification restrictions.",
             "allow_self_if_sole": True,
             "permissions": ["approve", "mutate", "read"],
             "targets": [
                 {
                     **item["binding"],
+                    "prior_review_setup": item["setup"],
                     "effect": packages.setup_effect(
                         item["target"].deployment, item["binding"]["actor"]
                     ),
@@ -218,7 +225,10 @@ def _initialize(args, ready, profile, results):
             actor = binding["actor"]
             states, setup = packages.inventory(api, actor, item["catalog"])
             guide.require(
-                setup == "empty" and states[profile["id"]] == "available",
+                setup == item["setup"]
+                and setup in ("empty", "notification-only")
+                and packages.read_authority(api, actor) == item["authority"]
+                and states[profile["id"]] == "available",
                 "Core setup changed. Check the owner's policy.",
             )
             body = {
@@ -233,7 +243,16 @@ def _initialize(args, ready, profile, results):
             grant = authority["grant"]
             guide.require(
                 packages.validate_authority(authority, scope, actor)
-                and grant["revision"] == authority["policy"]["rev"] == 1
+                and grant["revision"]
+                == authority["policy"]["rev"]
+                == item["authority"]["policy"]["rev"] + 1
+                and (
+                    setup == "empty"
+                    or all(
+                        grant.get(key) == item["authority"]["grant"][key]
+                        for key in ("notification_content_sha256", "notification_expires_at")
+                    )
+                )
                 and grant["permissions"] == ["approve", "mutate", "read"]
                 and grant["operations"] == ["package.apply"]
                 and grant["target_ids"] == [scope]
@@ -245,7 +264,11 @@ def _initialize(args, ready, profile, results):
                 and authority["policy"]["policy"]
                 == {
                     "reviewers": [actor],
-                    "operations": ["package.apply"],
+                    "operations": (
+                        ["configuration.write", "package.apply"]
+                        if setup == "notification-only"
+                        else ["package.apply"]
+                    ),
                     "allow_self_if_sole": True,
                     "emergency_actors": [],
                     "max_lifetime_seconds": 1800,
@@ -575,9 +598,35 @@ def _observe(target):
         set(states.values()) == {"available"} and _prior(target, "receipt") is None,
         "Existing rules differ. Ask the Core owner to review them. No rules replaced.",
     )
-    guide.require(setup in ("configured", "empty"), "Ask the owner to finish Core review setup.")
+    guide.require(
+        setup in ("configured", "empty", "notification-only"),
+        "Ask the owner to finish Core review setup.",
+    )
     authority = packages.read_authority(api, actor)
-    if setup == "empty":
+    if setup == "notification-only":
+        policy, grant = authority["policy"], authority["grant"]
+        prior = policy["policy"]
+        guide.require(
+            not attempt
+            and grant["actor"] == actor
+            and policy["rev"] == grant["revision"]
+            and policy["owner"] == grant["owner"] == packages.owner(target.deployment)
+            and policy["policy_sha256"] == digest(prior)
+            and prior
+            == {
+                "reviewers": [actor],
+                "operations": ["configuration.write"],
+                "allow_self_if_sole": True,
+                "emergency_actors": [],
+                "max_lifetime_seconds": 1800,
+            }
+            and grant["operations"] == []
+            and grant["permissions"] == []
+            and guide.matches(guide.SHA, grant["notification_content_sha256"]),
+            "Ask the owner to review the earlier notification policy.",
+        )
+        sole = True
+    elif setup == "empty":
         guide.require(
             authority == {"policy": {"rev": 0}, "grant": {"revision": 0}} and not attempt,
             "Check this Core's initial review settings.",
@@ -634,7 +683,7 @@ def _selection(item):
             packages.MISMATCH,
         )
         names.add(profile["id"])
-    if item["setup"] == "empty":
+    if item["setup"] in ("empty", "notification-only"):
         previous = _prior(target, "setup")
         if previous:
             names.add(previous["body"]["package_id"])
@@ -666,7 +715,7 @@ def _report(target, result):
 
 def configure(args, targets, *, results=None):
     """One selection for the verified scope, independent outcomes for each physical Core."""
-    wizard.heading("Final step · Detection packages")
+    wizard.heading("Detection packages")
     say("Checking the rules and review settings on each Core…")
     # Preserve earlier observations if another account pauses during a review or write.
     if results is None:

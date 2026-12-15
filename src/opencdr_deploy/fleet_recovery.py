@@ -15,6 +15,7 @@ import shlex
 from botocore.exceptions import ClientError, WaiterError
 
 from .fleet_api import FleetManagerError, aws_client, verify_account
+from .release_builder import NOTIFICATION_RESOURCES
 
 TABLES = {
     "RegistryTable": "agents",
@@ -57,10 +58,15 @@ def existing_stack(session, stage):
 def retained_tables(session, stage):
     result = {}
     dynamodb = aws_client(session, "dynamodb")
-    for logical, suffix in TABLES.items():
+    for logical, suffix in (TABLES | {"NotificationTable": "notifications"}).items():
         name = f"opencdr-fleet-manager-{stage}-{suffix}"
         try:
             result[logical] = dynamodb.describe_table(TableName=name)["Table"]
+            if logical == "NotificationTable":
+                raise FleetManagerError(
+                    "Retained Fleet notification storage needs separate review. "
+                    "Keep polling paused. These settings cannot move to another stack."
+                )
         except ClientError as error:
             if error.response["Error"].get("Code") != "ResourceNotFoundException":
                 raise
@@ -710,6 +716,10 @@ def apply_recovery(session, plan, *, expected_digest):
 
 def verify_recovery_template(template, config):
     """Reject the first runtime package if it would replace/reconfigure storage."""
+    if not NOTIFICATION_RESOURCES.isdisjoint(template["Resources"]):
+        raise FleetManagerError(
+            "Recovery cannot verify the Fleet notification stream. Keep polling paused."
+        )
     omitted = object()
 
     def resolve(value):

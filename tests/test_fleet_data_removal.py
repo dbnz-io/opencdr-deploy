@@ -552,3 +552,106 @@ def test_multipart_upload_with_remaining_parts_keeps_the_bucket(aws):
     aws.s3.abort_multipart_upload.assert_called_once_with(**BUCKET_ARGS, **upload)
     aws.s3.delete_objects.assert_not_called()
     aws.s3.delete_bucket.assert_not_called()
+
+
+@pytest.fixture
+def notification_storage(aws):
+    name = STACK + "-notifications"
+    row = TABLE_ROW | {"logical_id": "NotificationTable", "physical_id": name}
+    aws.table.update(
+        TableName=name,
+        TableArn=TABLE_ARN.replace(TABLE, name),
+        AttributeDefinitions=[{"AttributeName": key, "AttributeType": "S"} for key in ("pk", "sk")],
+        KeySchema=[
+            {"AttributeName": "pk", "KeyType": "HASH"},
+            {"AttributeName": "sk", "KeyType": "RANGE"},
+        ],
+    )
+    aws.ddb.list_tags_of_resource.return_value = {"Tags": tags("NotificationTable")}
+    aws.ddb.describe_time_to_live.return_value = {
+        "TimeToLiveDescription": {"TimeToLiveStatus": "ENABLED", "AttributeName": "expires_at"}
+    }
+    aws.ssm = Mock()
+    aws.ssm.describe_parameters.return_value = {"Parameters": []}
+    original = aws.session.client.side_effect
+    aws.session.client.side_effect = lambda service, **kw: (
+        aws.ssm if service == "ssm" else original(service, **kw)
+    )
+    return row
+
+
+def test_notification_table_exact_scope_no_parameter_values_or_deletes(aws, notification_storage):
+    aws.ssm.describe_parameters.side_effect = [
+        {"Parameters": [], "NextToken": "next"},
+        {"Parameters": []},
+        {"Parameters": []},
+    ]
+    item = one(aws, notification_storage)
+    assert aws.ssm.describe_parameters.call_args.kwargs == {
+        "ParameterFilters": [
+            {
+                "Key": "Name",
+                "Option": "BeginsWith",
+                "Values": ["/opencdr-fleet-manager/prod/notifications/"],
+            }
+        ],
+        "NextToken": "next",
+    }
+    aws.ddb.describe_table.side_effect = [
+        {"Table": aws.table},
+        {"Table": aws.table},
+        error("DescribeTable", "ResourceNotFoundException"),
+    ]
+    removal.remove(aws.session, DEAD, item)
+    aws.ddb.delete_table.assert_called_once_with(TableName=aws.table["TableArn"])
+    assert aws.ssm.describe_parameters.call_count == 3
+    assert all(c[0] == "describe_parameters" for c in aws.ssm.method_calls)
+
+
+@pytest.mark.parametrize(
+    "block",
+    ["credential", "no-access", "token-loop", "unknown", "ttl", "shape", "active", "wrong-stack"],
+)
+def test_notification_removal_rechecks_after_review(aws, notification_storage, block):
+    item = one(aws, notification_storage)
+    if block == "credential":
+        aws.ssm.describe_parameters.return_value = {"Parameters": [{"Name": "redact-this"}]}
+    elif block == "no-access":
+        aws.ssm.describe_parameters.side_effect = error("DescribeParameters", "AccessDenied")
+    elif block == "token-loop":
+        aws.ssm.describe_parameters.return_value = {"Parameters": [], "NextToken": "same"}
+    elif block == "unknown":
+        aws.ddb.scan.return_value = {
+            "Items": [
+                {
+                    "pk": {"S": "ATTEMPT#slack"},
+                    "sk": {"S": "1"},
+                    "kind": {"S": "test"},
+                    "request_id": {"S": "1"},
+                    "state": {"S": "unknown"},
+                }
+            ]
+        }
+    elif block == "ttl":
+        aws.ddb.describe_time_to_live.return_value["TimeToLiveDescription"]["TimeToLiveStatus"] = (
+            "DISABLED"
+        )
+    elif block == "shape":
+        aws.table["KeySchema"].pop()
+    else:
+        target = {"slack": {"M": {}}} if block == "active" else {}
+        aws.ddb.scan.return_value = {
+            "Items": [
+                {
+                    "pk": {"S": "NOTIFICATIONS"},
+                    "sk": {"S": "CONFIG"},
+                    "stack_id": {"S": STACK_ID if block == "active" else STACK_ID + "-other"},
+                    "targets": {"M": target},
+                }
+            ]
+        }
+    with pytest.raises(FleetManagerError) as info:
+        removal.remove(aws.session, DEAD, item)
+    assert "redact-this" not in str(info.value)
+    assert "provider-private-detail" not in str(info.value)
+    assert_no_storage_writes(aws)

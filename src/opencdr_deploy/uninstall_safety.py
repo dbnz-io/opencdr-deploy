@@ -13,6 +13,7 @@ import time
 from botocore.exceptions import BotoCoreError, ClientError
 
 from .fleet_api import FleetManagerError, aws_client
+from .release_builder import notification_stream
 from .stackset_activation import STACK_ID as MEMBER_STACK_ID
 from .stackset_deploy import partition
 from .storage_bindings import METADATA_KEY
@@ -133,6 +134,11 @@ def _active_resources(stack, template):
 
 def _inventory(cfn, stack, template, part):
     expected = _active_resources(stack, template)
+    if part == "fleet" and notification_stream(template["Resources"]):
+        _require(
+            notification_stream(expected),
+            "Verify the active notification stream and retained table before uninstalling.",
+        )
     rows, physical, tokens = {}, set(), set()
     request = {"StackName": stack["StackId"]}
     error = "Incomplete or ambiguous CloudFormation resource inventory."
@@ -166,6 +172,11 @@ def _inventory(cfn, stack, template, part):
                 ),
                 f"Unsupported teardown policy or resource for {logical}. Review it separately.",
             )
+            if part == "fleet" and logical == "NotificationTable":
+                _require(
+                    name == stack["StackId"].split("/")[1] + "-notifications",
+                    "Fleet notification table does not belong to this stack.",
+                )
             rows[logical] = {
                 "logical_id": logical,
                 "physical_id": name,
@@ -196,6 +207,7 @@ _FIELDS = {
     "DetectionFeedTable": "pending deployment_pending lease_token state",
     "DetectionTable": "consumer_receipt_id handoff_pending_request reconciliation_pending_request",
     "CaseTable": "pk sk state attempt_id case_id effect_id expires_at",
+    "NotificationTable": "pk sk state request_id kind targets result stack_id expires_at",
 }
 
 
@@ -207,6 +219,10 @@ def _scan(ddb, name, logical):
         "ProjectionExpression": ", ".join(fields),
         "ExpressionAttributeNames": fields,
     }
+    if logical == "CaseTable":
+        # Owner-policy reviews live in Cases. Read only their operation kind.
+        fields.update({"#b": "binding", "#m": "material", "#c": "content", "#k": "kind"})
+        args["ProjectionExpression"] += ", #b.#m.#c.#k"
     seen = set()
     for _ in range(1000):
         page = ddb.scan(**args)
@@ -223,7 +239,103 @@ def _scan(ddb, name, logical):
     raise FleetManagerError(f"Inventory limit reached for {logical}. Review it separately.")
 
 
-def _check_work(ddb, name, logical):
+def notification_table_contract(ddb, table):
+    ttl = ddb.describe_time_to_live(TableName=table["TableName"])["TimeToLiveDescription"]
+    _require(
+        table["KeySchema"]
+        == [
+            {"AttributeName": "pk", "KeyType": "HASH"},
+            {"AttributeName": "sk", "KeyType": "RANGE"},
+        ]
+        and sorted(table["AttributeDefinitions"], key=lambda item: item["AttributeName"])
+        == [
+            {"AttributeName": "pk", "AttributeType": "S"},
+            {"AttributeName": "sk", "AttributeType": "S"},
+        ]
+        and not table.get("GlobalSecondaryIndexes")
+        and not table.get("LocalSecondaryIndexes")
+        and not table.get("StreamSpecification", {}).get("StreamEnabled")
+        and ttl.get("TimeToLiveStatus") == "ENABLED"
+        and ttl.get("AttributeName") == "expires_at",
+        "Verify the original Fleet notification table and its expiration policy.",
+    )
+
+
+def require_no_notification_parameters(session, name):
+    """Metadata only. The installer cannot delete credentials from Parameter Store."""
+    match = re.fullmatch(r"opencdr-fleet-manager-([a-z][a-z0-9-]{0,31})-notifications", name)
+    _require(match, "Cannot verify the Fleet notification parameter path.")
+    prefix = f"/opencdr-fleet-manager/{match[1]}/notifications/"
+    args = {"ParameterFilters": [{"Key": "Name", "Option": "BeginsWith", "Values": [prefix]}]}
+    message = "Cannot verify notification credentials. Check ssm:DescribeParameters access."
+    try:
+        client = aws_client(session, "ssm")
+        seen = set()
+        for _ in range(100):
+            page = client.describe_parameters(**args)
+            _require(isinstance(page.get("Parameters"), list), message)
+            _require(
+                not page["Parameters"],
+                "Review Fleet notification credentials in Parameter Store before uninstalling.",
+            )
+            token = page.get("NextToken")
+            if token is None:
+                return
+            _require(isinstance(token, str) and token and token not in seen, message)
+            args["NextToken"] = token
+            seen.add(token)
+    except _READ_FAILURES:
+        raise FleetManagerError(message) from None
+    raise FleetManagerError(message)
+
+
+def _notification_work(ddb, name, stack_id):
+    message = "Reconcile pending or uncertain Fleet notifications before uninstalling."
+    latest, completed = set(), set()
+    for row in _scan(ddb, name, "NotificationTable"):
+        pk, sk = row["pk"]["S"], row["sk"]["S"]
+        _require(sk, message)
+        if pk == "NOTIFICATIONS":
+            _require(
+                sk == "CONFIG" and row.get("stack_id") == {"S": stack_id} and stack_id,
+                "The notification settings belong to an unverified Fleet stack.",
+            )
+            _require(
+                row.get("targets") == {"M": {}},
+                "Remove configured Fleet notification destinations before uninstalling.",
+            )
+        elif pk == "REVIEW":
+            _require(
+                0 < int(row["expires_at"]["N"]) <= time.time(),
+                "Wait for active notification reviews to expire before uninstalling.",
+            )
+        elif pk == "CHANGE":
+            result = row["result"]["M"]
+            _require(
+                result.get("request_id") == {"S": sk}
+                and result["state"]["S"] in {"saved", "removed"},
+                message,
+            )
+        elif pk.startswith("ATTEMPT#"):
+            kind = row["kind"]["S"]
+            _require(
+                row.get("request_id") == {"S": sk}
+                and kind in {"delivery", "test"}
+                and row["state"]["S"] in {"accepted", "failed"},
+                message,
+            )
+            completed.add((pk.removeprefix("ATTEMPT#"), kind, sk))
+        elif pk.startswith("LATEST#"):
+            latest.add((pk.removeprefix("LATEST#"), sk, row["request_id"]["S"]))
+        else:
+            raise FleetManagerError(message)
+    _require(latest <= completed, message)
+
+
+def _check_work(ddb, name, logical, *, stack_id=None):
+    if logical == "NotificationTable":
+        return _notification_work(ddb, name, stack_id)
+    notification_reviews, closed_reviews = set(), set()
     claims, results = {}, {}
     for row in _scan(ddb, name, logical):
         status = row.get("status", {}).get("S")
@@ -267,6 +379,25 @@ def _check_work(ddb, name, logical):
             )
         elif logical == "CaseTable":
             pk = row["pk"]["S"]
+            if pk.startswith("REVIEW#"):
+                if sk == "PLAN":
+                    kind = (
+                        row.get("binding", {})
+                        .get("M", {})
+                        .get("material", {})
+                        .get("M", {})
+                        .get("content", {})
+                        .get("M", {})
+                        .get("kind", {})
+                        .get("S", "")
+                    )
+                    if kind.startswith("fleet.notifications."):
+                        notification_reviews.add(pk)
+                elif sk == "META" and (
+                    state in {"withdrawn", "rejected"}
+                    or 0 < int(row.get("expires_at", {}).get("N", 0)) <= time.time()
+                ):
+                    closed_reviews.add(pk)
             if pk.startswith("PROVIDER_REQUEST#"):
                 # Even an unclaimed, unexpired authorization can create new work.
                 _require(int(row["expires_at"]["N"]) <= time.time(), message)
@@ -285,10 +416,14 @@ def _check_work(ddb, name, logical):
                         message,
                     )
                     results[pk] = identity
+    _require(
+        notification_reviews <= closed_reviews,
+        "Review pending Fleet notification approvals before uninstalling.",
+    )
     _require(claims == results, "Reconcile provider claims with their original results first.")
 
 
-def _table(session, row, account, *, retained_only):
+def _table(session, row, account, *, retained_only, stack_id=None):
     ddb = aws_client(session, "dynamodb")
     name, logical = row["physical_id"], row["logical_id"]
     table = ddb.describe_table(TableName=name)["Table"]
@@ -312,7 +447,11 @@ def _table(session, row, account, *, retained_only):
             "with DeletionPolicy Retain before uninstalling.",
         )
     elif not retained_only and logical in _FIELDS:
-        _check_work(ddb, name, logical)
+        if logical == "NotificationTable":
+            notification_table_contract(ddb, table)
+        _check_work(ddb, name, logical, stack_id=stack_id)
+        if logical == "NotificationTable":
+            require_no_notification_parameters(session, name)
 
 
 def _empty_bucket(s3, request, logical):
@@ -340,10 +479,10 @@ def _empty_bucket(s3, request, logical):
     )
 
 
-def _check_storage(session, row, account, *, retained_only=False):
+def _check_storage(session, row, account, *, retained_only=False, stack_id=None):
     name, kind = row["physical_id"], row["type"]
     if kind == _TABLE:
-        _table(session, row, account, retained_only=retained_only)
+        _table(session, row, account, retained_only=retained_only, stack_id=stack_id)
     elif kind == _BUCKET:
         s3 = aws_client(session, "s3")
         request = {"Bucket": name, "ExpectedBucketOwner": account}
@@ -446,7 +585,7 @@ def inspect_resources(session, cfn, stack, template, part, *, stackset_recovery_
                 _require_unused_export(cfn, output["ExportName"])
         resources = _inventory(cfn, stack, template, part)
         for row in resources:
-            _check_storage(session, row, account)
+            _check_storage(session, row, account, stack_id=stack["StackId"])
         return resources
     except _READ_FAILURES as exc:
         raise FleetManagerError(

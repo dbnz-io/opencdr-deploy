@@ -19,6 +19,7 @@ from .artifacts import load_release
 from .deployment_template import materialize
 from .detection_activation import DRAIN_SECONDS, require_paused, resource_ids, template_body
 from .fleet_api import FleetManagerError, aws_client, verify_account
+from .release_builder import NOTIFICATION_RESOURCES
 from .storage_snapshot import canonical, sha256
 
 SCHEMA = "opencdr.storage-quarantine/1"
@@ -139,6 +140,13 @@ def require_unlocked(session, stack):
         )
 
 
+def _verify_runtime(mode, template):
+    if mode == "fleet" and not NOTIFICATION_RESOURCES.isdisjoint(template["Resources"]):
+        raise FleetManagerError(
+            "Fleet notification delivery requires separate recovery review. Keep polling paused."
+        )
+
+
 def inventory(
     session, *, stack_name, directory, release_sha256, bucket, account_id, region, reason
 ):
@@ -161,6 +169,7 @@ def inventory(
     if stack_name != manifest["product"] + "-" + stage:
         raise FleetManagerError("Recovery target does not match the pinned installation")
     live = template_body(cfn, StackName=stack_name)
+    _verify_runtime(mode, live)
     from .storage_bindings import current_binding, verify_physical
 
     binding = current_binding(live)
@@ -359,10 +368,12 @@ def verify_source(session, plan, *, frozen=False):
     lambdas = aws_client(session, "lambda")
     ddb = aws_client(session, "dynamodb")
     stack = cfn.describe_stacks(StackName=plan["stack_name"])["Stacks"][0]
+    source = template_body(cfn, StackName=plan["stack_name"])
+    _verify_runtime(plan["mode"], source)
     if (
         stack["StackId"] != plan["stack_id"]
         or stack["StackStatus"] not in {"CREATE_COMPLETE", "UPDATE_COMPLETE"}
-        or sha256(template_body(cfn, StackName=plan["stack_name"])) != plan["template_sha256"]
+        or sha256(source) != plan["template_sha256"]
     ):
         raise FleetManagerError("Recovery source deployment changed after review")
     if plan["mode"] == "core":

@@ -16,6 +16,7 @@ _FLEET_NAMES = {
         "detections",
         "cases",
         "library",
+        "notifications",
     )
 }
 _UNVERIFIED = (

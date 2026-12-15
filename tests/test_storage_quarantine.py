@@ -214,3 +214,18 @@ def test_normal_deployment_cannot_enter_an_active_quarantine(system):
     q.freeze(session, plan, sha256(plan))
     with pytest.raises(FleetManagerError, match="storage recovery owns"):
         q.require_unlocked(session, stack)
+
+
+@pytest.mark.parametrize(
+    "logical",
+    ["NotificationTable", "NotificationStreamMapping", "NotificationDeliveryLambdaFunction"],
+)
+def test_old_quarantine_contract_cannot_freeze_or_resume_notification_delivery(system, logical):
+    session, plan, *_ = system
+    plan["mode"] = "fleet"
+    template = {"Resources": {logical: {}}}
+    plan["template_sha256"] = sha256(template)
+    session.client("cloudformation").get_template.return_value = {"TemplateBody": template}
+    with pytest.raises(FleetManagerError, match="notification delivery"):
+        q.verify_source(session, plan)
+    session.client("lambda").update_event_source_mapping.assert_not_called()

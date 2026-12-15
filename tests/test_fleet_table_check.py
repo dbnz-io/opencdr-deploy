@@ -38,6 +38,7 @@ def test_only_reports_exact_matching_names_in_sorted_logical_order():
         "DetectionTable": "detections",
         "CaseTable": "cases",
         "LibraryTable": "library",
+        "NotificationTable": "notifications",
     }
     template = {"Resources": {key: resource(value) for key, value in suffixes.items()}}
     session = Mock()
@@ -53,6 +54,7 @@ def test_only_reports_exact_matching_names_in_sorted_logical_order():
         "CaseTable",
         "DetectionTable",
         "LibraryTable",
+        "NotificationTable",
         "RegistryTable",
         "RolloutTable",
     )

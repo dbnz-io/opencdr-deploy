@@ -116,7 +116,58 @@ def test_unknown_manifest_is_rejected_before_aws_calls(tmp_path):
         load_release(tmp_path, "0" * 64)
 
 
-def test_fleet_export_keeps_schedule_and_runtime_interval_bound_together(tmp_path):
+def fleet_notifications():
+    stream = {"Fn::GetAtt": ["DetectionTable", "StreamArn"]}
+    worker = "NotificationDeliveryLambdaFunction"
+    return {
+        "NotificationTable": {
+            "Type": "AWS::DynamoDB::Table",
+            "DeletionPolicy": "Retain",
+            "UpdateReplacePolicy": "Retain",
+        },
+        "DetectionTable": {
+            "Type": "AWS::DynamoDB::Table",
+            "Properties": {"StreamSpecification": {"StreamViewType": "KEYS_ONLY"}},
+        },
+        worker: {
+            "Type": "AWS::Lambda::Function",
+            "Properties": {
+                "Code": {"S3Bucket": "build", "S3Key": "runtime.zip"},
+                "Environment": {
+                    "Variables": {
+                        "DETECTION_POLL_INTERVAL_MINUTES": "2",
+                        "DETECTION_POLLING_ENABLED": "true",
+                        "NOTIFICATION_STACK_ID": {"Ref": "AWS::StackId"},
+                        "NOTIFICATION_TABLE": {"Ref": "NotificationTable"},
+                        "NOTIFICATION_STREAM_ARN": stream,
+                    }
+                },
+            },
+        },
+        "NotificationStreamMapping": {
+            "Type": "AWS::Lambda::EventSourceMapping",
+            "Properties": {
+                "FunctionName": {"Fn::GetAtt": [worker, "Arn"]},
+                "EventSourceArn": stream,
+                "Enabled": True,
+                "StartingPosition": "LATEST",
+                "FilterCriteria": {
+                    "Filters": [
+                        {
+                            "Pattern": (
+                                '{"eventName":["INSERT"],"dynamodb":{"Keys":'
+                                '{"sk":{"S":[{"prefix":"DETECTION#"}]}}}}'
+                            )
+                        }
+                    ]
+                },
+            },
+        },
+    }
+
+
+@pytest.mark.parametrize("notifications", [False, True])
+def test_fleet_export_keeps_schedule_and_runtime_interval_bound_together(tmp_path, notifications):
     bootstrap_role = {
         "Type": "String",
         "Default": "",
@@ -129,6 +180,7 @@ def test_fleet_export_keeps_schedule_and_runtime_interval_bound_together(tmp_pat
             {
                 "Parameters": {"PlatformBootstrapRoleArn": bootstrap_role},
                 "Resources": {
+                    **(fleet_notifications() if notifications else {}),
                     "PollLambdaFunction": {
                         "Type": "AWS::Lambda::Function",
                         "Properties": {
@@ -183,6 +235,18 @@ def test_fleet_export_keeps_schedule_and_runtime_interval_bound_together(tmp_pat
         account_id="111111111111",
     )
     _, template = load_release(result["directory"], result["sha256"])
+    resources = template["Resources"]
+    if notifications:
+        assert template["Parameters"]["DetectionPollingEnabled"]["Default"] == "false"
+        assert resources["NotificationStreamMapping"]["Properties"]["Enabled"] == {
+            "Fn::If": ["DetectionPollingEnabled", True, False]
+        }
+        worker = resources["NotificationDeliveryLambdaFunction"]
+        assert worker["Properties"]["Environment"]["Variables"]["DETECTION_POLLING_ENABLED"] == {
+            "Ref": "DetectionPollingEnabled"
+        }
+    else:
+        assert "NotificationStreamMapping" not in resources
     assert template["Parameters"]["PlatformBootstrapRoleArn"] == bootstrap_role
     from opencdr_deploy.fleet_recovery import pinned_bucket_name
 

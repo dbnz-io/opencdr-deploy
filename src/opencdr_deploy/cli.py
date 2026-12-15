@@ -1500,6 +1500,7 @@ def build_parser() -> argparse.ArgumentParser:
             "ocdr install fleet     Set up Fleet Manager\n"
             "ocdr install core      Monitor one or more AWS accounts\n"
             "ocdr install connect   Connect Fleet to the Control Plane\n"
+            "ocdr notifications     Set up or test alert destinations\n"
             "ocdr list              Show local records without checking AWS\n"
             "ocdr remove --help     Review removal options"
         ),
@@ -1514,8 +1515,9 @@ def build_parser() -> argparse.ArgumentParser:
         dest="command", title="Commands", metavar="COMMAND", required=True
     )
 
-    from . import guided_install, installation_commands
+    from . import guided_install, installation_commands, notifications
 
+    notifications.configure(commands)
     guided_install.configure(commands)
     installation_commands.configure(commands)
     configure_fleet_parser(commands)
@@ -1760,6 +1762,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return cmd_local_doctor()
     registry_path = _path(args.registry)
     try:
+        if args.command == "notifications":
+            from . import notifications
+
+            return notifications.run(args, registry_path)
         if args.command in {"list", "remove"}:
             from . import installation_commands
 

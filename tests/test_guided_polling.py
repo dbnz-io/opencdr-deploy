@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from test_artifacts import fleet_notifications
 from test_guided_collection import NAME, ROUTE, _paused, saved  # noqa: F401
 from test_guided_fleet_reuse import (
     FLEET_STACK,
@@ -45,7 +46,7 @@ def _template():
 
 
 @pytest.fixture
-def setup(fleet, saved, monkeypatch, tmp_path):  # noqa: F811
+def setup(fleet, saved, monkeypatch, tmp_path, request):  # noqa: F811
     _, services, _, _ = fleet
     target = {
         **guide.part_scope(saved.config["fleet"]),
@@ -58,6 +59,22 @@ def setup(fleet, saved, monkeypatch, tmp_path):  # noqa: F811
     reference = guide.plan(config, tmp_path / "fleet.json")
     args = fleet_wizard.plan_args(reference)
     template = _template()
+    settings = None
+    if getattr(request, "param", None) == "notifications":
+        template["Resources"].update(delivery_resources())
+        settings = {
+            "deployment": {
+                "account_id": target["account_id"],
+                "home_region": target["region"],
+                "stage": target["stage"],
+            },
+            "version": 1,
+            "supported": ["slack"],
+            "revision": 1,
+            "owner_review_required": False,
+            "collection_enabled": False,
+            "channels": [{"channel": "slack", "agents": ["*"], "severities": ["HIGH"]}],
+        }
     guide.private_write(
         guide.companion(args.plan, "fleet", "review.json"),
         {
@@ -98,6 +115,9 @@ def setup(fleet, saved, monkeypatch, tmp_path):  # noqa: F811
 
     def get(request, **kwargs):
         assert request.get_method() == "GET"
+        if request.full_url.endswith("/v1/notifications"):
+            assert settings is not None
+            return Response(200, settings)
         if request.full_url.endswith(ROUTE + "/detections/recover"):
             return Response(200, context)
         return api(request, **kwargs)
@@ -148,7 +168,14 @@ def setup(fleet, saved, monkeypatch, tmp_path):  # noqa: F811
                         "Replacement": "False",
                         "Scope": ["Properties"],
                         "Details": [
-                            {"Target": {"Name": "State" if name == poll.RULE else "Environment"}}
+                            {
+                                "Target": {
+                                    "Name": {
+                                        poll.RULE: "State",
+                                        poll.NOTIFICATION_MAPPING: "Enabled",
+                                    }.get(name, "Environment")
+                                }
+                            }
                         ],
                     },
                 }
@@ -196,6 +223,7 @@ def setup(fleet, saved, monkeypatch, tmp_path):  # noqa: F811
         proof=proof,
         registry=registry,
         context=context,
+        settings=settings,
         reference=reference,
         template=template,
     )
@@ -459,3 +487,61 @@ def test_readback_fails_closed_on_unrelated_drift(setup, drift):
     s.run("yes", "yes")
     assert "fleet_polling" not in s.data.summary
     assert not poll._path(s.data.summary, "verified").exists()
+
+
+def delivery_resources():
+    extra = fleet_notifications()
+    extra[poll.NOTIFICATION_MAPPING]["Properties"]["Enabled"] = {
+        "Fn::If": [poll.SETTING, True, False]
+    }
+    worker = extra["NotificationDeliveryLambdaFunction"]
+    worker["Properties"]["Environment"]["Variables"]["DETECTION_POLLING_ENABLED"] = {
+        "Ref": poll.SETTING
+    }
+    return extra
+
+
+@pytest.mark.parametrize("setup", ["notifications"], indirect=True)
+@pytest.mark.parametrize(
+    "drift", [None, "revision", "selection", "mapping", "denied", "enabled", "skip"]
+)
+def test_notification_delivery_only_enabled_for_reviewed_settings(setup, drift, capsys):
+    def answer():
+        if drift == "revision":
+            setup.settings["revision"] += 1
+        elif drift == "selection":
+            setup.settings["channels"][0]["severities"] = ["LOW"]
+        elif drift == "enabled":
+            setup.settings["collection_enabled"] = True
+        elif drift == "denied":
+            setup.settings.clear()
+        elif drift == "mapping":
+            row = next(
+                item["ResourceChange"]
+                for item in setup.change["Changes"]
+                if item["ResourceChange"]["LogicalResourceId"] == poll.NOTIFICATION_MAPPING
+            )
+            row["Details"][0]["Target"]["Name"] = "FunctionName"
+        return "" if drift == "skip" else "yes"
+
+    setup.run("yes", answer)
+    output = " ".join(capsys.readouterr().out.split())
+    assert "slack · HIGH · all enabled agents" in output
+    assert "notification delivery" in output
+    if drift:
+        setup.cfn.execute_change_set.assert_not_called()
+    else:
+        setup.cfn.execute_change_set.assert_called_once()
+        assert setup.data.summary["fleet_polling"] == "enabled"
+
+
+@pytest.mark.parametrize(
+    "field", ["Enabled", "FilterCriteria", "FunctionName", "StartingPosition", "EventSourceArn"]
+)
+def test_rejects_unbound_notification_delivery(field):
+    template = _template()
+    extra = delivery_resources()
+    extra[poll.NOTIFICATION_MAPPING]["Properties"][field] = True
+    template["Resources"].update(extra)
+    with pytest.raises(fleet_api.FleetManagerError, match="notification delivery"):
+        poll._resources(template)

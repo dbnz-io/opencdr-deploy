@@ -2,6 +2,7 @@
 
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 from . import fleet_control_plane as cloud
@@ -13,6 +14,7 @@ from . import regional_install as regional
 from .deployment_template import digest
 from .detection_activation import template_body
 from .fleet_api import FleetManagerError, aws_client
+from .release_builder import MAPPING_TYPE, NOTIFICATION_MAPPING, notification_stream
 from .storage_bindings import current_binding
 from .storage_quarantine import require_unlocked
 
@@ -105,7 +107,7 @@ def _fresh_agent(api, body):
 
 
 def _resources(template):
-    """Only the native rule and participating functions may change in place."""
+    """Review only the schedule, participating functions and native stream switch."""
     resources = template["Resources"]
     rule = resources[RULE]
     guide.require(
@@ -129,7 +131,10 @@ def _resources(template):
         {"DetectionScheduleLambdaFunction", "DetectionPollLambdaFunction"} <= functions.keys(),
         "The Fleet runtime does not support this polling switch.",
     )
-    return {RULE: RULE_TYPE, **functions}
+    changes = {RULE: RULE_TYPE, **functions}
+    if notification_stream(resources):
+        changes[NOTIFICATION_MAPPING] = MAPPING_TYPE
+    return changes
 
 
 def _original(reference, fleet):
@@ -207,6 +212,24 @@ def _preflight(summary, reference):
         "consumers": digest(proofs),
         "resources": resources,
     }
+    if NOTIFICATION_MAPPING in resources:
+        from .notification_api import inventory
+
+        target = SimpleNamespace(
+            mode="fleet", account=fleet["account_id"], region=fleet["region"], stage=fleet["stage"]
+        )
+        settings = inventory(target, api)
+        guide.require(
+            settings.get("collection_enabled") is False,
+            "Fleet did not confirm collection is paused. Check its current polling setting.",
+        )
+        scope["notifications"] = {
+            "revision": settings["revision"],
+            "channels": {
+                name: {"severities": value["severities"], "agents": value["agents"]}
+                for name, value in settings["channels"].items()
+            },
+        }
     return fleet, cfn, live, scope
 
 
@@ -245,7 +268,7 @@ def _changes(cfn, arn, stack, attempt):
             row = item["ResourceChange"]
             name = row["LogicalResourceId"]
             kind = row["ResourceType"]
-            key = "State" if name == RULE else "Environment"
+            key = {RULE: "State", NOTIFICATION_MAPPING: "Enabled"}.get(name, "Environment")
             guide.require(
                 item["Type"] == "Resource"
                 and row["Action"] == "Modify"
@@ -511,6 +534,16 @@ def activate(summary, reference):
             "during this update. Core stays active if you skip this step.",
             color="33",
         )
+        if "notifications" in scope:
+            say("This also turns on Fleet notification delivery for new detections.")
+            channels = scope["notifications"]["channels"]
+            if not channels:
+                say("No destinations configured. You can add them later.")
+            for name, settings in channels.items():
+                agents = settings["agents"]
+                audience = "all enabled agents" if agents == ["*"] else ", ".join(agents)
+                say(f"{name} · {', '.join(settings['severities'])} · {audience}")
+            say("Keep notification settings unchanged during this update.")
         if (
             _get(summary, "attempt") is None
             and wizard.ask_yes_no("Prepare the polling change for review?") != "yes"
@@ -523,14 +556,17 @@ def activate(summary, reference):
             say("Polling stays paused. " + RESUME)
             return
         _save(summary, "review", review)
+        count = sum(kind == FUNCTION for kind in review["changes"].values())
         say(
-            f"Enable the schedule and update {len(review['changes']) - 1} Lambda environments. "
+            f"Enable the schedule and update {count} Lambda environments. "
             "Keep the current template and every other parameter. No resources replaced."
         )
         wizard.confirm(
             _path(summary, "review"),
             digest(review),
-            "Enable detection collection for the entire Fleet?",
+            "Enable collection and notification delivery for the entire Fleet?"
+            if "notifications" in scope
+            else "Enable detection collection for the entire Fleet?",
             action="Enable collection",
             digest=digest,
             show_review=False,
