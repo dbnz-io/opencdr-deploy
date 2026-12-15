@@ -1,5 +1,8 @@
 """Metadata-only checks for retained Core ownership and import continuity."""
 
+import json
+from copy import deepcopy
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -7,6 +10,7 @@ import pytest
 from botocore.exceptions import ClientError
 
 from opencdr_deploy import recovery_storage as storage
+from opencdr_deploy import stackset_deploy as deploy
 from opencdr_deploy.fleet_api import FleetManagerError
 
 ACCOUNT = "111122223333"
@@ -88,9 +92,16 @@ def env():
             resources.items(), [GENERATED, "function", BUCKET, TABLE], strict=True
         )
     ]
-    cfn = Mock(spec_set=["describe_stacks", "list_stack_resources"])
+    cfn = Mock(
+        spec_set=[
+            "describe_stacks",
+            "list_stack_resources",
+            "get_template",
+            "describe_stack_events",
+        ]
+    )
     ddb = Mock(spec_set=["describe_table", "list_tags_of_resource"])
-    s3 = Mock(spec_set=["get_bucket_tagging", "get_bucket_location"])
+    s3 = Mock(spec_set=["get_bucket_tagging", "get_bucket_location", "list_buckets"])
     clients = {"cloudformation": cfn, "dynamodb": ddb, "s3": s3}
     session = SimpleNamespace(region_name=REGION, client=lambda name, config: clients[name])
     cfn.describe_stacks.return_value = {"Stacks": [stack]}
@@ -124,6 +135,8 @@ def env():
         attach=lambda rows: storage.verify_attached(
             session, stack_id=NEW_ID, original_stack_id=STACK_ID, rows=rows, **request
         ),
+        clients=clients,
+        request=request,
         cfn=cfn,
         ddb=ddb,
         s3=s3,
@@ -361,6 +374,11 @@ def test_never_authorize_incomplete_or_ambiguous_rows(env, change):
 
 def _attach(env, *, full):
     approved = _original(env)
+    _move_to_new_stack(env, full=full)
+    return approved
+
+
+def _move_to_new_stack(env, *, full):
     env.stack.update(
         StackName=NEW_STACK,
         StackId=NEW_ID,
@@ -373,7 +391,6 @@ def _attach(env, *, full):
             item["ResourceStatus"] = "CREATE_COMPLETE"
     if not full:
         env.rows.pop(1)
-    return approved
 
 
 @pytest.mark.parametrize("full", [False, True])
@@ -432,3 +449,301 @@ def test_attachment_rejects_replacement_or_loss_of_evidence(env, change):
     change(env)
     with pytest.raises(FleetManagerError):
         env.attach(approved)
+
+
+@pytest.fixture
+def ownership(env, monkeypatch):
+    # Reuse the matching synthetic CloudTrail and stack-event shapes. Import
+    # here because that module takes its account and physical IDs from this one.
+    import test_recovery_provenance as events
+
+    monkeypatch.setattr(storage.recovery_provenance, "sleep", lambda _: None)
+    template = env.request["template"]
+    template["Parameters"] = {"Stage": {"Type": "String"}}
+    scope = {
+        "stage": "prod",
+        "region": REGION,
+        "target_account_id": [ACCOUNT],
+        "stack_set_name": "reviewed-core-test",
+        "organization_id": "o-abcdefghij",
+        "management_account_id": "999999999999",
+        "artifact_bucket": "opencdr-artifacts-test",
+        "artifact_bucket_owner": "111111111111",
+        "principal_arn": [],
+        "organizational_unit_id": ["ou-test-abcd1234"],
+    }
+    artifact = {
+        "manifest_sha256": "a" * 64,
+        "template_sha256": deploy.digest(template),
+        "parameters": {"Stage": "prod"},
+    }
+    plan_id = "b" * 32
+    env.plan = {"operation": "create", "plan_id": plan_id, "scope": scope, "artifact": artifact}
+    env.origin = (env.plan, events.ROLE, events.ROLE_ID)
+    env.deployment = deploy.owned_tags(artifact, scope, plan_id, plan_id)
+    labels = [{"Key": k, "Value": v} for k, v in env.deployment.items()]
+    env.stack["Tags"] = deepcopy(labels)
+    env.cfn.get_template.return_value = {"TemplateBody": deepcopy(template)}
+    # Only OpenCDR deployment tags remain. An extra non-OpenCDR tag is harmless.
+    labels.append({"Key": "Team", "Value": "test"})
+    env.labels[:] = deepcopy(labels)
+    env.bucket_tags = {k: deepcopy(labels) for k in (BUCKET, GENERATED)}
+
+    def read_tags(Bucket, ExpectedBucketOwner):
+        assert ExpectedBucketOwner == ACCOUNT
+        return {"TagSet": env.bucket_tags[Bucket]}
+
+    env.s3.get_bucket_tagging.side_effect = read_tags
+    env.when = datetime.now(UTC).replace(microsecond=0) - timedelta(hours=2)
+    logicals = ("DetectionFeedTable", "IngestionBucket", "LibraryBucket")
+    env.cfn.describe_stack_events.return_value = {
+        "StackEvents": [row for key in logicals for row in events._events(key, env.when)]
+    }
+    env.history = {events.ROWS[k][1]: events._event(k, env.when) for k in logicals}
+    env.dates = dict.fromkeys((BUCKET, GENERATED), env.when)
+
+    def buckets(*, Prefix, BucketRegion, MaxBuckets):
+        assert BucketRegion == REGION and MaxBuckets == 1000
+        return {
+            "Buckets": [{"Name": Prefix, "BucketRegion": REGION, "CreationDate": env.dates[Prefix]}]
+        }
+
+    env.s3.list_buckets.side_effect = buckets
+
+    def lookup(*, LookupAttributes, **kwargs):
+        (selector,) = LookupAttributes
+        name = selector["AttributeValue"]
+        if selector["AttributeKey"] == "EventName":
+            assert name == "CreateTable"
+            name = TABLE
+        else:
+            assert selector["AttributeKey"] == "ResourceName"
+        item = env.history.get(name)
+        if item is None:
+            return {"Events": []}
+        return {"Events": [item | {"CloudTrailEvent": json.dumps(item["CloudTrailEvent"])}]}
+
+    env.trail = Mock(spec_set=["lookup_events"])
+    env.trail.lookup_events.side_effect = lookup
+    env.clients["cloudtrail"] = env.trail
+    env.read = lambda **kw: storage.inventory(
+        env.session, stack_id=STACK_ID, origin=env.origin, **env.request, **kw
+    )
+    return env
+
+
+@pytest.mark.parametrize("reserved", [False, True])
+def test_original_stack_corroborates_every_resource_even_with_reserved_tags(ownership, reserved):
+    e = ownership
+    if reserved:
+        e.labels.extend(tags("DetectionFeedTable"))
+        e.bucket_tags[BUCKET].extend(tags("IngestionBucket"))
+        e.bucket_tags[GENERATED].extend(tags("LibraryBucket"))
+    rows = e.read()
+    assert storage.require_ownership(rows) is None
+    assert [r["name"] for r in rows] == [TABLE, BUCKET, GENERATED]
+    for row in rows:
+        name = row["name"]
+        assert row["tags"] == "history"
+        assert row["proof"] == {
+            "event_id": e.history[name]["EventId"],
+            "tag_sha256": deploy.digest(e.deployment),
+            "bucket_stamp": None if name == TABLE else e.when.isoformat(),
+        }
+    e.cfn.get_template.assert_called_once_with(StackName=STACK_ID, TemplateStage="Original")
+    e.cfn.describe_stack_events.assert_called_once_with(StackName=STACK_ID)
+    assert e.trail.lookup_events.call_count == 3
+    assert e.s3.list_buckets.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda e: e.plan.update(operation="update"),
+        lambda e: e.plan["artifact"].update(template_sha256="c" * 64),
+        lambda e: e.plan["artifact"]["parameters"].update(Stage="wrong"),
+        lambda e: e.cfn.get_template.return_value["TemplateBody"]["Resources"].pop("Processor"),
+        lambda e: e.stack["Parameters"].append(e.stack["Parameters"][0]),
+        lambda e: e.stack["Tags"].pop(),
+        lambda e: e.stack["Tags"].append(e.stack["Tags"][0]),
+        lambda e: e.stack["Tags"][0].update(Value="different"),
+    ],
+)
+def test_origin_rejects_changed_stack_or_template_before_probing_storage(ownership, mutate):
+    mutate(ownership)
+    with pytest.raises(FleetManagerError):
+        ownership.read()
+    assert not ownership.ddb.method_calls and not ownership.s3.method_calls
+    ownership.trail.lookup_events.assert_not_called()
+
+
+@pytest.mark.parametrize("name", [TABLE, BUCKET, GENERATED])
+@pytest.mark.parametrize("drift", ["missing", "changed", "extra"])
+def test_deployment_tags_must_match_before_history_lookup(ownership, name, drift):
+    e = ownership
+    labels = e.labels if name == TABLE else e.bucket_tags[name]
+    if drift == "missing":
+        labels.pop(0)
+    elif drift == "changed":
+        labels[1]["Value"] = "unreviewed"
+    else:
+        labels.append({"Key": "OpenCDR:unknown", "Value": "private"})
+    with pytest.raises(FleetManagerError, match="deployment tags differ") as exc:
+        e.read()
+    assert "private" not in str(exc.value)
+    e.trail.lookup_events.assert_not_called()
+    e.cfn.describe_stack_events.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda e: e.history.pop(GENERATED),
+        lambda e: e.dates.update({BUCKET: e.when + timedelta(days=1)}),
+        lambda e: setattr(e, "origin", (e.plan, e.origin[1], "other-role-id")),
+        lambda e: e.table.update(TableId="ee9e2d0b-1cbb-48ad-9461-586a419f180d"),
+        lambda e: setattr(
+            e.trail.lookup_events, "side_effect", error("LookupEvents", "AccessDenied", 403)
+        ),
+    ],
+)
+def test_deployment_tags_without_valid_provenance_are_insufficient(ownership, change):
+    change(ownership)
+    with pytest.raises(FleetManagerError) as exc:
+        ownership.read()
+    assert "private provider detail" not in str(exc.value)
+
+
+def test_partial_loss_is_reported_but_never_upgraded_to_history(ownership):
+    e = ownership
+    e.ddb.describe_table.side_effect = error("DescribeTable", "ResourceNotFoundException", 400)
+    rows = e.read()
+    assert [r["exists"] for r in rows] == [False, True, True]
+    assert all("proof" not in r for r in rows)
+    e.trail.lookup_events.assert_not_called()
+    with pytest.raises(FleetManagerError, match="missing"):
+        storage.require_ownership(rows)
+
+
+@pytest.mark.parametrize("logical", ["DetectionFeedTable", "LibraryBucket"])
+def test_only_rechecks_one_identity_with_the_same_reviewed_proof(ownership, logical):
+    e = ownership
+    approved = next(r for r in e.read() if r["logical_id"] == logical)
+    for client in e.clients.values():
+        client.reset_mock()
+    assert e.read(only=logical) == [approved]
+    e.cfn.get_template.assert_called_once_with(StackName=STACK_ID, TemplateStage="Original")
+    assert e.trail.lookup_events.call_count == 1
+    if logical == "DetectionFeedTable":
+        e.ddb.describe_table.assert_called_once_with(TableName=TABLE)
+        assert not e.s3.method_calls
+    else:
+        assert not e.ddb.method_calls
+        e.s3.get_bucket_tagging.assert_called_once_with(
+            Bucket=GENERATED, ExpectedBucketOwner=ACCOUNT
+        )
+        e.s3.list_buckets.assert_called_once_with(
+            Prefix=GENERATED, BucketRegion=REGION, MaxBuckets=1000
+        )
+
+
+@pytest.mark.parametrize("fault", ["no-origin", "non-storage", "incomplete-map"])
+def test_only_requires_origin_and_the_entire_physical_mapping(ownership, fault):
+    e = ownership
+    if fault == "no-origin":
+        e.origin = None
+    elif fault == "incomplete-map":
+        e.rows.pop()
+    with pytest.raises(FleetManagerError):
+        e.read(only="Processor" if fault == "non-storage" else "LibraryBucket")
+    assert not e.ddb.method_calls and not e.s3.method_calls and not e.trail.method_calls
+
+
+@pytest.mark.parametrize("fault", [None, "protection", "role", "residual-id", "no-flag"])
+def test_rollback_uses_history_only_for_unprotected_deleted_or_uncreated_resources(
+    ownership, fault
+):
+    e = ownership
+    e.stack.update(
+        StackStatus="ROLLBACK_COMPLETE", EnableTerminationProtection=fault == "protection"
+    )
+    if fault == "role":
+        e.stack["RoleARN"] = "custom-role"
+    e.rows[1]["ResourceStatus"] = "CREATE_FAILED"
+    if fault != "residual-id":
+        e.rows[1].pop("PhysicalResourceId")
+    if fault is None:
+        assert storage.require_ownership(e.read(rollback=True)) is None
+    else:
+        with pytest.raises(FleetManagerError):
+            e.read(rollback=fault != "no-flag")
+        e.trail.lookup_events.assert_not_called()
+
+
+@pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize("reserved", [False, True])
+def test_import_rechecks_ids_and_deployment_without_relying_on_old_trail(ownership, full, reserved):
+    e = ownership
+    approved = e.read()
+    _move_to_new_stack(e, full=full)
+    if reserved:
+        for name, key in ((BUCKET, "IngestionBucket"), (GENERATED, "LibraryBucket")):
+            lineage = tags(key)
+            lineage[1]["Value"] = NEW_ID
+            lineage[2]["Value"] = NEW_STACK
+            e.bucket_tags[name].extend(lineage)
+    e.trail.reset_mock()
+    e.s3.list_buckets.reset_mock()
+    e.cfn.describe_stack_events.reset_mock()
+    e.history.clear()
+    assert e.attach(approved) is None
+    e.trail.lookup_events.assert_not_called()
+    e.cfn.describe_stack_events.assert_not_called()
+    assert e.s3.list_buckets.call_count == (0 if reserved else 2)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda e: e.dates.update({GENERATED: e.when + timedelta(seconds=1)}),
+        lambda e: e.labels[0].update(Value="another"),
+        lambda e: e.bucket_tags[BUCKET].pop(0),
+        lambda e: e.bucket_tags[GENERATED].extend(tags("IngestionBucket")),
+        lambda e: e.table.update(TableId="ee9e2d0b-1cbb-48ad-9461-586a419f180d"),
+        lambda e: setattr(
+            e.s3.list_buckets, "side_effect", error("ListBuckets", "AccessDenied", 403)
+        ),
+        lambda e: setattr(
+            e.s3.get_bucket_tagging, "side_effect", error("GetBucketTagging", "NoSuchBucket")
+        ),
+    ],
+)
+def test_import_history_cannot_cover_changed_or_unreadable_storage(ownership, change):
+    e = ownership
+    approved = e.read()
+    _move_to_new_stack(e, full=False)
+    change(e)
+    with pytest.raises(FleetManagerError):
+        e.attach(approved)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda r: r[0].pop("proof"),
+        lambda r: r[0]["proof"].update(event_id="invalid"),
+        lambda r: r[1]["proof"].update(tag_sha256="invalid"),
+        lambda r: r[0]["proof"].update(bucket_stamp="2026-01-01T00:00:00+00:00"),
+        lambda r: r[1]["proof"].update(bucket_stamp=None),
+        lambda r: r[2]["proof"].update(bucket_stamp="2026-01-01T00:00:00"),
+        lambda r: r[2]["proof"].update(extra="unknown"),
+        lambda r: r[2].update(tags="match"),
+    ],
+)
+def test_malformed_history_proof_never_authorizes_attachment(ownership, change):
+    rows = ownership.read()
+    change(rows)
+    ownership.cfn.reset_mock()
+    with pytest.raises(FleetManagerError, match="ownership"):
+        ownership.attach(rows)
+    assert not ownership.cfn.method_calls

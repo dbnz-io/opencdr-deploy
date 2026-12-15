@@ -76,7 +76,11 @@ def flow(aws, monkeypatch):
     r.arn, r.identities = "synthetic-stackset", {}
     r.child, r.claim = SimpleNamespace(plan_sha256="a" * 64), {"review_sha256": "b" * 64}
     r._live = Mock(return_value={"ExecutionRoleName": ROLE_NAME})
-    r._healthy, r._roles, r._pinned = Mock(), Mock(return_value={}), Mock()
+    r._healthy, r._roles, r._pinned = (
+        Mock(),
+        Mock(return_value=dict.fromkeys(r.failed, "AROA12345678901234567")),
+        Mock(),
+    )
     r.targets = dict.fromkeys(r.failed)
     r.journals = {a: recovery.path(r.base, "member-" + a) for a in r.failed}
     r.sizes = {"runtime": 1073, "template": 345}

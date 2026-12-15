@@ -224,11 +224,10 @@ def _prepare(native, profile, *, execution_role):
 def _recheck(session, cfn, args, native):
     scope = native["scope"]
     guide.require(
-        deploy.read_plan(args.plan, args.plan_sha256, applying=True) == native
-        and deploy.source_template(args.directory, native["artifact"]["manifest_sha256"], scope)[0]
-        == native["artifact"],
+        deploy.read_plan(args.plan, args.plan_sha256, applying=True) == native,
         "Core release or approved StackSet plan changed. Check the original installation.",
     )
+    deploy.reviewed_source(args.directory, native)
     org = session.client("organizations", config=deploy.CONFIG)
     guide.require(
         deploy.verify_organization(org, scope) == native["organizational_parents"]

@@ -528,13 +528,11 @@ def verify_activation(
             deployment.member_arn(account_id, region) == stack_id,
             "Use the exact generated member stack ARN from the reviewed StackSet",
         )
-        artifact, template, _, _ = deploy.source_template(
-            directory, release_sha256, deployment.scope
-        )
         require(
-            artifact == deployment.plan["artifact"],
+            release_sha256 == deployment.plan["artifact"]["manifest_sha256"],
             "Materialized template or runtime differs from the reviewed StackSet release",
         )
+        artifact, template, _, _ = deploy.reviewed_source(directory, deployment.plan)
     except (BotoCoreError, ClientError, KeyError, ValueError):
         raise FleetManagerError("Could not verify the reviewed target Core member") from None
     return MemberActivation(

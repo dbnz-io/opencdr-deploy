@@ -258,7 +258,8 @@ def _notifications(session, cfn, target, *, updated=None):
         and entry.get("QueueArn") == queue
         and entry.get("Events") == ["s3:ObjectCreated:*"]
         and any(
-            entry.get("Filter") == {"Key": {"FilterRules": [{"Name": "prefix", "Value": value}]}}
+            entry.get("Filter") == {"Key": {"FilterRules": [{"Name": prefix, "Value": value}]}}
+            for prefix in ("Prefix", "prefix")
             for value in ("ingest/", "ingest%2F", "ingest%2f")
         ),
         _ROUTE,

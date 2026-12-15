@@ -380,7 +380,21 @@ def _member_recovery(detail):
     instance = terminal_ui.clean(detail.get("instance", "unknown"))
     stack = terminal_ui.clean(detail.get("stack", "unknown"))
     wizard.print_wrapped(f"Current instance · {instance} · Stack · {stack}", indent="    ")
+    for logical, label in (
+        ("ArchiveBucket", "Archive bucket"),
+        ("OpsDashboard", "CloudWatch dashboard"),
+    ):
+        if logical in detail.get("name_conflicts", []):
+            wizard.print_wrapped(
+                f"{label} name already in use during creation.", indent="    ", color="33"
+            )
     counts = [detail.get(k) for k in ("retained_tables", "retained_buckets", "fixed_names")]
+    if counts == [0, 0, 0]:
+        wizard.print_wrapped(
+            "No retained storage IDs in the stack history. Current storage unverified.",
+            indent="    ",
+        )
+        return
     if all(type(n) is int and n >= 0 for n in counts):
         tables, buckets, fixed = counts
         wizard.print_wrapped(
@@ -455,6 +469,17 @@ def _summary(data):
         wizard.print_wrapped(
             "Core recovery is incomplete. Keep your data and use ocdr install core to "
             "resume this saved plan. Do not start over or delete retained resources.",
+            color="33",
+        )
+    elif any(
+        "ArchiveBucket" in row.get("recovery", {}).get("name_conflicts", [])
+        for row in data["targets"]
+    ):
+        wizard.print_wrapped(
+            "An archive bucket name was already in use. Keep that bucket. "
+            "Run ocdr remove core and select this unfinished rollout to check the "
+            "failed accounts. After verified cleanup, start a new plan with ocdr install core. "
+            "Resuming the old plan cannot change the names.",
             color="33",
         )
     elif any("stackset_result" in row for row in data["targets"]):

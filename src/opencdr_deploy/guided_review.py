@@ -94,6 +94,16 @@ def summarize(document, native=None):
             "Only the reviewed accounts in the listed OUs will receive Core. "
             "Automatic enrollment stays off."
         )
+        if (
+            native.get("artifact", {}).get("archive_naming") == "regional-v1"
+            and native["operation"] == "create"
+        ):
+            _line(
+                "The archive bucket, CloudWatch dashboard and cost budget include the Region "
+                "in their names. Each regional budget uses the same cost filters and "
+                "subscriptions. Multiple Regions can produce duplicate budget alerts.",
+                warning=True,
+            )
         if "runtime_access" in document:
             from . import guided_runtime_access
 

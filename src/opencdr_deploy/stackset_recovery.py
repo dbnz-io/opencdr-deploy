@@ -38,7 +38,10 @@ def failed_members(observed):
     return sorted(failed)
 
 
-def original(native, plan, session, arn):
+ARCHIVE_RELEASE = "82838fe89c685d6b327a4cf2225fcd9124b94b7f2d5dbe7982b6da8a7f53b65e"
+
+
+def original(native, plan, session, arn, *, archive_reset=False):
     """Re-read the failed CREATE even after recovery. Never promote that result to success."""
     observed = deploy.observe(native, session)
     scope, op, artifact = plan["scope"], plan["plan_id"], plan["artifact"]
@@ -61,6 +64,18 @@ def original(native, plan, session, arn):
         and tags == deploy.owned_tags(artifact, scope, op, op),
         "The StackSet template, release, parameters or tags changed after the failed deployment.",
     )
+    if archive_reset:
+        require(
+            artifact["manifest_sha256"] == ARCHIVE_RELEASE
+            and "archive_naming" not in artifact
+            and observed["state"] == "failed"
+            and 0 < len(observed["targets"]) <= 10
+            and all(row["state"] == "failed" for row in observed["targets"])
+            and sorted(row["account_id"] for row in observed["targets"])
+            == scope["target_account_id"],
+            "Removing the empty StackSet requires a verified failed CREATE in every account.",
+        )
+        return current, template, list(scope["target_account_id"])
     return current, template, failed_members(observed)
 
 
@@ -116,11 +131,29 @@ def receipt(plan, review, pin, restored, updated):
         review["schema"] == REVIEW
         and review["original_operation_id"] == plan["plan_id"]
         and sorted(review["original_stacks"]) == scope["target_account_id"]
-        and review["failed"] == sorted(restored) == sorted(updated) == sorted(review["storage"])
+        and review["failed"] == sorted(restored) == sorted(review["storage"])
+        and (not updated if "reset" in review else sorted(restored) == sorted(updated))
         and set(restored) <= set(review["original_stacks"])
         and all(isinstance(t, str) and t for t in updated.values()),
         CHANGED,
     )
+    operations = stackset_rejoin.operation_ids(pin)
+    if "reset" in review:
+        from . import partial_core_retry, partial_core_stackset
+
+        for account, stack in restored.items():
+            partial_core_retry._stack_id(scope, account, stack)
+        require(
+            pin == deploy.sha256(guide.encode(review))
+            and not updated
+            and review["reset"]["schema"] == "opencdr.failed-core-reset/v1"
+            and all(restored[a] != review["original_stacks"][a] for a in restored),
+            CHANGED,
+        )
+        operations = {
+            "detach": partial_core_stackset.operation_id(review),
+            "retry": partial_core_retry.operation_id(review),
+        }
     return {
         "schema": SCHEMA,
         "stack_set_arn": review["stack_set_arn"],
@@ -136,7 +169,7 @@ def receipt(plan, review, pin, restored, updated):
             "review_sha256": pin,
             "restored": restored,
             "last_updated": updated,
-            "operations": stackset_rejoin.operation_ids(pin),
+            "operations": operations,
             "original_stacks": review["original_stacks"],
         },
     }
@@ -193,6 +226,30 @@ def verify(file, observed, deployment_plan, plan_sha, plan, admin):
     )
     proof = observed["recovery"]
     child = str(file).removesuffix(".core.stackset-receipt.json")
+    if "reset" in review:
+        from . import partial_core_retry
+
+        require(
+            guide.read_json(path(child, "reset-done"), private=True)
+            == {"review_sha256": proof["review_sha256"]}
+            and partial_core_retry.verify_journal(
+                plan,
+                current["StackSetARN"],
+                review,
+                journal=path(child, "reset"),
+                restored=proof["restored"],
+            )
+            is True
+            and partial_core_retry.verify_result(
+                admin.client("cloudformation", config=deploy.CONFIG),
+                plan,
+                current["StackSetARN"],
+                review,
+            )
+            == proof["restored"],
+            CHANGED,
+        )
+        return current
     for account in failed:
         journal = path(child, "member-" + account)
         target = restore.spec(
@@ -227,6 +284,12 @@ def member_matches(instance, observed, current):
     if account not in proof["original_stacks"]:
         return False
     if account in proof["restored"]:
+        if "retry" in proof["operations"]:
+            return (
+                instance.get("StackId") == proof["restored"][account]
+                and instance.get("LastOperationId") == proof["operations"]["retry"]
+                and instance.get("ParameterOverrides", []) == []
+            )
         return (
             instance.get("StackId") == proof["restored"][account]
             and instance.get("LastOperationId") == proof["operations"]["import"]

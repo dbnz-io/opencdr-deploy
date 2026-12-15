@@ -253,6 +253,7 @@ def test_global_table_is_reported_as_a_table():
         "StackResourceSummaries": [
             {
                 "LogicalResourceId": "Global",
+                "PhysicalResourceId": "a",
                 "ResourceType": table,
                 "ResourceStatus": "DELETE_SKIPPED",
             }

@@ -279,6 +279,46 @@ owner to reconcile the change set and stack events before preparing another
 review. Previously approved plans gain no new permissions. A failed StackSet
 with retained resources needs separate recovery.
 
+### Identify the failed rollout first
+
+Use `ocdr list core` to find an unfinished rollout, even if you previously
+removed its member records from the local list. Match the Region and stage.
+Keep the original plan and private receipts. A failed operation can leave
+instance records, a rolled-back stack or storage. The installer lists the
+physical IDs recorded at rollback separately from verified live resources.
+Use the exact reference from the list in place of `REFERENCE`.
+
+```sh
+ocdr remove core --name REFERENCE --aws --dry-run
+```
+
+This checks the original rollout and storage metadata without scanning
+table contents or applying changes. Unverified ownership stops cleanup.
+For a compatible regional plan, `ocdr install core --resume-rollout REFERENCE`
+opens that plan even when another setup was saved more recently.
+
+### Archive bucket name conflicts
+
+Older Core templates reused names across Regions. New guided StackSet
+creates qualify the archive bucket, dashboard and monthly budget names
+with the Region. Multiple budgets with the same cost filters and
+subscriptions can generate duplicate alerts. Older approvals keep their
+original template.
+
+For the reviewed legacy Core 1.3.1 archive conflict on `prod`, the installer
+can retire a failed regional StackSet when **every** original member failed.
+It checks the original deployment, account ownership, archive in another
+Region, deleted stacks and absence of the regional tables and buckets,
+including any generated bucket names. An unexpected target, active stack
+or ambiguous read stops this path.
+
+Run `ocdr remove core`, choose the unfinished rollout and review the exact
+accounts and StackSet. After you enter the displayed phrase, the installer
+detaches the failed instance records, checks the empty StackSet again and
+removes it by its original ID. It leaves all storage and other Regions alone.
+After confirmation, run `ocdr install core` and choose **Start over** for that
+Region to review a new plan. Reopening the old plan keeps its original names.
+
 ### When a StackSet partially succeeds
 
 Run `ocdr install core` and resume the saved plan. Keep the original private
@@ -296,8 +336,13 @@ bucket is outside the failed accounts. Other failures need separate review.
 StackSet membership, member identities and CloudFormation retention history.
 It requires all 14 tables and four buckets in each failed account, including
 the two buckets with generated names. It checks the account, Region, physical
-IDs, current table IDs and AWS CloudFormation stack ID, stack name and logical
-ID tags. If a resource is missing, ambiguous or inaccessible, stop and
+IDs, current table IDs, the six original OpenCDR deployment tags, the
+CloudFormation template and creation events, and the original execution
+role in CloudTrail. S3 also needs a matching creation time and history.
+Any conflicting CloudFormation ownership tags stop recovery. Missing
+CloudFormation tags alone can be resolved using this other evidence.
+The CloudTrail lookups require recent [event history](https://docs.aws.amazon.com/awscloudtrail/latest/APIReference/API_LookupEvents.html).
+If a resource is missing, ambiguous or inaccessible, stop and
 reconcile the original stack history and resource metadata with the AWS
 administrator. Do not recreate tags, delete storage or start a new plan to
 bypass this check. A resource name or a DELETE_SKIPPED event alone cannot
@@ -336,6 +381,32 @@ operations and stops on uncertain execution, expired approval, changed
 ownership, missing change-set IDs or unexpected changes. An AWS administrator
 must reconcile these cases with the original change sets and operation IDs
 before further changes. Recovery does not automatically undo partial work.
+
+### Start fresh on the failed members only
+
+For the supported ZIP access failure, `ocdr remove core` offers a separate
+permanent removal review. This applies only to the original failed accounts.
+The healthy accounts, Fleet Manager, deployment bucket, delegation and
+StackSet remain. Live, ambiguous and mixed rollback states stop the process.
+A supported rolled-back stack shell is removed through the StackSet only
+after explicit review. Its retained storage is verified separately.
+
+1. Stop external writers and consumers and back up any data you need.
+2. Select the unfinished rollout. Keep the storage to exit, or explicitly
+   allow inspection of its contents. For nonempty tables this reads rows
+   and compares hashes. AWS read charges may apply.
+3. Review each listed resource, data count and protection change.
+   Only the exact confirmation phrase authorizes permanent removal.
+   The installer may disable table deletion protection and delete tables,
+   bucket contents, versions, markers, unfinished uploads and the buckets.
+4. If interrupted, reopen the same rollout in `ocdr remove core`.
+   Each action has a private record. An uncertain operation is checked
+   without resubmission. Expired approvals or changes in evidence require
+   reconciliation. Cleanup across resources is irreversible and non-atomic.
+5. After verified removal, use the displayed `ocdr install core --resume-rollout`
+   command. Review the ZIP grant and replacement deployment separately.
+   Only failed accounts are targeted. Detection setup requires independent
+   verification of the whole cohort.
 
 ### Deployment steps
 

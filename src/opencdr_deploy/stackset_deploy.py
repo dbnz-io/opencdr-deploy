@@ -23,6 +23,9 @@ from .storage_bindings import METADATA_KEY
 
 SCHEMA = "opencdr.stackset-deployment-plan/v1"
 PREFIX = "opencdr-stacksets/"
+_ARCHIVE_RENDERER = "regional-v1"
+_ARCHIVE_NAME = "opencdr-${Stage}-archive-${AWS::AccountId}"
+_REGIONAL_NAME = _ARCHIVE_NAME + "-${AWS::Region}"
 # Organizations reports the member integration for both trusted access and delegation.
 # The administrator service-linked role has a different trust principal.
 STACKSETS_SERVICE_PRINCIPAL = "member.org.stacksets.cloudformation.amazonaws.com"
@@ -290,7 +293,40 @@ def require_core_retention(template):
     )
 
 
-def source_template(directory, release_hash, scope):
+def _regional_archive(template, scope):
+    """Qualify only known global names. Never rewrite unrelated references or filters."""
+    body = json.dumps(template)
+    names = (
+        ("ArchiveBucket", "AWS::S3::Bucket", "BucketName", _ARCHIVE_NAME),
+        ("OpsDashboard", "AWS::CloudWatch::Dashboard", "DashboardName", "opencdr-${Stage}-ops"),
+        ("CostBudget", "AWS::Budgets::Budget", "BudgetName", "opencdr-${Stage}-monthly-cost"),
+    )
+    for logical, kind, key, original in names:
+        if logical not in template["Resources"]:
+            continue
+        resource = template["Resources"][logical]
+        props = resource.get("Properties")
+        if logical == "CostBudget" and isinstance(props, dict):
+            props = props.get("Budget")
+        regional = original + "-${AWS::Region}"
+        require(
+            resource.get("Type") == kind
+            and "Condition" not in resource
+            and isinstance(props, dict)
+            and props.get(key) in ({"Fn::Sub": original}, {"Fn::Sub": regional})
+            and body.count(original) == 1,
+            f"Review the Core {logical} name and references before regional installation",
+        )
+        props[key] = {"Fn::Sub": regional}
+    for account in scope["target_account_id"]:
+        name = f"opencdr-{scope['stage']}-archive-{account}-{scope['region']}"
+        require(
+            matches(BUCKET, name) and name != scope["artifact_bucket"],
+            "Choose a shorter stage or a separate artifact bucket for the regional archive",
+        )
+
+
+def source_template(directory, release_hash, scope, *, regional_archive=False):
     manifest, template = load_release(directory, release_hash)
     require(manifest["product"] == "opencdr", "StackSets deploy a reviewed OpenCDR Core release")
     runtime = (Path(directory) / "runtime.zip").read_bytes()
@@ -342,6 +378,17 @@ def source_template(directory, release_hash, scope):
         ),
         "Core release requires parameters outside the StackSet deployment contract",
     )
+    # Templates without the shipped naming contract keep their existing names.
+    # A literal custom bucket alone is not a reason to transform a release.
+    qualify = regional_archive and (
+        "OpsDashboard" in resources
+        or "CostBudget" in resources
+        or resources.get("ArchiveBucket", {}).get("Properties", {}).get("BucketName")
+        in ({"Fn::Sub": _ARCHIVE_NAME}, {"Fn::Sub": _REGIONAL_NAME})
+    )
+    if qualify:
+        require("ArchiveBucket" in resources, "Review the regional Core archive bucket")
+        _regional_archive(template, scope)
     deployed = materialize(template, parameters)
     body = json.dumps(deployed, sort_keys=True, separators=(",", ":")).encode()
     require(len(body) <= 1_000_000, "Materialized Core template exceeds the AWS limit")
@@ -354,7 +401,22 @@ def source_template(directory, release_hash, scope):
         "template_key": root + "/templates/" + sha256(body) + ".json",
         "parameters": parameters,
     }
+    if qualify:
+        artifact["archive_naming"] = _ARCHIVE_RENDERER
     return artifact, deployed, runtime, body
+
+
+def reviewed_source(directory, native):
+    """Old approvals, including parallel CREATEs, replay the original bytes."""
+    artifact = native["artifact"]
+    rendered = source_template(
+        directory,
+        artifact["manifest_sha256"],
+        native["scope"],
+        regional_archive=artifact.get("archive_naming") == _ARCHIVE_RENDERER,
+    )
+    require(rendered[0] == artifact, "Local release no longer matches the reviewed plan")
+    return rendered
 
 
 def retain_generated_bucket(template):
@@ -473,10 +535,7 @@ def check_guided_readers(args):
     scope = reviewed["scope"]
     if set(scope["target_account_id"]) == {scope["artifact_bucket_owner"]}:
         return
-    artifact, _, _, _ = source_template(
-        args.directory, reviewed["artifact"]["manifest_sha256"], scope
-    )
-    require(artifact == reviewed["artifact"], "Local release no longer matches the reviewed plan")
+    artifact, _, _, _ = reviewed_source(args.directory, reviewed)
     session = client_session(args.profile, scope, None)
     check_runtime_access(session.client("s3", config=CONFIG), scope, artifact)
 
@@ -858,6 +917,10 @@ def read_plan(path, expected, *, applying=False):
         )
     require(
         isinstance(value["artifact"], dict)
+        and (
+            "archive_naming" not in value["artifact"]
+            or value["artifact"]["archive_naming"] == _ARCHIVE_RENDERER
+        )
         and matches(HASH, value["artifact"].get("manifest_sha256"))
         and matches(HASH, value["artifact"].get("template_sha256"))
         and isinstance(value["organizational_parents"], dict)
@@ -968,7 +1031,14 @@ def plan(args, session=None, *, member_profiles=None):
         member_profiles is None or scope["stack_set_arn"] is not None,
         "The guarded upgrade requires the exact existing StackSet ARN",
     )
-    artifact, deployed, _, _ = source_template(args.directory, args.sha256, scope)
+    # guided_install.prepare sets parallel_create even for one account. Never
+    # infer the naming contract from persisted operation preferences.
+    guided_create = (
+        scope["stack_set_arn"] is None and getattr(args, "parallel_create", False) is True
+    )
+    artifact, deployed, _, _ = source_template(
+        args.directory, args.sha256, scope, regional_archive=guided_create
+    )
     try:
         session = client_session(args.profile, scope, session)
         org = session.client("organizations", config=CONFIG)
@@ -982,6 +1052,16 @@ def plan(args, session=None, *, member_profiles=None):
             )
             baseline = None
         else:
+            # Preserve an existing regional bucket on runtime-only upgrades. The
+            # full template digest, ownership and resource equality are checked below.
+            if current is not None:
+                live, _, _ = current_definition(current)
+                bucket = live["Resources"].get("ArchiveBucket", {})
+                name = bucket.get("Properties", {}).get("BucketName")
+                if name == {"Fn::Sub": _REGIONAL_NAME}:
+                    artifact, deployed, _, _ = source_template(
+                        args.directory, args.sha256, scope, regional_archive=True
+                    )
             baseline, _ = inspect_upgrade(
                 cfn,
                 s3,
@@ -1007,11 +1087,7 @@ def plan(args, session=None, *, member_profiles=None):
         "organizational_parents": parents,
         "baseline": baseline,
     }
-    if (
-        getattr(args, "parallel_create", False) is True
-        and result["operation"] == "create"
-        and len(scope["target_account_id"]) > 1
-    ):
+    if guided_create and result["operation"] == "create" and len(scope["target_account_id"]) > 1:
         result["operation_preferences"] = _parallel_preferences(scope)
     if member_profiles is not None:
         from .stackset_upgrade import prepare_barrier
@@ -1029,11 +1105,7 @@ def apply(args, session=None, *, member_profiles=None):
         ("member_barrier" in reviewed) == (member_profiles is not None),
         "A guarded upgrade uses upgrade-apply with the approved member profiles",
     )
-    scope = reviewed["scope"]
-    artifact, deployed, runtime, body = source_template(
-        args.directory, reviewed["artifact"]["manifest_sha256"], scope
-    )
-    require(artifact == reviewed["artifact"], "Local release no longer matches the reviewed plan")
+    artifact, deployed, runtime, body = reviewed_source(args.directory, reviewed)
     try:
         return submit(
             args.profile,
@@ -1203,6 +1275,8 @@ def observe(args, session=None, *, include_auto_deploy=False):
         and len(targets) == len(scope["target_account_id"])
         and set(targets.values()) == {"SUCCEEDED"}
         and digest(live) == reviewed["artifact"]["template_sha256"]
+        and tags.get("opencdr:template-sha256") == reviewed["artifact"]["template_sha256"]
+        and tags.get("opencdr:release-sha256") == reviewed["artifact"]["manifest_sha256"]
         and tags.get("opencdr:last-plan") == reviewed["plan_id"]
     )
     result = {

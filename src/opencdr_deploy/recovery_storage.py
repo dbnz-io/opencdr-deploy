@@ -4,10 +4,13 @@ The caller pins the template, StackSet membership and STS identity. A historical
 name or tag match never authorizes reading data, importing, or removing storage.
 """
 
+from datetime import datetime
+
 from botocore.exceptions import BotoCoreError, ClientError
 
+from . import recovery_provenance, uninstall_safety
 from . import stackset_deploy as deploy
-from . import uninstall_safety
+from .detection_activation import template_body
 from .fleet_api import FleetManagerError
 from .stackset_activation import STACK_ID
 
@@ -83,7 +86,7 @@ def _stack_name(stack_id, account, region):
     return stack_id.split("/")[1]
 
 
-def _mapping(cfn, account, region, stack_id, template, stage, storage, *, attached):
+def _mapping(cfn, account, region, stack_id, template, stage, storage, *, attached, rollback=False):
     stack_name = _stack_name(stack_id, account, region)
     response = cfn.describe_stacks(StackName=stack_id)
     stacks = response["Stacks"]
@@ -98,7 +101,9 @@ def _mapping(cfn, account, region, stack_id, template, stage, storage, *, attach
         == [stage]
     )
     if not attached:
-        _require(stack["StackStatus"] == "DELETE_COMPLETE")
+        _require(stack["StackStatus"] == ("ROLLBACK_COMPLETE" if rollback else "DELETE_COMPLETE"))
+        if rollback:
+            _require(stack.get("EnableTerminationProtection") is False and not stack.get("RoleARN"))
         expected = template["Resources"]
         states = {"DELETE_SKIPPED"}
     elif stack["StackStatus"] == "IMPORT_COMPLETE":
@@ -124,6 +129,8 @@ def _mapping(cfn, account, region, stack_id, template, stage, storage, *, attach
                 _require(row["ResourceStatus"] in {"CREATE_COMPLETE", "UPDATE_COMPLETE"})
             else:
                 _require(row["ResourceStatus"] in {"DELETE_COMPLETE", "CREATE_FAILED"})
+                if rollback and row["ResourceStatus"] == "CREATE_FAILED":
+                    _require(not row.get("PhysicalResourceId"))
             continue
         name, fixed = row["PhysicalResourceId"], storage[logical][1]
         _require(
@@ -135,10 +142,10 @@ def _mapping(cfn, account, region, stack_id, template, stage, storage, *, attach
         physical.add((kind, name))
         retained[logical] = name
     _require(retained.keys() == storage.keys() and (not attached or seen == expected.keys()))
-    return retained
+    return retained, stack
 
 
-def _lineage(tags, stack_ids, logical):
+def _tag_map(tags):
     """Keep the three reserved tags together. Never combine two stacks' evidence."""
     _require(isinstance(tags, list))
     observed = {}
@@ -146,6 +153,15 @@ def _lineage(tags, stack_ids, logical):
         key, value = tag["Key"], tag["Value"]
         _require(isinstance(key, str) and isinstance(value, str) and key not in observed)
         observed[key] = value
+    return observed
+
+
+def _deployment(tags):
+    return {k: v for k, v in _tag_map(tags).items() if k.lower().startswith("opencdr:")}
+
+
+def _lineage(tags, stack_ids, logical):
+    observed = _tag_map(tags)
     for stack_id in stack_ids:
         expected = {
             "aws:cloudformation:stack-id": stack_id,
@@ -188,7 +204,7 @@ def _probe(client, kind, account, name):
 def _evidence(client, kind, account, region, name, stack_ids, logical):
     value = _probe(client, kind, account, name)
     if value is None:
-        return "", "unconfirmed"
+        return "", "unconfirmed", {}
     if kind == _TABLE:
         arn = f"arn:{deploy.partition(region)}:dynamodb:{region}:{account}:table/{name}"
         _require(
@@ -200,7 +216,7 @@ def _evidence(client, kind, account, region, name, stack_ids, logical):
             and "GlobalTableVersion" not in value
         )
         tags = deploy.pages(client.list_tags_of_resource, "Tags", ResourceArn=arn)
-        return value["TableId"], _lineage(tags, stack_ids, logical)
+        return value["TableId"], _lineage(tags, stack_ids, logical), _deployment(tags)
 
     response = client.get_bucket_location(Bucket=name, ExpectedBucketOwner=account)
     _require(
@@ -211,7 +227,7 @@ def _evidence(client, kind, account, region, name, stack_ids, logical):
     resolved = "us-east-1" if location in (None, "") else location
     _require(("eu-west-1" if resolved == "EU" else resolved) == region)
     # These bucket-scoped reads expose no creation date or stable generation ID.
-    return name, _lineage(value, stack_ids, logical)
+    return name, _lineage(value, stack_ids, logical), _deployment(value)
 
 
 def _clients(session, storage):
@@ -222,7 +238,39 @@ def _clients(session, storage):
     }
 
 
-def _read(session, account, region, stack_id, template, stage, original_stack_id=None):
+def _original(cfn, stack, template, account, region, stage, plan):
+    scope, artifact = plan["scope"], plan["artifact"]
+    expected = deploy.owned_tags(artifact, scope, plan["plan_id"], plan["plan_id"])
+    values = {p["ParameterKey"]: p["ParameterValue"] for p in stack["Parameters"]}
+    _require(
+        plan["operation"] == "create"
+        and account in scope["target_account_id"]
+        and region == scope["region"]
+        and stage == scope["stage"] == "prod"
+        and _tag_map(stack["Tags"]) == expected
+        and len(values) == len(stack["Parameters"])
+        and values == deploy.expected_parameters(template, artifact)
+        and deploy.digest(template_body(cfn, StackName=stack["StackId"], TemplateStage="Original"))
+        == deploy.digest(template)
+        == artifact["template_sha256"]
+    )
+    return expected
+
+
+def _read(
+    session,
+    account,
+    region,
+    stack_id,
+    template,
+    stage,
+    original_stack_id=None,
+    *,
+    origin=None,
+    approved=None,
+    only=None,
+    rollback=False,
+):
     try:
         stack_ids = [stack_id]
         if original_stack_id is not None:
@@ -231,7 +279,7 @@ def _read(session, account, region, stack_id, template, stage, original_stack_id
             stack_ids.append(original_stack_id)
         storage = _storage(session, account, region, template, stage)
         cfn = session.client("cloudformation", config=deploy.CONFIG)
-        names = _mapping(
+        names, stack = _mapping(
             cfn,
             account,
             region,
@@ -240,14 +288,27 @@ def _read(session, account, region, stack_id, template, stage, original_stack_id
             stage,
             storage,
             attached=original_stack_id is not None,
+            rollback=rollback,
         )
+        expected = None
+        if origin:
+            plan, role_name, role_id = origin
+            expected = _original(cfn, stack, template, account, region, stage, plan)
+        if only is not None:
+            _require(origin and only in names)
+            names = {only: names[only]}
         clients = _clients(session, storage)
         results = []
         for logical, name in sorted(names.items()):
             kind, fixed = storage[logical]
-            identity, tags = _evidence(
+            identity, tags, deployment = _evidence(
                 clients[kind], kind, account, region, name, stack_ids, logical
             )
+            if expected and identity and deployment != expected:
+                raise FleetManagerError(
+                    f"{logical} · OpenCDR deployment tags differ from the saved plan. "
+                    "Keep the resource and check the original deployment."
+                )
             results.append(
                 {
                     "logical_id": logical,
@@ -259,14 +320,76 @@ def _read(session, account, region, stack_id, template, stage, original_stack_id
                     "tags": tags,
                 }
             )
+            if approved and (proof := approved[logical].get("proof")):
+                # The original AWS event need not remain in CloudTrail forever.
+                # A new stack must independently map the same physical IDs.
+                _require(identity and deploy.digest(deployment) == proof["tag_sha256"])
+                if kind == _BUCKET and tags != "match":
+                    stamp = recovery_provenance.bucket_stamp(clients[kind], name, region)
+                    _require(stamp.isoformat() == proof["bucket_stamp"])
+                results[-1].update(tags="history", proof=proof)
+        if expected and all(row["exists"] for row in results):
+            stamps = {}
+            events = recovery_provenance.verify(
+                session,
+                account=account,
+                region=region,
+                stack_id=stack_id,
+                rows=results,
+                role_name=role_name,
+                role_id=role_id,
+                stamps=stamps,
+            )
+            for row in results:
+                logical = row["logical_id"]
+                row.update(
+                    tags="history",
+                    proof={
+                        "event_id": events[logical],
+                        "tag_sha256": deploy.digest(expected),
+                        "bucket_stamp": stamps.get(logical),
+                    },
+                )
         return results
     except _ERRORS:
         raise FleetManagerError(_UNVERIFIED) from None
 
 
-def inventory(session, *, account, region, stack_id, template, stage):
+def inventory(
+    session, *, account, region, stack_id, template, stage, origin=None, only=None, rollback=False
+):
     """Return the failed stack's complete retention history and current metadata."""
-    return _read(session, account, region, stack_id, template, stage)
+    return _read(
+        session,
+        account,
+        region,
+        stack_id,
+        template,
+        stage,
+        origin=origin,
+        only=only,
+        rollback=rollback,
+    )
+
+
+def _proof(row):
+    if row["tags"] == "match":
+        return "proof" not in row
+    proof = row.get("proof")
+    if not (
+        row["tags"] == "history"
+        and isinstance(proof, dict)
+        and set(proof) == {"event_id", "tag_sha256", "bucket_stamp"}
+        and deploy.matches(_UUID, proof["event_id"])
+        and deploy.matches(deploy.HASH, proof["tag_sha256"])
+    ):
+        return False
+    if row["type"] == _TABLE:
+        return proof["bucket_stamp"] is None
+    try:
+        return datetime.fromisoformat(proof["bucket_stamp"]).utcoffset() is not None
+    except (ValueError, TypeError):
+        return False
 
 
 def require_ownership(rows):
@@ -279,7 +402,10 @@ def require_ownership(rows):
         raise FleetManagerError(_MISSING)
     fields = {"logical_id", "type", "name", "fixed", "exists", "identity", "tags"}
     if any(
-        not isinstance(row, dict) or set(row) != fields or row["exists"] is not True for row in rows
+        not isinstance(row, dict)
+        or set(row) not in (fields, fields | {"proof"})
+        or row["exists"] is not True
+        for row in rows
     ):
         raise FleetManagerError(_MISSING)
     logicals, physical, identities = set(), set(), set()
@@ -287,7 +413,7 @@ def require_ownership(rows):
         logical, kind, name = row["logical_id"], row["type"], row["name"]
         identity = row["identity"]
         if not (
-            row["tags"] == "match"
+            _proof(row)
             and type(row["fixed"]) is bool
             and deploy.matches(r"[A-Za-z][A-Za-z0-9]{0,254}", logical)
             and logical not in logicals
@@ -313,6 +439,15 @@ def verify_attached(
     """
     require_ownership(rows)
     _require(original_stack_id is not None)
-    actual = _read(session, account, region, stack_id, template, stage, original_stack_id)
+    actual = _read(
+        session,
+        account,
+        region,
+        stack_id,
+        template,
+        stage,
+        original_stack_id,
+        approved={r["logical_id"]: r for r in rows},
+    )
     require_ownership(actual)
     _require(actual == rows)

@@ -68,15 +68,25 @@ def _report(account, rows):
     )
     for reason, names in (
         ("Missing", [r["name"] for r in rows if not r["exists"]]),
-        ("Ownership unverified", [r["name"] for r in rows if r["exists"] and r["tags"] != "match"]),
+        (
+            "Ownership unverified",
+            [r["name"] for r in rows if r["exists"] and r["tags"] not in ("match", "history")],
+        ),
     ):
         if names:
             wizard.print_wrapped(
                 f"{reason} ({len(names)}) · " + ", ".join(names), indent="    ", color="33"
             )
 
+    if rows and all(r["tags"] == "history" for r in rows):
+        wizard.print_wrapped(
+            "Verified original storage · OpenCDR plan tags, CloudFormation and CloudTrail match.",
+            indent="    ",
+            color="32",
+        )
 
-def _owned(session, account, scope, template, stack):
+
+def _owned(session, account, scope, template, stack, origin, *, rollback=False):
     return recovery_storage.inventory(
         session,
         account=account,
@@ -84,6 +94,8 @@ def _owned(session, account, scope, template, stack):
         stack_id=stack,
         template=template,
         stage=scope["stage"],
+        origin=origin,
+        rollback=rollback,
     )
 
 
@@ -131,11 +143,12 @@ def _display(review, plan):
 
 
 class Recovery:
-    def __init__(self, child, config, members, current):
+    def __init__(self, child, config, members, current, *, archive_reset=False):
         self.child, self.config, self.members = child, config, members
         self.base = child.plan
         self.arn = current["stack_set_arn"]
-        self.failed = recovery.failed_members(current)
+        self.archive_reset = archive_reset
+        self.failed = sorted(members) if archive_reset else recovery.failed_members(current)
         self.claim = guide.read_json(
             guide.companion(self.base, "core", "apply-started.json"), private=True
         )
@@ -150,7 +163,9 @@ class Recovery:
         self.scope = scope = plan["scope"]
         self.region = scope["region"]
         require(
-            scope["stage"] == "prod" and plan["artifact"]["manifest_sha256"] == restore.RELEASE,
+            scope["stage"] == "prod"
+            and plan["artifact"]["manifest_sha256"]
+            == (recovery.ARCHIVE_RELEASE if archive_reset else restore.RELEASE),
             "Guided recovery supports only the reviewed Core 1.3.1 prod release. "
             "Keep the plan and review this version with the StackSet administrator.",
         )
@@ -159,12 +174,12 @@ class Recovery:
             and config["organization"]["enrollment_mode"] == "review-first"
             and current["operation_id"] == plan["plan_id"]
             and sorted(members) == scope["target_account_id"]
-            and scope["artifact_bucket_owner"] not in self.failed
+            and ((scope["artifact_bucket_owner"] in self.failed) == archive_reset)
             and child.approved_member_profiles == members,
             "Recovery needs the original reviewed profiles and a stable administrator account.",
         )
-        artifact, self.template, zip_bytes, template_bytes = deploy.source_template(
-            self.native.directory, plan["artifact"]["manifest_sha256"], scope
+        artifact, self.template, zip_bytes, template_bytes = deploy.reviewed_source(
+            self.native.directory, plan
         )
         require(
             artifact == plan["artifact"]
@@ -217,7 +232,10 @@ class Recovery:
             guide.fleet_verified(self.child, self.config) == self.record["fleet_core_read_roles"],
             "The original Fleet Manager binding changed.",
         )
-        current, _, failed = recovery.original(self.native, self.plan, self.admin, self.arn)
+        options = {"archive_reset": True} if getattr(self, "archive_reset", False) else {}
+        current, _, failed = recovery.original(
+            self.native, self.plan, self.admin, self.arn, **options
+        )
         require(failed == self.failed, CHANGED)
         return current
 
@@ -248,14 +266,34 @@ class Recovery:
             result[account] = info["RoleId"]
         return result
 
-    def _review(self):
+    def _review(self, *, reset=False):
         current = self._live()
         stacks = recovery.baseline(self.cfn, self.plan, current, self.failed)
+        role_name = current["ExecutionRoleName"]
+        roles = self._roles(role_name)
         storage = {}
+        rollback = []
         for account in self.failed:
+            wizard.print_wrapped(f"{account} · Checking retained storage and AWS creation records…")
             try:
+                if reset:
+                    client = self.sessions[account].client("cloudformation", config=deploy.CONFIG)
+                    state = guide.described_stack(client, stacks[account])["StackStatus"]
+                    wizard.print_wrapped(f"{account} · {state}")
+                    if state == "ROLLBACK_COMPLETE":
+                        rollback.append(account)
+                    require(
+                        state in ("DELETE_COMPLETE", "ROLLBACK_COMPLETE"),
+                        "A live or uncertain Core stack needs a runtime review. Keep its data.",
+                    )
                 rows = _owned(
-                    self.sessions[account], account, self.scope, self.template, stacks[account]
+                    self.sessions[account],
+                    account,
+                    self.scope,
+                    self.template,
+                    stacks[account],
+                    (self.plan, role_name, roles[account]),
+                    rollback=account in rollback,
                 )
                 _report(account, rows)
                 recovery_storage.require_ownership(rows)
@@ -264,16 +302,17 @@ class Recovery:
                 wizard.print_wrapped(f"{account} · {wizard._setup_error(error)}", color="33")
         require(
             sorted(storage) == self.failed,
-            "Recovery paused before AWS changes. Verify the original CloudFormation "
-            "stack ID, stack name and logical ID tags on every retained resource. "
-            "A matching name alone is insufficient. Keep the plan and the data.",
+            "Recovery paused before AWS changes. Check the failed stack, OpenCDR tags and "
+            "original CloudTrail records. Keep the plan and data. Do not recreate tags.",
+        )
+        require(
+            not rollback or rollback == self.failed,
+            "Review mixed rollback states individually. Keep all retained data.",
         )
         self._healthy(stacks)
-        role_name = current["ExecutionRoleName"]
-        roles = self._roles(role_name)
         versions = _artifacts(self.admin, self.plan, self.sizes)
         readers = {}
-        for account in self.failed:
+        for account in [] if reset else self.failed:
             session = self.sessions[account]
             try:
                 require(_artifacts(session, self.plan, self.sizes) == versions, CHANGED)
@@ -292,6 +331,7 @@ class Recovery:
         )
         return {
             "schema": recovery.REVIEW,
+            **({"rollback_stacks": rollback} if reset else {}),
             "plan_sha256": self.child.plan_sha256,
             "native_plan_sha256": self.native.plan_sha256,
             "original_review_sha256": self.claim["review_sha256"],
@@ -350,6 +390,7 @@ class Recovery:
             and sorted(review["original_stacks"]) == self.scope["target_account_id"],
             CHANGED,
         )
+        require("reset" not in review, "Resume failed-member cleanup with ocdr remove core.")
         self.targets = self._targets()
         self.journals = {a: path(self.base, "member-" + a) for a in self.failed}
         self.approval = Namespace(plan=self.base, review_sha256=self.pin)
@@ -458,7 +499,15 @@ class Recovery:
                     session, imported, self.template, review, account, self.scope
                 )
             else:
-                rows = _owned(session, account, self.scope, self.template, stacks[account])
+                origin = (self.plan, review["role_name"], review["execution_roles"][account])
+                rows = _owned(
+                    session,
+                    account,
+                    self.scope,
+                    self.template,
+                    stacks[account],
+                    origin if any("proof" in r for r in review["storage"][account]) else None,
+                )
                 recovery_storage.require_ownership(rows)
                 require(rows == review["storage"][account], CHANGED)
 
@@ -557,7 +606,14 @@ class Recovery:
 def run(child, config, members, current, poll):
     wizard.heading("Check Core recovery · same account, Region and stage")
     try:
-        Recovery(child, config, members, current).run(poll)
+        from . import partial_core
+
+        with partial_core.lock(child.plan):
+            agent = Recovery(child, config, members, current)
+            if partial_core.reset_pending(child.plan):
+                partial_core.reinstall(agent)
+            else:
+                agent.run(poll)
     except ClientError as error:
         code = deploy.error_code(error)
         operation = error.operation_name

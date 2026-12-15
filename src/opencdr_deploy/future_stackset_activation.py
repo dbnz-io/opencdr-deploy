@@ -140,14 +140,9 @@ def verify_later_activation(
             and original["artifact"]["manifest_sha256"] == release_sha256,
             "The initial artifact plan does not match the separate later-member scope",
         )
-        artifact, template, runtime, template_bytes = deploy.source_template(
-            directory,
-            release_sha256,
-            source,
-        )
+        artifact, template, runtime, template_bytes = deploy.reviewed_source(directory, original)
         require(
-            artifact == original["artifact"]
-            and standing.get("template_sha256") == artifact["template_sha256"]
+            standing.get("template_sha256") == artifact["template_sha256"]
             and standing.get("parameters_sha256")
             == digest(deploy.expected_parameters(template, artifact)),
             "The pinned release and StackSet definition differ from the later-member scope",

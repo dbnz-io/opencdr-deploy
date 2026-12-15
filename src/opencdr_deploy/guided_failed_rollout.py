@@ -65,10 +65,38 @@ def _retained(cfn, stack, template):
         if resource["Type"] != kind or logical in seen:
             return {}
         seen.add(logical)
-        if row["ResourceStatus"] == "DELETE_SKIPPED":
+        if row["ResourceStatus"] == "DELETE_SKIPPED" and row.get("PhysicalResourceId"):
             counts["retained_buckets" if kind == "AWS::S3::Bucket" else "retained_tables"] += 1
             counts["fixed_names"] += int(_STORAGE[kind] in resource["Properties"])
-    return counts if seen and (counts["retained_tables"] or counts["retained_buckets"]) else {}
+    return counts
+
+
+def _conflicts(cfn, stack):
+    """Display only known resource types, never free-form AWS event text."""
+    labels = {"ArchiveBucket": "AWS::S3::Bucket", "OpsDashboard": "AWS::CloudWatch::Dashboard"}
+    found = set()
+    for event in deploy.pages(cfn.describe_stack_events, "StackEvents", StackName=stack):
+        logical = event.get("LogicalResourceId")
+        if (
+            event.get("StackId") == stack
+            and logical in labels
+            and event.get("ResourceType") == labels[logical]
+            and event.get("ResourceStatus") == "CREATE_FAILED"
+            and "HandlerErrorCode: AlreadyExists" in event.get("ResourceStatusReason", "")
+        ):
+            found.add(logical)
+    for event in deploy.pages(cfn.describe_events, "OperationEvents", StackName=stack):
+        logical = event.get("LogicalResourceId")
+        if (
+            event.get("StackId") == stack
+            and logical in labels
+            and event.get("ResourceType") == labels[logical]
+            and event.get("OperationType") == "CREATE_STACK"
+            and event.get("ValidationName") == "NAME_CONFLICT_VALIDATION"
+            and event.get("ValidationStatus") == "FAILED"
+        ):
+            found.add(logical)
+    return sorted(found)
 
 
 def _member(args, plan, row, profile, template):
@@ -114,6 +142,8 @@ def _member(args, plan, row, profile, template):
             result["stack"] = state
         if state == "DELETE_COMPLETE":
             result.update(_retained(cfn, stack, template))
+            if "ArchiveBucket" in template["Resources"] and (conflicts := _conflicts(cfn, stack)):
+                result["name_conflicts"] = conflicts
     except _UNAVAILABLE:
         pass
     return result

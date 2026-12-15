@@ -373,6 +373,13 @@ def member(tmp_path):
     return Member(tmp_path / "member")
 
 
+def test_aws_returns_title_case_prefix(member):
+    member.route = _route("retired")
+    member.route["QueueConfigurations"][0]["Filter"]["Key"]["FilterRules"][0]["Name"] = "Prefix"
+    member.next()
+    assert member.writes
+
+
 def test_storage_only_then_original_runtime_and_permanent_read_only_resume(member):
     m = member
     m.route = _route("retired")

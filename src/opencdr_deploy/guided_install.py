@@ -1768,6 +1768,11 @@ def configure(commands):
     actions.add_parser("fleet", help="install Fleet Manager and save its private configuration")
     core = actions.add_parser("core", help="install Core independently or with an existing Fleet")
     core.add_argument(
+        "--resume-rollout",
+        metavar="REFERENCE",
+        help="resume the exact regional Core plan shown by ocdr list core",
+    )
+    core.add_argument(
         "--enrollment-mode",
         dest="core_enrollment_mode",
         choices=ENROLLMENT_MODES,
@@ -1941,7 +1946,15 @@ def run(args, registry_path):
         from .guided_wizard import start
 
         try:
-            if command is None:
+            if command == "core" and getattr(args, "resume_rollout", None) is not None:
+                from . import partial_core
+
+                require(
+                    not args.enrollment_mode and not args.core_enrollment_mode,
+                    "A saved rollout already has an enrollment mode.",
+                )
+                result = partial_core.resume(registry_path, args.resume_rollout)
+            elif command is None:
                 result = start(registry_path, args.enrollment_mode)
             else:
                 enrollment_mode = getattr(args, "core_enrollment_mode", None)

@@ -55,12 +55,23 @@ def _visible(path, data):
         "The local installation archive index is invalid.",
     )
     hidden = set(archived)
-    return inventory.inventory(
-        path, include=lambda row: row.source == "registry" or _key(row) not in hidden
-    ) + retained_fleet.records(path)
+
+    def include(row):
+        if row.source == "stackset" and row.status == inventory._ATTEMPT:
+            from . import partial_core_empty
+
+            if partial_core_empty.retired(row):
+                return False
+        return row.source == "registry" or _key(row) not in hidden
+
+    return inventory.inventory(path, include=include) + retained_fleet.records(path)
 
 
 def _summary(row):
+    if row.source == "partial":
+        return f"Check failed Core accounts · {row.region} · {row.stage} · {row.name}"
+    if row.source == "stackset" and row.status == inventory._ATTEMPT and not row.stack_id:
+        return f"Local record only · {row.account_id} · {row.region} · {row.stage} · {row.name}"
     label = "Fleet data only" if row.source == "retained" else row.part.title()
     return (
         f"{label} · {row.account_id or 'account unknown'} · {row.region} · "
@@ -168,11 +179,31 @@ def run(args, path):
     records = [row for row in _visible(path, data) if args.kind == "all" or row.part == args.kind]
     if args.command == "list":
         inventory.print_list(records)
+        if args.kind in {"core", "all"}:
+            from . import partial_core
+
+            for attempt in partial_core.candidates(path):
+                wizard.print_wrapped(
+                    f"Unfinished rollout · {attempt.region} · {attempt.stage} · {attempt.name}",
+                    color="1;36",
+                )
+                wizard.print_wrapped(
+                    f"ocdr remove core --name {attempt.name} --aws --dry-run", indent="    "
+                )
+                wizard.print_wrapped(
+                    f"ocdr install core --resume-rollout {attempt.name}", indent="    "
+                )
         return 0
     guide.require(
         not args.delete_data or (args.aws and args.kind == "fleet"),
         "Use --delete-data only with ocdr remove fleet --aws.",
     )
+    if args.kind == "core" and not args.local:
+        from . import partial_core
+
+        # Archiving local entries cannot establish deletion in AWS. Offer
+        # an explicit read-only rollout check without reviving those entries.
+        records = partial_core.candidates(path) + records
     if not records:
         print(f"No local {args.kind.title()} records found. Nothing changed.")
         return 1 if args.name else 0
@@ -189,6 +220,16 @@ def run(args, path):
             return 0
         wizard.print_wrapped(_summary(row), color="1;36")
         wizard.print_wrapped(f"Local evidence · {row.status}")
+        if row.source == "partial":
+
+            def verify_plan():
+                guide.require(
+                    cli.load_registry(path) == data
+                    and partial_core._source(row)[0].plan_sha256 == row.plan_sha256,
+                    "The original rollout changed. Review it again.",
+                )
+
+            return partial_core.run(row, verify_plan, dry_run=args.dry_run)
         mode = _removal_mode(args, path, row)
         if mode == "cancel":
             return 0
