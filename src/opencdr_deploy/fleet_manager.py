@@ -189,20 +189,19 @@ def configure_parser(commands) -> None:
             command.add_argument("--kind", choices=["read", "write"], default="read")
     register = agent_commands.add_parser(
         "register",
-        help="register an existing Core with a saved Fleet Manager",
+        help="find an existing Core, save agent.json and optionally register it",
         description=(
-            "Register an existing Core with a saved Fleet Manager. This sends the reviewed "
-            "registration without a confirmation prompt. For a guided installation, use "
-            "ocdr install core and choose Continue setup to resume the original plan."
+            "Run without --file to find an existing Core, generate agent.json and review "
+            "registration. With --file, submit a prepared registration without a prompt."
         ),
     )
     _target(register)
+    register.add_argument("--file", help="submit an existing agent JSON file directly")
     register.add_argument(
-        "--file", required=True, help="Core agent registration JSON (see examples/fleet-agent.json)"
+        "--core-profile", help="AWS profile for discovery, or for bootstrap with --file"
     )
-    register.add_argument(
-        "--core-profile", help="prepare an IAM trust plan or explicit legacy credentials"
-    )
+    register.add_argument("--region", help="AWS Region to search in the wizard")
+    register.add_argument("--output", type=Path, help="save the generated JSON at this path")
     bootstrap = agent_commands.add_parser(
         "bootstrap", help="prepare an IAM trust plan or explicit legacy credentials"
     )
@@ -924,6 +923,24 @@ def execute(args, registry, registry_path, *, runner, save_registry):
         save_registry(registry_path, value)
 
     try:
+        if args.fleet_command == "agents" and args.agent_command == "register":
+            if args.file is None:
+                from . import guided_agent
+
+                return guided_agent.run(
+                    registry_path,
+                    fleet=args.fleet,
+                    core_profile=args.core_profile,
+                    region=args.region,
+                    output=args.output,
+                )
+            if args.region is not None or args.output is not None:
+                raise FleetManagerError("Use --region and --output only without --file.")
+            if args.file != "-" and not Path(args.file).expanduser().is_file():
+                raise FleetManagerError(
+                    "Cannot find that file. Run ocdr fleet agents register without --file "
+                    "to generate agent.json from your existing Core."
+                )
         if args.fleet_command == "list":
             print(json.dumps(_managers(registry), indent=2))
             return 0

@@ -499,13 +499,42 @@ reports registration, collection and package status separately. After
 registration, sync the connected Fleet in the Control Plane to refresh
 the account list.
 
-For a Core installed outside this wizard, the separate manual command is
-`ocdr fleet agents register --fleet <saved-name> --file agent.json`.
-Check `ocdr fleet list` for a saved manager with administrator access.
-If needed, use `ocdr fleet connect --help` to see how to save one with
-`--access administrator`. Prepare the [Core agent file](../examples/fleet-agent.json)
-and verify IAM trust first. The register command submits that file without
-a confirmation prompt. The workspace connection JSON is for the Control Plane only.
+## Get agent.json from an existing Core
+
+Run `ocdr fleet agents register` in a terminal without `--file`. You can
+also run `ocdr install` and choose **Connect an existing Core to Fleet Manager**.
+
+1. Pick the saved Core by account, Region and stage. If it is missing, choose
+   **Find Core in an AWS account**. Choose a profile for the Core account and
+   its home Region, then select its CloudFormation stack. StackSet members are
+   supported. You can also provide `--core-profile` and `--region` on the command.
+2. The wizard verifies the physical stack, API ownership, Core identity and
+   active detection feed. It saves a private, credential-free IAM registration
+   at `agents/<agent-id>/agent.json` beside your deployment registry. Use
+   `--output PATH` for a different file in an existing directory. The wizard
+   displays the full path and never overwrites a different file.
+3. Choose **Finish with the file only** to stop without contacting Fleet,
+   or **Review registration with Fleet Manager**. A saved Core plan keeps
+   its original Fleet. Otherwise, choose a saved Fleet or pass `--fleet NAME`.
+4. Check both accounts, Regions and stages before approving. Registration
+   requires all three Fleet read roles in the Core stack settings. The wizard
+   leaves writes and triage disabled. A matching registration needs no new
+   submission. If the result is uncertain, rerun the wizard with the same
+   registry and Fleet to check the original attempt.
+5. In the Control Plane, go to **Fleet → Setup → Sync accounts**.
+   Open the full setup guide if needed. Registration and detection collection
+   have separate checks.
+
+Discovery requires access to STS caller identity, CloudFormation
+`DescribeStacks` and `DescribeStackResource`, and the Core observer status
+and feed. Selecting a saved physical stack avoids listing other stacks.
+For a new named Fleet connection, run `ocdr fleet connect --help` and use
+`--access administrator` with the appropriate Fleet profile.
+
+**Already have a reviewed file?** The direct command
+`ocdr fleet agents register --fleet <saved-name> --file agent.json`
+submits it without the wizard or an approval prompt. Use the Core agent
+file for that command. The workspace connection JSON is for the Control Plane.
 
 ## Turn on collection after registration
 

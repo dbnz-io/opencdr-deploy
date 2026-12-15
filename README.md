@@ -251,6 +251,18 @@ Core endpoint. Existing direct Core commands remain available for standalone use
 
 ### 4. Register a Core agent
 
+If Core is running, generate its registration file directly from AWS.
+
+```bash
+ocdr fleet agents register
+```
+
+Select a saved Core or find it by AWS profile and Region. The wizard verifies
+the deployment, saves a private `agent.json` and shows its path. You can finish
+with the file only or review registration with Fleet Manager. See the
+[existing Core guide](docs/regional-installation.md#get-agentjson-from-an-existing-core).
+
+For manual registration, `--file` submits the document without a confirmation prompt.
 Copy the [agent example](https://github.com/dbnz-io/opencdr-deploy/blob/main/examples/fleet-agent.json) to `agent.json`. Set its actual
 AWS account, region, Core stage and API URL. Start with `allow_writes: false`.
 The reviewed file contains no credentials.

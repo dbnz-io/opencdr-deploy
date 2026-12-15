@@ -1530,6 +1530,7 @@ def _welcome(registry_path):
                 choices[f"resume-{part}"] = f"Resume {name}"
         except FleetManagerError as error:
             print_wrapped(_setup_error(error), color="33")
+    choices["agent"] = "Connect an existing Core to Fleet Manager"
     choices["exit"] = "Exit"
     return choose("Choose an installation", choices)
 
@@ -1614,6 +1615,11 @@ def start(registry_path, requested_enrollment_mode=None, *, phase=None):
             choice = phase or _welcome(registry_path)
             if choice == "exit":
                 return {"setup": "exited"}
+            if choice == "agent":
+                from . import guided_agent
+
+                code = guided_agent.run(registry_path)
+                return {"setup": "partial" if code else "exited"}
             resume = choice.startswith("resume-")
             if choice in {"core", "resume-core"}:
                 result = regional_wizard.start(
@@ -2102,7 +2108,9 @@ def members_step(args, config, step, context):
         return result
     registration = guide.companion(args.plan, "member", f"{account}.registration.json")
     if step == "prepare Core registration":
-        return guided_registration.plan(step_args(args, **member, output=registration), config)
+        return guided_registration.plan(
+            step_args(args, **member, output=registration), config, allow_existing=True
+        )
     pin = existing_pin(registration)
     approved = step == "register Core"
     if approved:

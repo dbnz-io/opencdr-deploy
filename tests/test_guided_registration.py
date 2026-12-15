@@ -173,3 +173,110 @@ def test_success_without_valid_readback_stays_unconfirmed(member):
     with pytest.raises(FleetManagerError, match="was attempted"):
         registration.apply(args, config)
     assert api.request.call_args_list == [GET, GET, POST, GET, GET, GET]
+
+
+def test_registration_body_uses_only_the_verified_member_fields():
+    scope = MEMBER["account_id"], MEMBER["region"], MEMBER["stage"]
+    assert registration.registration_body(*scope, MEMBER["api_url"] + "/") == MEMBER
+    with pytest.raises(FleetManagerError):
+        registration.registration_body(*scope, MEMBER["api_url"].replace("prod", "dev"))
+
+
+def test_existing_registration_is_opt_in_and_read_only(member):
+    api, args, config = member
+    api.request.return_value = PRESENT
+    other = {**MEMBER, "agent_id": "other", "account_id": "444444444444"}
+    api.agents.return_value = {"items": [{"agent": other}, PRESENT[1]], "next_token": None}
+    with pytest.raises(FleetManagerError, match="already registered"):
+        registration.plan(args, config)
+    assert not args.output.exists()
+    result = registration.plan(args, config, allow_existing=True)
+    assert result["registered"] is True
+    args.registration_review = args.output
+    args.registration_sha256 = result["registration_sha256"]
+    record, body = registration.load_review(args, config)
+    assert body == MEMBER
+    assert record["observed_registration_revision"] == 1
+    assert registration.status(args, config)["state"] == "registered"
+    api.agents.return_value = {"items": []}
+    with pytest.raises(FleetManagerError, match="inventory"):
+        registration.status(args, config)
+    api.request.return_value = (200, {"agent": {**MEMBER, "rev": 2}})
+    with pytest.raises(FleetManagerError, match="changed"):
+        registration.status(args, config)
+    api.request.return_value = MISSING
+    with pytest.raises(FleetManagerError, match="missing"):
+        registration.status(args, config)
+    with pytest.raises(FleetManagerError, match="read-only"):
+        registration.apply(args, config)
+    assert api.request.call_args_list == [GET] * 6
+    assert not registration.claim_file(args, MEMBER).exists()
+
+
+@pytest.mark.parametrize(
+    "inventory",
+    [
+        {"items": []},
+        {"items": [PRESENT[1]], "next_token": "more"},
+        {"items": [PRESENT[1], PRESENT[1]]},
+        {"items": [PRESENT[1], {"agent": {**MEMBER, "agent_id": "other"}}]},
+        {"items": [PRESENT[1], {}]},
+        {"items": [{"agent": {**MEMBER, "rev": True}}]},
+        {"items": [{"agent": {**MEMBER, "rev": 2}}]},
+        {"items": [{"agent": {**MEMBER, "rev": 1, "allow_triage": 0}}]},
+        {"items": [{"agent": {**MEMBER, "rev": 1, "name": "other"}}]},
+        {"items": [{"agent": {**MEMBER, "rev": 1, "api_url": "changed"}}]},
+    ],
+)
+def test_existing_registration_needs_one_consistent_inventory_match(member, inventory):
+    api, args, config = member
+    api.request.return_value = PRESENT
+    api.agents.return_value = inventory
+    with pytest.raises(FleetManagerError):
+        registration.plan(args, config, allow_existing=True)
+    assert api.request.call_args_list == [GET]
+    assert not args.output.exists()
+    assert not registration.claim_file(args, MEMBER).exists()
+
+
+@pytest.mark.parametrize("revision", [None, 0, -1, True, "1", 1.0])
+def test_existing_registration_needs_positive_integer_revision(member, revision):
+    api, args, config = member
+    api.request.return_value = (200, {"agent": {**MEMBER, "rev": revision}})
+    api.agents.return_value = {"items": [PRESENT[1]]}
+    with pytest.raises(FleetManagerError, match="revision"):
+        registration.plan(args, config, allow_existing=True)
+    assert not args.output.exists()
+
+
+def test_missing_original_review_cannot_be_replaced_after_claim(member):
+    api, args, config = member
+    claim = registration.claim_file(args, MEMBER)
+    registration.private_write(claim, {"registration_sha256": "f" * 64, "agent_id": NAME})
+    api.request.return_value = PRESENT
+    api.agents.return_value = {"items": [PRESENT[1]]}
+    with pytest.raises(FleetManagerError, match="original registration attempt"):
+        registration.plan(args, config, allow_existing=True)
+    assert not args.output.exists()
+    assert api.request.call_args_list == [GET]
+
+
+def test_exported_registration_respects_the_original_attempt(member, tmp_path):
+    api, _, _ = member
+    claim = tmp_path / "export.claim.json"
+
+    def request(*args):
+        if args == POST.args:
+            assert registration.read_json(claim, private=True) == {
+                "registration_sha256": "c" * 64,
+                "agent_id": NAME,
+            }
+            return CREATED
+        return MISSING
+
+    api.request.side_effect = request
+    with pytest.raises(FleetManagerError, match="did not confirm"):
+        registration.register_once(api, MEMBER, claim, "c" * 64)
+    with pytest.raises(FleetManagerError, match="was attempted"):
+        registration.register_once(api, MEMBER, claim, "c" * 64)
+    assert api.request.call_args_list == [GET, POST, GET, GET]

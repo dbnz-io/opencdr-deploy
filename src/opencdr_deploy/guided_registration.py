@@ -9,6 +9,8 @@ from .detection_activation import template_body
 from .fleet_api import FleetAPI, FleetManagerError, agent_id, aws_client, endpoint
 from .guided_install import (
     PROFILE,
+    REGION,
+    STAGE,
     companion,
     core_endpoint,
     described_stack,
@@ -120,19 +122,39 @@ def membership(args, config):
         "Core detection feed activation could not be verified. Complete and apply the "
         "native activation review first",
     )
-    name = agent_id(f"core-{account}-{core['region']}-{core['stage']}")
-    return stack_id, {
+    return stack_id, registration_body(account, core["region"], core["stage"], url)
+
+
+def registration_body(account, region, stage, url):
+    """Canonical read-only registration for a verified Core endpoint."""
+    require(
+        matches(r"[0-9]{12}", account)
+        and matches(REGION, region)
+        and matches(STAGE, stage)
+        and isinstance(url, str),
+        "Use the verified Core account, Region, stage and API endpoint.",
+    )
+    name = agent_id(f"core-{account}-{region}-{stage}")
+    return {
         "agent_id": name,
         "name": name,
         "account_id": account,
-        "region": core["region"],
-        "stage": core["stage"],
-        "api_url": url,
+        "region": region,
+        "stage": stage,
+        "api_url": endpoint(url, region, stage),
         "auth_mode": "iam",
         "allow_writes": False,
         "allow_triage": False,
         "enabled": True,
     }
+
+
+def _matches_member(observed, body):
+    # A numeric 0 or 1 must not pass as an authorization flag.
+    return all(
+        key in observed and type(observed[key]) is type(value) and observed[key] == value
+        for key, value in body.items()
+    )
 
 
 def check_agent(api, body):
@@ -164,10 +186,7 @@ def check_agent(api, body):
     )
     observed = view["agent"]
     require(
-        all(
-            key in observed and type(observed[key]) is type(value) and observed[key] == value
-            for key, value in body.items()
-        ),
+        _matches_member(observed, body),
         "An existing registration differs from the reviewed member",
     )
     observation = view.get("observation")
@@ -180,7 +199,7 @@ def check_agent(api, body):
     }
 
 
-def require_unique_member(api, body):
+def _candidate_rows(api, body):
     inventory = api.agents()
     require(
         isinstance(inventory, dict)
@@ -196,24 +215,52 @@ def require_unique_member(api, body):
             and all(isinstance(observed.get(k), str) and observed[k] for k in ("agent_id", *scope)),
             "Fleet did not confirm a registration identity",
         )
-        # This check follows an exact GET reporting absence. A listing for that
-        # same ID is conflicting evidence, even if the member fields match.
-        require(
-            observed["agent_id"] != body["agent_id"],
-            "Fleet reported conflicting registration state. Check the original agent.",
-        )
-        require(
-            not all(observed[key] == body[key] for key in scope),
-            "A different Fleet registration already owns this Core installation",
-        )
+        if observed["agent_id"] == body["agent_id"]:
+            yield observed
+        else:
+            require(
+                not all(observed[key] == body[key] for key in scope),
+                "A different Fleet registration already owns this Core installation",
+            )
 
 
-def plan(args, config):
+def require_unique_member(api, body):
+    # An exact GET reported absence. Even one matching inventory row conflicts.
+    require(
+        next(_candidate_rows(api, body), None) is None,
+        "Fleet reported conflicting registration state. Check the original agent.",
+    )
+
+
+def require_existing_member(api, body, revision):
+    """Require the complete inventory to agree with the exact agent lookup."""
+    require(type(revision) is int and revision > 0, "Fleet did not confirm the agent revision.")
+    matches = list(_candidate_rows(api, body))
+    require(
+        len(matches) == 1
+        and _matches_member(matches[0], body)
+        and type(matches[0].get("rev")) is int
+        and matches[0]["rev"] == revision,
+        "Fleet inventory does not confirm one matching registration. Check the original agent.",
+    )
+
+
+def plan(args, config, *, allow_existing=False):
     require("fleet" in config, "This installation has no reviewed Fleet Manager")
     stack_id, body = membership(args, config)
     api = fleet_api(args, config)
-    require(check_agent(api, body)["state"] == "absent", "This Core is already registered")
-    require_unique_member(api, body)
+    observed = check_agent(api, body)
+    registered = observed["state"] == "registered"
+    if registered:
+        require(allow_existing is True, "This Core is already registered")
+        claim = claim_file(args, body)
+        require(
+            not claim.exists() and not claim.is_symlink(),
+            "Check the original registration attempt and its saved review.",
+        )
+        require_existing_member(api, body, observed["registration_revision"])
+    else:
+        require_unique_member(api, body)
     receipt = getattr(args, "stackset_receipt", None)
     review = {
         "schema": SCHEMA,
@@ -228,11 +275,14 @@ def plan(args, config):
             "queue a read-only first inventory poll."
         ),
     }
+    if registered:
+        review["observed_registration_revision"] = observed["registration_revision"]
+        review["effects"] = "Existing Fleet registration verified. This record is read-only."
     private_write(args.output, review)
     return {
         "registration_review": str(args.output),
         "registration_sha256": artifacts.sha256(encode(review)),
-        "registered": False,
+        "registered": registered,
     }
 
 
@@ -261,9 +311,19 @@ def load_review(args, config):
 
 
 def status(args, config):
-    _, body = load_review(args, config)
-    status = check_agent(fleet_api(args, config), body)
-    if status["state"] == "absent" and claim_file(args, body).exists():
+    review, body = load_review(args, config)
+    api = fleet_api(args, config)
+    status = check_agent(api, body)
+    if "observed_registration_revision" in review:
+        revision = review["observed_registration_revision"]
+        require(
+            status["state"] == "registered"
+            and type(revision) is int
+            and status["registration_revision"] == revision,
+            "The existing Fleet registration changed or is missing. Check it in Fleet Manager.",
+        )
+        require_existing_member(api, body, status["registration_revision"])
+    elif status["state"] == "absent" and claim_file(args, body).exists():
         status["state"] = "registration-unconfirmed"
     return {"agent_id": body["agent_id"], **status}
 
@@ -274,6 +334,10 @@ def claim_file(args, body):
 
 def apply(args, config):
     review, body = load_review(args, config)
+    require(
+        "observed_registration_revision" not in review,
+        "This record is read-only. Check the existing registration in Fleet Manager.",
+    )
     receipt = review["stackset_receipt"]
     member = Namespace(
         plan=args.plan,
@@ -289,20 +353,23 @@ def apply(args, config):
         "Core identity changed after registration review",
     )
     api = fleet_api(args, config)
+    return register_once(api, body, claim_file(args, body), args.registration_sha256)
+
+
+def register_once(api, body, claim, registration_sha256):
+    """Submit a verified, approved registration at most once per durable claim."""
+    require(matches(r"[a-f0-9]{64}", registration_sha256), "Check the registration review digest.")
     require(
         check_agent(api, body)["state"] == "absent",
         "The original registration already exists. Read its status",
     )
     require_unique_member(api, body)
-    claim = claim_file(args, body)
     require(
-        not claim.exists(),
+        not claim.exists() and not claim.is_symlink(),
         "A registration was attempted. Check registration-status with its exact "
         "review before any further action",
     )
-    private_write(
-        claim, {"registration_sha256": args.registration_sha256, "agent_id": body["agent_id"]}
-    )
+    private_write(claim, {"registration_sha256": registration_sha256, "agent_id": body["agent_id"]})
     try:
         code, _ = api.request("POST", "/v1/agents", body)
         if code == 201:
