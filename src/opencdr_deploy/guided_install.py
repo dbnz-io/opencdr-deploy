@@ -812,15 +812,17 @@ def apply(args, config):
             "review before applying",
         )
     if record["kind"] == "stackset":
+        native = native_args(args, config, record)
         claim = companion(args.plan, part, "apply-started.json")
         if not claim.exists():
+            stackset_deploy.check_guided_readers(native)
             with suppress(FileExistsError):
                 private_write(claim, {"review_sha256": args.review_sha256, "kind": "stackset"})
         require(
             read_json(claim).get("review_sha256") == args.review_sha256,
             "A different StackSet review was already attempted",
         )
-        return stackset_deploy.apply(native_args(args, config, record))
+        return stackset_deploy.apply(native)
     session = own_session(target)
     cfn = aws_client(session, "cloudformation")
     current_id, changes = verify_change(cfn, record, target, stack_name(config, part))

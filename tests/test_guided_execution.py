@@ -303,6 +303,52 @@ def test_access_propagation_is_read_only(approved, monkeypatch):
     execution._delegation(approved, org)
 
 
+def test_failed_stackset_shows_members_without_retry_or_activation(
+    approved, monkeypatch, tmp_path, capsys
+):
+    from test_guided_install import MEMBER_ACCOUNT, organization
+
+    failed = "222233334444"
+    config = organization(tmp_path)
+    config["organization"]["target_account_ids"] = [failed, MEMBER_ACCOUNT]
+    saved = regional.write_plan(
+        tmp_path / "org.plan.json",
+        topology="regional",
+        requested=[REGION],
+        cohorts=[
+            {
+                "config": config,
+                "region": REGION,
+                "members": {failed: "other", MEMBER_ACCOUNT: "member"},
+            }
+        ],
+        forwarding=[],
+        excluded=[],
+    )
+    approved.plan, approved.plan_sha256 = Path(saved["plan"]), saved["plan_sha256"]
+    current = {
+        "state": "failed",
+        "targets": [
+            {"account_id": MEMBER_ACCOUNT, "state": "succeeded"},
+            {"account_id": failed, "state": "failed", "failure": "s3-get-object-denied"},
+        ],
+    }
+    parts = {"core": current, "fleet": {"deployment_verified": True}}
+    monkeypatch.setattr(guide, "status", lambda *_: {"parts": parts})
+    monkeypatch.setattr(wizard, "infrastructure_step", disallow_session)
+    monkeypatch.setattr(execution, "_member", disallow_session)
+    monkeypatch.setattr(guided_packages, "_run", disallow_session)
+    assert regional.run_parent(approved, None) == 1
+    summary = approved.install_summary
+    guided_packages.offer(summary)
+    assert all(row["deployment"] == "unverified" for row in summary["targets"])
+    assert [row["stackset_result"] for row in summary["targets"]] == ["failed", "succeeded"]
+    output = " ".join(capsys.readouterr().out.split())
+    assert "StackSet instance · succeeded" in output
+    assert "S3 denied GetObject" in output and "retained resources" in output
+    assert "Run ocdr install core" not in output
+
+
 def test_guided_organization_continues_other_members_and_separates_collection(
     approved, monkeypatch, tmp_path, capsys
 ):

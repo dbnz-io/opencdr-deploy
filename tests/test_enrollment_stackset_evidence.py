@@ -35,6 +35,13 @@ LATER = "later-create"
 NOW = datetime(2026, 12, 10, 16, tzinfo=UTC)
 DAY = timedelta(days=1)
 HOUR = timedelta(hours=1)
+MANAGEMENT_ROLES = {
+    "AdministrationRoleARN": (
+        f"arn:aws:iam::{MANAGEMENT}:role/aws-service-role/"
+        "stacksets.cloudformation.amazonaws.com/AWSServiceRoleForCloudFormationStackSetsOrgAdmin"
+    ),
+    "ExecutionRoleName": "stacksets-exec-" + "ab01" * 8,
+}
 
 
 def iso(value):
@@ -276,6 +283,32 @@ def test_evidence_preserves_exact_target_and_operation(root, delegated):
         for service, kwargs in aws.client_calls
         if service in ("cloudformation", "organizations")
     )
+
+
+def test_delegated_evidence_accepts_stable_management_service_roles():
+    aws = AwsEvidence(delegated=True)
+    aws.definition.update(MANAGEMENT_ROLES)
+    aws.current_definition.update(MANAGEMENT_ROLES)
+    aws.add_responses()
+    assert aws.run(verify=True)["stackset_deployment_verified"] is True
+
+
+@pytest.mark.parametrize("change", ["new-suffix", "omitted", "delegate-role"])
+def test_evidence_rejects_changed_or_misbound_service_roles(change):
+    aws = AwsEvidence(delegated=True)
+    aws.definition.update(MANAGEMENT_ROLES)
+    if change == "new-suffix":
+        aws.current_definition.update(
+            aws.definition, ExecutionRoleName="stacksets-exec-" + "b" * 32
+        )
+    elif change == "delegate-role":
+        arn = aws.definition["AdministrationRoleARN"].replace(MANAGEMENT, DELEGATE)
+        aws.definition.update(AdministrationRoleARN=arn)
+        aws.current_definition.update(aws.definition)
+    aws.add_responses()
+    error = "automatic retention" if change == "delegate-role" else "changed during observation"
+    with pytest.raises(FleetManagerError, match=error):
+        aws.run()
 
 
 def test_child_ou_result_is_evidence_only_inside_the_current_scope():

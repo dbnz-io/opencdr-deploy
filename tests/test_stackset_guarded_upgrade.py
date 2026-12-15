@@ -87,6 +87,12 @@ def configure_provider(env, monkeypatch):
                         "Condition": {"Null": {"s3:if-none-match": "true"}},
                     },
                     policy | {"Action": ["s3:DeleteObject", "s3:DeleteObjectVersion"]},
+                    {
+                        "Effect": "Allow",
+                        "Action": "s3:GetObject",
+                        "Resource": policy["Resource"] + "/runtime.zip",
+                        "Principal": {"AWS": f"arn:aws:iam::{MEMBER_ACCOUNT}:root"},
+                    },
                 ]
             }
         )

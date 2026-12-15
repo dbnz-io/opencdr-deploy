@@ -750,6 +750,8 @@ def _run(args, plan=None, config=None, summary=None):
 
 
 def offer(summary):
+    if summary.get("targets") and all("stackset_result" in row for row in summary["targets"]):
+        return
     args = Namespace(plan=Path(summary["plan"]), plan_sha256=summary["plan_sha256"])
     _run(args, summary=summary)
 

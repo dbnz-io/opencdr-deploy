@@ -153,7 +153,7 @@ def _account_path(organizations, scope, account_id, partition):
     raise FleetManagerError("AWS account ancestry exceeded the read budget")
 
 
-def _verify_stack_set(cfn, request, scope):
+def _verify_stack_set(cfn, request, scope, partition):
     current = cfn.describe_stack_set(**request)["StackSet"]
     auto = current.get("AutoDeployment") or {}
     stack_set_id = request["StackSetName"]
@@ -166,8 +166,7 @@ def _verify_stack_set(cfn, request, scope):
         and auto.get("Enabled") is True
         and auto.get("RetainStacksOnAccountRemoval") is True
         and auto.get("DependsOn", []) == []
-        and not current.get("AdministrationRoleARN")
-        and not current.get("ExecutionRoleName"),
+        and deploy.service_managed_roles_match(current, partition, scope["management_account_id"]),
         "Current StackSet identity or automatic retention settings differ from the reviewed scope",
     )
     deploy.require(
@@ -186,6 +185,7 @@ def _verify_stack_set(cfn, request, scope):
         and tags.get("opencdr:template-sha256") == scope["template_sha256"],
         "Current StackSet release, template, parameters or ownership differ from review",
     )
+    return current.get("AdministrationRoleARN"), current.get("ExecutionRoleName")
 
 
 def _read_create(cfn, request, operation_id):
@@ -261,7 +261,7 @@ def observe_future_stackset_member(
         path = _account_path(org, scope, account_id, partition)
         approved = [unit for unit in path if unit in scope["target_ids"]]
         deploy.require(approved, "AWS account ancestry is outside the reviewed targets")
-        _verify_stack_set(cfn, request, scope)
+        roles = _verify_stack_set(cfn, request, scope, partition)
 
         initial, _, initial_end, initial_rows = _read_create(cfn, request, original_id)
         deployed = initial.get("DeploymentTargets", {}).get("OrganizationalUnitIds", [])
@@ -297,9 +297,9 @@ def observe_future_stackset_member(
             "The later operation's member target is outside the reviewed ancestry",
         )
         stack = _member(cfn, request, account_id, region, partition, operation_id, target_id)
-        _verify_stack_set(cfn, request, scope)
         deploy.require(
-            _account_path(org, scope, account_id, partition) == path
+            _verify_stack_set(cfn, request, scope, partition) == roles
+            and _account_path(org, scope, account_id, partition) == path
             and caller_identity(aws, scope["reader_account_id"], admin_region)["Arn"]
             == identity["Arn"]
             and _member(cfn, request, account_id, region, partition, operation_id, target_id)

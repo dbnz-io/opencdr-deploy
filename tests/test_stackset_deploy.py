@@ -99,7 +99,7 @@ def release(path, version="1.2.3", *, guarded=False, mutate=None):
 
 
 class Provider:
-    def __init__(self, *, missing_suffix="Exception"):
+    def __init__(self, *, missing_suffix="Exception", readers=(ACCOUNT,)):
         self.missing_suffix = missing_suffix
         self.session = MagicMock()
         self.sts, self.org, self.cfn, self.s3 = (MagicMock() for _ in range(4))
@@ -161,6 +161,14 @@ class Provider:
                             "Condition": {"Null": {"s3:if-none-match": "true"}},
                         },
                         guard | {"Action": ["s3:DeleteObject", "s3:DeleteObjectVersion"]},
+                        {
+                            "Effect": "Allow",
+                            "Action": "s3:GetObject",
+                            "Resource": guard["Resource"] + "/runtime.zip",
+                            "Principal": {
+                                "AWS": [f"arn:aws:iam::{account}:root" for account in readers]
+                            },
+                        },
                     ]
                 }
             )
@@ -358,7 +366,12 @@ def _members(provider, count):
     provider.org.describe_account.side_effect = lambda AccountId: {
         "Account": {"Id": AccountId, "State": "ACTIVE"}
     }
-    return [str(int(ACCOUNT) + index) for index in range(count)]
+    members = [str(int(ACCOUNT) + index) for index in range(count)]
+    policy = json.loads(provider.s3.get_bucket_policy.return_value["Policy"])
+    grant = next(item for item in policy["Statement"] if item["Effect"] == "Allow")
+    grant["Principal"]["AWS"] = [f"arn:aws:iam::{a}:root" for a in members]
+    provider.s3.get_bucket_policy.return_value = {"Policy": json.dumps(policy)}
+    return members
 
 
 @pytest.mark.parametrize("count", [1, 2, deploy.MAX_ACCOUNTS])
@@ -405,6 +418,18 @@ def test_guided_stackset_concurrency_is_reviewed_and_bounded(tmp_path, monkeypat
     }
     assert native.get("operation_preferences") == (expected if count > 1 else None)
     aws.cfn.create_stack_instances.assert_not_called()
+    original = aws.s3.get_bucket_policy.return_value
+    policy = json.loads(original["Policy"])
+    policy["Statement"] = [s for s in policy["Statement"] if s["Effect"] == "Deny"]
+    aws.s3.get_bucket_policy.return_value = {"Policy": json.dumps(policy)}
+    with pytest.raises(FleetManagerError, match="s3:GetObject"):
+        guide.apply(args, config)
+    assert not guide.companion(args.plan, "core", "apply-started.json").exists()
+    with pytest.raises(FleetManagerError, match="s3:GetObject"):
+        deploy.apply(guide.native_args(args, config, record), aws.session)
+    aws.s3.put_object.assert_not_called()
+    aws.cfn.create_stack_set.assert_not_called()
+    aws.s3.get_bucket_policy.return_value = original
     receipt = guide.apply(args, config)
     assert receipt["operation_id"] == native["plan_id"]
     kwargs = aws.cfn.create_stack_instances.call_args.kwargs
@@ -491,6 +516,49 @@ def test_parallel_partial_failure_stays_unverified_and_cannot_restart(tmp_path):
     with pytest.raises(FleetManagerError, match="concurrency"):
         deploy.apply(args, aws.session)
     aws.cfn.create_stack_instances.assert_called_once()
+
+
+def test_failed_operation_without_mode_diagnoses_denied_zip_without_exposing_aws(tmp_path):
+    aws = Provider()
+    members = _members(aws, 3)
+    built = release(tmp_path / "initial")
+    native = deploy.plan(
+        args_for(built, target_account_id=members, parallel_create=True), aws.session
+    )
+    args = reviewed_args(tmp_path / "parallel.json", native, built)
+    deploy.apply(args, aws.session)
+    op = aws.operations[native["plan_id"]]
+    op["Status"] = "FAILED"
+    op["OperationPreferences"].pop("ConcurrencyMode")
+    op["OperationPreferences"]["RegionOrder"] = []
+    aws.results = [
+        {"Account": members[0], "Region": REGION, "Status": "SUCCEEDED"},
+        {
+            "Account": members[1],
+            "Region": REGION,
+            "Status": "FAILED",
+            "StatusReason": "S3 denied GetObject. S3 Error Code: AccessDenied. private detail",
+        },
+        {
+            "Account": members[2],
+            "Region": REGION,
+            "Status": "FAILED",
+            "StatusReason": "Other private detail",
+        },
+    ]
+    result = deploy.observe(args, aws.session)
+    assert not result["deployment_verified"] and "private detail" not in json.dumps(result)
+    assert [row.get("failure") for row in result["targets"]] == [None, "s3-get-object-denied", None]
+    with pytest.raises(FleetManagerError, match="concurrency"):
+        deploy.apply(args, aws.session)
+    aws.cfn.create_stack_instances.assert_called_once()
+    op["OperationPreferences"]["MaxConcurrentCount"] = 4
+    with pytest.raises(FleetManagerError, match="concurrency"):
+        deploy.observe(args, aws.session)
+    op["OperationPreferences"]["MaxConcurrentCount"] = 3
+    op["Status"] = "SUCCEEDED"
+    with pytest.raises(FleetManagerError, match="concurrency"):
+        deploy.observe(args, aws.session)
 
 
 def test_status_only_observes_explicit_auto_deployment_setting(tmp_path):

@@ -42,7 +42,7 @@ TARGET = {"Accounts": [ACCOUNT], "OrganizationalUnitIds": [OU], "AccountFilterTy
 
 @pytest.fixture
 def installed(tmp_path, monkeypatch, request):
-    aws = Provider()
+    aws = Provider(readers=(ACCOUNT, SIBLING))
     session = Mock(return_value=aws.session)
     monkeypatch.setattr(uninstall.boto3, "Session", session)
     admin = getattr(request, "param", ADMIN)

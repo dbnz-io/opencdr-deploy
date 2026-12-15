@@ -98,6 +98,12 @@ def _delegation(args, config):
         wizard.infrastructure_step(args, config, step)
 
 
+class _StackSetStopped(guide.FleetManagerError):
+    def __init__(self, current):
+        self.targets = current["targets"]
+        super().__init__(f"Core StackSet {current['state']}. Check the account results below.")
+
+
 def _deploy(args, config):
     """Apply an exact change once. Repeated checks never resubmit a write."""
     attempted = set()
@@ -137,6 +143,8 @@ def _deploy(args, config):
             _poll(f"AWS is deploying {part.title()} in {config[part]['region']}", polls)
             polls += 1
             continue
+        if part == "core" and config["mode"] == "organization" and state in {"failed", "stopped"}:
+            raise _StackSetStopped(current)
         step = wizard.infrastructure_next(part, current)
         guide.require(
             step and step not in attempted,
@@ -336,6 +344,19 @@ def _summary(data):
     )
     for row in data["targets"]:
         wizard.print_wrapped(f"{row['account_id']} · {row['region']}", color="36")
+        if "stackset_result" in row:
+            wizard.print_wrapped(
+                f"StackSet instance · {row['stackset_result']} · Feed activation blocked",
+                indent="    ",
+            )
+            if row.get("failure") == "s3-get-object-denied":
+                wizard.print_wrapped(
+                    "S3 denied GetObject. Check this account's StackSets execution role "
+                    "and the bucket policy for the Core runtime ZIP.",
+                    indent="    ",
+                    color="33",
+                )
+            continue
         wizard.print_wrapped(
             f"Deployment {row['deployment']} · Detection feed {row['detection']}", indent="    "
         )
@@ -351,10 +372,19 @@ def _summary(data):
         )
     for missed in data["excluded"]:
         wizard.print_wrapped(f"Excluded · {missed['account_id']} · {missed['region']}", color="33")
-    if any(row["collection"] not in {"not used", "verified"} for row in data["targets"]):
+    if any(
+        "stackset_result" not in row and row["collection"] not in {"not used", "verified"}
+        for row in data["targets"]
+    ):
         wizard.print_wrapped("Fleet detection collection still needs verification.", color="33")
     wizard.print_wrapped(f"Private installation plan saved at {terminal_ui.clean(data['plan'])}")
-    if not ready and (
+    if any("stackset_result" in row for row in data["targets"]):
+        wizard.print_wrapped(
+            "Keep this plan. Review the failed or stopped StackSet and any retained resources "
+            "before recovery. Resuming checks the original operation and cannot retry it.",
+            color="33",
+        )
+    elif not ready and (
         active < len(data["targets"])
         or any(row["fleet_registration"] == "unverified" for row in data["targets"])
         or any(route["state"] != "verified" for route in data["forwarding"])
@@ -390,6 +420,13 @@ def run(args, plan):
                     if not receipt.exists():
                         wizard.installation_step(child, config, "observe StackSet receipt", {})
             except regional.REGIONAL_FAILURES as error:
+                if isinstance(error, _StackSetStopped):
+                    outcomes = {item["account_id"]: item for item in error.targets}
+                    for row in rows:
+                        item = outcomes.get(row["account_id"], {})
+                        row["stackset_result"] = item.get("state", "unknown")
+                        if item.get("failure") == "s3-get-object-denied":
+                            row["failure"] = item["failure"]
                 _issue(region, error)
                 data["setup"] = "partial"
                 continue

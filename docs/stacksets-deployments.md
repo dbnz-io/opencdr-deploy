@@ -49,8 +49,18 @@ continues to produce a CloudFormation change set. A source-based TOML batch
 requires an explicit `--per-account` to deploy independent stacks.
 
 Review the plan, its exact target pairs, pinned artifacts and requested
-scope. Independently record the SHA-256 of the reviewed plan bytes. Apply
-only that file using the approved administrator credentials.
+scope. Independently record the SHA-256 of the reviewed plan bytes. Before
+applying, have the artifact bucket owner review an `s3:GetObject` grant for
+the exact `artifact.runtime_key` in the plan. Each target outside the bucket
+account needs access through its StackSets execution role. Keep the grant
+limited to the reviewed ZIP, accounts and Organization. Preserve the existing
+write protections and S3 Block Public Access. See the
+[member permissions guide](stacksets-implementation-guidelines.md#member-account-roles).
+
+The installer checks for a matching bucket policy grant before submitting
+a rollout. It does not grant access or simulate all IAM policies. A matching
+grant cannot rule out another policy denying access. Apply only the approved
+plan using the approved administrator credentials.
 
 ```sh
 ocdr stacksets apply --plan core-stackset-plan.json \
@@ -60,6 +70,12 @@ ocdr stacksets apply --plan core-stackset-plan.json \
 ocdr stacksets observe --plan core-stackset-plan.json \
   --plan-sha256 "$REVIEWED_PLAN_SHA256" --profile "$STACKSET_PROFILE"
 ```
+
+If the operation fails, keep the original plan and results. Inspect the failed
+members' CloudFormation events for the first failure and check resources
+marked `DELETE_SKIPPED`. A rollback can leave tables and buckets behind.
+Resuming observes the same operation. It cannot repair a failed deployment
+or turn another operation into a successful receipt for this plan.
 
 Observe each account and Region. A successful parent operation is not a
 substitute for its per-instance result. Before enrolling the next batch,

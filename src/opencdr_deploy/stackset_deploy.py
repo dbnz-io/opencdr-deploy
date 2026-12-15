@@ -17,6 +17,7 @@ from .artifacts import load_release, sha256
 from .deployment_template import digest, materialize
 from .fleet_api import FleetManagerError
 from .sso_access import open_session
+from .stackset_runtime_access import require_runtime_readers
 from .stacksets import STACK_SET_NOT_FOUND_CODES
 from .storage_bindings import METADATA_KEY
 
@@ -448,6 +449,36 @@ def verify_bucket(s3, scope):
                 ),
                 "An S3 lifecycle rule can expire or archive released StackSet artifacts",
             )
+    return policy
+
+
+def check_runtime_access(s3, scope, artifact, current=None):
+    """Check the ZIP readers after release selection and before any rollout mutation."""
+    policy = verify_bucket(s3, scope)
+    name = (current or {}).get("ExecutionRoleName")
+    roles = {}
+    if name:
+        family = partition(scope["region"])
+        roles = {
+            account: f"arn:{family}:iam::{account}:role/{name}"
+            for account in scope["target_account_id"]
+            if account != scope["artifact_bucket_owner"]
+        }
+    require_runtime_readers(policy, scope, artifact, execution_role=roles)
+
+
+def check_guided_readers(args):
+    """Keep a known bucket access gap from consuming the guided apply attempt."""
+    reviewed = read_plan(args.plan, args.plan_sha256, applying=True)
+    scope = reviewed["scope"]
+    if set(scope["target_account_id"]) == {scope["artifact_bucket_owner"]}:
+        return
+    artifact, _, _, _ = source_template(
+        args.directory, reviewed["artifact"]["manifest_sha256"], scope
+    )
+    require(artifact == reviewed["artifact"], "Local release no longer matches the reviewed plan")
+    session = client_session(args.profile, scope, None)
+    check_runtime_access(session.client("s3", config=CONFIG), scope, artifact)
 
 
 def store_blob(s3, scope, key, data, checksum):
@@ -491,6 +522,21 @@ def template_url(scope, key):
     return f"https://s3.{scope['region']}.{suffix}/{scope['artifact_bucket']}/{key}"
 
 
+def service_managed_roles_match(current, partition, management_account_id):
+    """Allow omitted role metadata or the complete StackSets service-managed pair."""
+    if current.get("PermissionModel") != "SERVICE_MANAGED":
+        return False
+    if "AdministrationRoleARN" not in current and "ExecutionRoleName" not in current:
+        return True
+    admin = (
+        f"arn:{partition}:iam::{management_account_id}:role/aws-service-role/"
+        "stacksets.cloudformation.amazonaws.com/AWSServiceRoleForCloudFormationStackSetsOrgAdmin"
+    )
+    return current.get("AdministrationRoleARN") == admin and matches(
+        r"stacksets-exec-[0-9a-f]{32}", current.get("ExecutionRoleName")
+    )
+
+
 def describe_set(cfn, scope, *, observe_auto_deploy=False):
     try:
         current = cfn.describe_stack_set(**client_request(scope))["StackSet"]
@@ -508,8 +554,9 @@ def describe_set(cfn, scope, *, observe_auto_deploy=False):
         and current.get("PermissionModel") == "SERVICE_MANAGED"
         and (observe_auto_deploy or current.get("AutoDeployment", {}).get("Enabled") is False)
         and current.get("ManagedExecution", {}).get("Active") is False
-        and not current.get("AdministrationRoleARN")
-        and not current.get("ExecutionRoleName"),
+        and service_managed_roles_match(
+            current, partition(scope["region"]), scope["management_account_id"]
+        ),
         "StackSet identity, ownership model or execution preferences do not match",
     )
     return current
@@ -555,7 +602,7 @@ def expected_parameters(template, artifact):
     }
 
 
-def operation_state(cfn, scope, current, plan):
+def operation_state(cfn, scope, current, plan, *, observing=False):
     parameters = client_request(scope, current["StackSetARN"])
     try:
         operation = cfn.describe_stack_set_operation(**parameters, OperationId=plan["plan_id"])[
@@ -576,6 +623,15 @@ def operation_state(cfn, scope, current, plan):
     if "operation_preferences" in plan:
         actual = operation.get("OperationPreferences")
         expected = plan["operation_preferences"]
+        # CloudFormation can omit ConcurrencyMode from the operation readback.
+        # Report progress/failures without claiming success or authorizing a write.
+        if (
+            observing
+            and status != "SUCCEEDED"
+            and isinstance(actual, dict)
+            and "ConcurrencyMode" not in actual
+        ):
+            expected = {k: v for k, v in expected.items() if k != "ConcurrencyMode"}
         require(
             isinstance(actual, dict)
             and actual.get("RegionOrder") in (None, [], [scope["region"]])
@@ -1010,7 +1066,7 @@ def submit(
     if submitted:
         return {"stack_set_arn": current["StackSetARN"], "operation_id": op, "state": "submitted"}
     org = session.client("organizations", config=CONFIG)
-    verify_bucket(s3, scope)
+    check_runtime_access(s3, scope, artifact, current)
     require(
         verify_organization(org, scope) == reviewed["organizational_parents"],
         "AWS Organizations membership changed after review",
@@ -1067,6 +1123,8 @@ def submit(
                     "operation_id": op,
                     "state": "submitted",
                 }
+        # AWS may only expose the generated execution role after creating the set.
+        check_runtime_access(s3, scope, artifact, current)
         result = cfn.create_stack_instances(
             **client_request(scope, current["StackSetARN"]),
             **deployment_targets(scope, preferences=reviewed.get("operation_preferences")),
@@ -1113,7 +1171,7 @@ def observe(args, session=None, *, include_auto_deploy=False):
             ),
             "The StackSet is not bound to the reviewed scope",
         )
-        status = operation_state(cfn, scope, current, reviewed)
+        status = operation_state(cfn, scope, current, reviewed, observing=True)
         require(status is not None, "The original AWS operation is not yet available")
         rows = pages(
             cfn.list_stack_set_operation_results,
@@ -1126,7 +1184,7 @@ def observe(args, session=None, *, include_auto_deploy=False):
         raise FleetManagerError(
             "AWS could not verify results for the original reviewed operation"
         ) from None
-    targets = {}
+    targets, failed_reads = {}, set()
     for row in rows:
         account, state = row.get("Account"), row.get("Status")
         require(
@@ -1137,6 +1195,12 @@ def observe(args, session=None, *, include_auto_deploy=False):
             "AWS reported an unexpected target outcome",
         )
         targets[account] = state
+        # Never echo CloudFormation's free-form reason, which can include credentials.
+        reason = row.get("StatusReason")
+        if state == "FAILED" and isinstance(reason, str):
+            message = reason[:4096].lower()
+            if "getobject" in message and "s3" in message and "accessdenied" in message:
+                failed_reads.add(account)
     verified = (
         status == "SUCCEEDED"
         and len(targets) == len(scope["target_account_id"])
@@ -1155,6 +1219,7 @@ def observe(args, session=None, *, include_auto_deploy=False):
                 "account_id": account,
                 "region": scope["region"],
                 "state": targets.get(account, "UNKNOWN").lower(),
+                **({"failure": "s3-get-object-denied"} if account in failed_reads else {}),
             }
             for account in scope["target_account_id"]
         ],
