@@ -27,9 +27,8 @@ def _login(profile):
             name = sso_access.session_name(profile)
             if name:
                 return "--sso-session", name
-        elif source := guided_wizard._sso_source_profile(profile):
-            if not source.startswith("-"):
-                return "--profile", source
+        elif (source := guided_wizard._sso_source_profile(profile)) and not source.startswith("-"):
+            return "--profile", source
     except (FleetManagerError, sdk.BotoCoreError, OSError, AttributeError, TypeError, ValueError):
         pass
     return None
