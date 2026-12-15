@@ -33,7 +33,8 @@ existing owner grant that permits the requested change.
 
 ## Optional detection notifications
 
-Run `ocdr notifications setup` at the end of installation or later. Use
+Run `ocdr notifications check` to inspect saved packages offline. Run
+`ocdr notifications setup` at the end of installation or later. Use
 Fleet Manager for a shared destination or standalone Core for one account.
 Choose Slack, Discord, email via SNS, Security Hub, Jira or an HTTPS webhook.
 

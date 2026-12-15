@@ -31,6 +31,10 @@ class Rejected(FleetManagerError):
     """The service explicitly refused the request."""
 
 
+class ReadUnavailable(FleetManagerError):
+    """A read did not return a service result."""
+
+
 def _deployment(target):
     return {"account_id": target.account, "home_region": target.region, "stage": target.stage}
 
@@ -43,12 +47,12 @@ def _request(target, api, path, body=None):
         code, result = api.request(method, path, body)
     except (KeyboardInterrupt, EOFError, Exception) as err:
         if body is None:
-            raise FleetManagerError(
+            raise ReadUnavailable(
                 "Could not read notification status. Check your AWS session."
             ) from None
         raise FleetManagerError(UNKNOWN) from err
     if body is None and code >= 500:
-        raise FleetManagerError(
+        raise ReadUnavailable(
             "Notification status is unavailable. Check the service and AWS access."
         )
     if code in {400, 401, 403, 404, 409, 422, 428}:
@@ -149,6 +153,11 @@ def inventory(target, api):
             INVALID,
         )
         result["review_setup"] = data["review_setup"]
+        # Earlier v1 runtimes omit the preflight hints. The write remains authoritative.
+        for field in ("global_enable_blocked", "legacy_webhook_migration_required"):
+            blocked = data.get(field, False)
+            require(type(blocked) is bool, INVALID)
+            result[field] = blocked
         result["notifications_enabled"] = data.get("notifications_enabled") is True
         result["custom_routing"] = data.get("custom_routing") is True
         result["legacy_channels"] = [k for k in CHANNELS if k in data.get("legacy_channels", [])]
@@ -268,9 +277,19 @@ def _matches(data, record):
         )
 
 
+def _review_read(target, api, path):
+    try:
+        return _request(target, api, path)
+    except (Rejected, ReadUnavailable):
+        # Expired grants can hide the original review. This proves no outcome.
+        return None
+
+
 def _review(target, api, record):
     key = record["approval_id"]
-    result = _request(target, api, "/reviews/" + key)
+    result = _review_read(target, api, "/reviews/" + key)
+    if result is None:
+        return None
     review = result["review"]
     require(
         review["approval_id"] == key
@@ -327,14 +346,27 @@ def _review(target, api, record):
     return review
 
 
-def _core_finish(target, api, record, consent):
+def _current(review, record, revision):
+    # GET can still report pending or approved after the review's deadline.
+    return (
+        type(review.get("expires_at")) is int
+        and review["expires_at"] > time.time()
+        and (revision is None or revision == record["expected_rev"])
+    )
+
+
+def _core_finish(target, api, record, consent, *, revision=None):
     key = record["approval_id"]
     path = "/reviews/" + key
     review = _review(target, api, record)
-    if review["state"] in {"withdrawn", "expired", "rejected"}:
+    if review is None:
+        return "unknown"
+    if review["state"] in {"withdrawn", "rejected"}:
         return "closed"
     authorized_here = False
     if review["state"] == "pending":
+        if not _current(review, record, revision):
+            return "unknown"
         if not record["can_self_approve"] or target.actor(api) != record["actor"]:
             return "pending"
         require(
@@ -359,10 +391,17 @@ def _core_finish(target, api, record, consent):
             },
         )
         review = _review(target, api, record)
-    if review["state"] != "approved":
-        return "pending"
-    receipt = _request(target, api, path + "/execution").get("execution")
-    if not receipt:
+    if review is None:
+        return "unknown"
+    # The change may have succeeded before expiry. Only an explicit empty
+    # execution result on a current approval permits proceeding to apply.
+    result = _review_read(target, api, path + "/execution")
+    if result is None or "execution" not in result:
+        return "unknown"
+    receipt = result["execution"]
+    if receipt is None:
+        if review["state"] != "approved" or not _current(review, record, revision):
+            return "unknown"
         require(review["expires_at"] > time.time() + 5, "The original approval expired.")
         if not authorized_here and not consent(
             "Apply this approved change?", "Apply approved change"
@@ -378,7 +417,10 @@ def _core_finish(target, api, record, consent):
                 "reason": "Apply reviewed notification settings",
             },
         )
-        receipt = _request(target, api, path + "/execution").get("execution")
+        result = _review_read(target, api, path + "/execution")
+        if result is None:
+            return "unknown"
+        receipt = result.get("execution")
     require(
         receipt
         and receipt["approval_id"] == key
@@ -387,7 +429,10 @@ def _core_finish(target, api, record, consent):
         and receipt["stored"] is True,
         UNKNOWN,
     )
-    _matches(inventory(target, api), record)
+    data = inventory(target, api)
+    if data["revision"] != record["expected_rev"] + 1:
+        return "unknown"
+    _matches(data, record)
     return "saved" if record["action"] == "setup" else "removed"
 
 
@@ -521,18 +566,24 @@ def reconcile(registry, target, api, original, consent, read_config):
         if target.mode == "core":
             if "approval_id" not in record:
                 return "unknown"
-            return _finish(path, _core_finish(target, api, record, consent))
+            state = _core_finish(target, api, record, consent, revision=data["revision"])
+            return _finish(path, state)
         if data.get("last_change") == {k: record[k] for k in ("action", "channel", "request_id")}:
             _matches(data, record)
             return _finish(path, "removed" if record["action"] == "remove" else "saved")
         if not record.get("owner_review_required"):
             return "unknown"
         review = _review(target, api, record)
-        if review["state"] in {"withdrawn", "expired", "rejected"}:
+        if review is None:
+            return "unknown"
+        if review["state"] in {"withdrawn", "rejected"}:
             return _finish(path, "closed")
-        if review["state"] != "approved":
+        if not _current(review, record, data["revision"]):
+            return "unknown"
+        if review["state"] == "pending":
             return "pending"
-        require(data["revision"] == record["expected_rev"], "The Fleet settings have changed.")
+        if review["state"] != "approved":
+            return "unknown"
         if not consent("Apply the original approved Fleet change?", "Apply approved change"):
             return "pending"
         cfg = read_config(target, channel) if record["action"] == "setup" else None

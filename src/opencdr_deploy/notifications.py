@@ -11,6 +11,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from . import guided_wizard as ui
 from . import notification_api as service
+from . import notification_support as support
 from . import notification_targets as targets
 from . import terminal_ui
 from .fleet_api import FleetManagerError
@@ -18,13 +19,14 @@ from .guided_install import require
 from .notification_api import CHANNELS, LEVELS
 
 say = ui.print_wrapped
-MODES = {"fleet": "Fleet Manager", "core": "Core"}
+MODES = support.PRODUCTS
 TASKS = {
     "setup": "Set up or replace a destination",
     "list": "Show notification settings",
     "test": "Send a test message",
     "remove": "Remove a destination",
     "resume": "Check an earlier request",
+    "check": "Check saved packages for notification support (offline by default)",
 }
 LATER = "Run ocdr notifications setup whenever you're ready."
 
@@ -40,7 +42,21 @@ def configure(commands):
         parser = sub.add_parser(name, help=description, description=description + ".")
         parser.add_argument("--mode", choices=MODES, help="central Fleet alerts or one Core")
         parser.add_argument("--name", help="saved installation name from ocdr list")
-        if name == "list":
+        if name == "check":
+            parser.add_argument(
+                "--json", action="store_true", help="output the compatibility report"
+            )
+            source = parser.add_mutually_exclusive_group()
+            source.add_argument(
+                "--live",
+                action="store_true",
+                help="read the selected service in AWS without sending alerts",
+            )
+            source.add_argument(
+                "--directory", help="inspect a portable release directory with --mode and --sha256"
+            )
+            parser.add_argument("--sha256", help="reviewed SHA-256 of release.json")
+        elif name == "list":
             parser.add_argument(
                 "--json", action="store_true", help="output redacted settings for one target"
             )
@@ -438,11 +454,8 @@ def _perform(registry, target, action, channel=None, *, as_json=False):
         say(terminal_ui.clean(target.label))
         say("Checking the installation and its notification settings…")
     api = target.connect()
-    require(
-        api.verify().get("capabilities", {}).get("notifications") == "1.0.0",
-        f"This {MODES[target.mode]} version cannot manage notifications. "
-        "Upgrade it to a version with notification support, then run ocdr notifications setup.",
-    )
+    available_api, release = support.advertised(target.mode, api.verify())
+    require(available_api, support.remedy(target.mode, release, live=True))
     info = service.inventory(target, api)
     waiting = {ch: service.pending(registry, target, ch) for ch in CHANNELS}
     waiting = {ch: item for ch, item in waiting.items() if item}
@@ -454,14 +467,10 @@ def _perform(registry, target, action, channel=None, *, as_json=False):
             if waiting:
                 say("Check earlier requests with ocdr notifications resume.", color="33")
         return 0
-    if action in ("setup", "test"):
-        require(
-            info.get("collection_enabled") is not False,
-            "Enable detection collection on this Fleet first. Run ocdr install core to resume.",
-        )
+    blocker = support.blocker(info, action)
+    if blocker:
+        raise FleetManagerError(blocker)
     if action == "setup":
-        if info.get("review_setup") == "blocked":
-            raise FleetManagerError("Ask the Core owner to check your notification review access.")
         if target.mode == "fleet":
             say(
                 "Fleet sends alerts for newly collected detections. No Core write access is needed."
@@ -472,11 +481,6 @@ def _perform(registry, target, action, channel=None, *, as_json=False):
             )
         else:
             say("Only this Core will send alerts. Rule settings and existing routes still apply.")
-        require(
-            info.get("notifications_enabled") is not False
-            or not any(c.get("enabled") for c in info["channels"].values()),
-            "Core alerts are switched off. Review the enabled routes with your Core owner first.",
-        )
         legacy = info.get("legacy_channels", [])
         if legacy:
             say("Managed separately · " + ", ".join(CHANNELS[c] for c in legacy))
@@ -487,6 +491,11 @@ def _perform(registry, target, action, channel=None, *, as_json=False):
     else:
         available = info["channels"]
         require(available, "No destination configured. Run ocdr notifications setup.")
+        if action == "test":
+            available = [key for key, item in available.items() if item.get("enabled", True)]
+            require(
+                available, "All destinations are disabled. Enable a destination before testing."
+            )
     require(
         available, "There are no destinations available for this action. Check existing routes."
     )
@@ -556,15 +565,117 @@ def _guard(operation):
     return 1
 
 
+def _check(registry, args):
+    mode = getattr(args, "mode", None)
+    name = getattr(args, "name", None)
+    directory = getattr(args, "directory", None)
+    pin = getattr(args, "sha256", None)
+    live = getattr(args, "live", False)
+    results = []
+    if directory is not None or pin is not None:
+        require(
+            mode and directory and pin and not name and not live,
+            "To inspect a release, use --mode, --directory and --sha256 together without --name.",
+        )
+        try:
+            state, release = support.package(mode, directory, pin)
+        except (
+            KeyError,
+            AttributeError,
+            TypeError,
+            ValueError,
+            IndexError,
+            OSError,
+            FleetManagerError,
+        ):
+            raise FleetManagerError(
+                "Cannot verify this package. Check the product, directory and manifest SHA-256."
+            ) from None
+        source = "package"
+        results.append(dict(mode=mode, status=state, version=release))
+    else:
+        rows = [t for t in targets.discover(registry, name=name) if not mode or t.mode == mode]
+        require(
+            rows,
+            "No matching installations. Check ocdr list or inspect a release with --directory.",
+        )
+        source = "live" if live else "saved"
+        if live:
+            require(len(rows) == 1, "Choose one installation for --live with --mode and --name.")
+        for target in rows:
+            result = dict(
+                mode=target.mode,
+                account=target.account,
+                region=target.region,
+                stage=target.stage,
+                name=target.name,
+            )
+            if live:
+                api = target.connect()
+                advertised, release = support.advertised(target.mode, api.verify())
+                state = "unsupported"
+                if advertised:
+                    info = service.inventory(target, api)
+                    reason = support.blocker(info, "setup")
+                    state = "blocked" if reason else "available"
+                    if reason:
+                        result["reason"] = reason
+            else:
+                state, release = support.local(target)
+            result.update(status=state, version=release)
+            results.append(result)
+    if getattr(args, "json", False):
+        print(json.dumps(dict(source=source, results=results), sort_keys=True))
+    else:
+        ui.heading(
+            {
+                "live": "Live notification check",
+                "saved": "Saved installation packages",
+                "package": "Notification package check",
+            }[source]
+        )
+        if not live:
+            say("Offline check only. AWS access and delivery have not been tested.")
+        labels = {
+            "missing": "No setup API",
+            "present": "Notification components found",
+            "unverified": "Package unverified",
+            "available": "Settings readable",
+            "blocked": "Setup blocked",
+            "unsupported": "No setup API",
+        }
+        hints = []
+        for row in results:
+            product = MODES[row["mode"]]
+            if row["version"]:
+                product += " v" + row["version"]
+            if "account" in row:
+                product += " · " + " · ".join(row[key] for key in ("account", "region", "stage"))
+            say(terminal_ui.clean(product + " · " + labels[row["status"]]))
+            if row["status"] in {"missing", "unsupported"}:
+                hints.append(support.remedy(row["mode"], row["version"], live=live))
+            if row.get("reason"):
+                hints.append(row["reason"])
+        for hint in dict.fromkeys(hints):
+            say(hint, color="33")
+        if source == "saved":
+            say("Get NAME from ocdr list, then run ocdr notifications check --live --name NAME.")
+        elif source == "live" and results[0]["status"] == "available":
+            say("Run ocdr notifications setup to review destinations. No message was sent.")
+    return 0 if all(row["status"] in {"present", "available"} for row in results) else 1
+
+
 def run(args, registry):
     def execute():
         require(not args.deployment, "Use --name NAME after the notifications action.")
         require(
-            args.task == "list" or _interactive(),
+            args.task in {"list", "check"} or _interactive(),
             "Use an interactive terminal to configure, test or remove destinations.",
         )
         task = args.task or ui.choose("Notifications", TASKS)
         name = getattr(args, "name", None)
+        if task == "check":
+            return _check(registry, args)
         rows = targets.discover(registry, name=name)
         as_json = getattr(args, "json", False)
         mode = getattr(args, "mode", None)
@@ -642,6 +753,24 @@ def offer(registry, summary, *, fleet=False):
         return
 
     def execute():
+        candidates = None
+        if summary.get("plan") and summary.get("plan_sha256"):
+            candidates = _installed(registry, summary, fleet=fleet)
+            if candidates:
+                available = []
+                missing = set()
+                for target in candidates:
+                    status, release = support.local(target)
+                    if status == "missing":
+                        hint = support.remedy(target.mode, release)
+                        if hint not in missing:
+                            say(hint, color="33")
+                            missing.add(hint)
+                    else:
+                        available.append(target)
+                if not available:
+                    return 0
+                candidates = available
         if not fleet:
             ui.heading("Optional · Notifications")
             say("Get alerts in Slack, Discord or another service. You can set this up later.")
@@ -650,8 +779,13 @@ def offer(registry, summary, *, fleet=False):
             ):
                 say(LATER)
                 return 0
-        target = _select(_installed(registry, summary, fleet=fleet))
+        target = _select(
+            _installed(registry, summary, fleet=fleet) if candidates is None else candidates
+        )
         return _perform(registry, target, "setup")
 
     if _guard(execute):
-        say("Installation status is unchanged. Check ocdr notifications list.", color="33")
+        say(
+            "Installation status is unchanged. Run ocdr notifications check to review support.",
+            color="33",
+        )

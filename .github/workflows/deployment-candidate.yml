@@ -50,6 +50,15 @@ jobs:
           path: service
           submodules: recursive
           persist-credentials: false
+      # Match the Fleet integration pin in Core's public-release-assets/ci.yml.
+      - name: Check out Core's Fleet test dependency
+        if: inputs.product == 'opencdr'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: dbnz-io/opencdr-fleet-manager
+          ref: d76013b463357f8402947e514c4c4e7bbccf00a1
+          path: opencdr-fleet-manager
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with: {python-version: '3.12'}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
@@ -73,12 +82,16 @@ jobs:
       - name: Test and build runtime
         working-directory: service
         run: |
-          python -m pytest -q
-          if [[ "$PRODUCT" == opencdr-fleet-manager ]]; then
+          params=(--param="securityProfile=$SECURITY_PROFILE")
+          if [[ "$PRODUCT" == opencdr ]]; then
+            PYTHONPATH="$GITHUB_WORKSPACE/opencdr-fleet-manager/src:$GITHUB_WORKSPACE/installer/src" \
+              python -m pytest -q
+            params+=(--param="coreVersion=${SOURCE_TAG#v}")
+          else
+            python -m pytest -q
             python scripts/verify_package.py
           fi
-          npx serverless package --stage releasebuild --package .serverless \
-            --param="securityProfile=$SECURITY_PROFILE"
+          npx serverless package --stage releasebuild --package .serverless "${params[@]}"
           if [[ "$PRODUCT" == opencdr ]]; then
             python scripts/verify_package.py .serverless
           fi

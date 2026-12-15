@@ -8,6 +8,10 @@
 
 - Offer optional, reviewed notifications at the end of installation. Configure
   one central destination per channel on Fleet or send directly from one Core.
+- Check saved or candidate packages offline with `ocdr notifications check`.
+  Use `--live` for one service. Report blocked Core settings before requesting
+  a destination and preserve pending requests when a review expires.
+- Preserve existing Fleet workspace parameters during reviewed release updates.
 - Add guided setup, list, test, remove and resume commands. Private prompts
   keep webhook credentials out of command arguments and local setup records.
 - Include Fleet delivery resources in collection review and storage checks.

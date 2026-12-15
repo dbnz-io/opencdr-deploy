@@ -35,8 +35,20 @@ ocdr="$smoke_root/venv/bin/ocdr"
 "$ocdr" install --help
 "$ocdr" install preflight --help
 "$ocdr" release sync --help
+"$ocdr" notifications check --help
 "$smoke_root/venv/bin/opencdr-deploy" fleet agents --help
 if [[ "${3:-}" == "--official" ]]; then
     mkdir -m 700 "$smoke_root/release-home"
     HOME="$smoke_root/release-home" "$ocdr" release sync --official
+    HOME="$smoke_root/release-home" "$smoke_python" - <<'PY'
+from opencdr_deploy import notification_support, official_releases
+
+entries = official_releases.catalogue()
+for part in ("core", "fleet"):
+    directory, pin, version = official_releases.fetch_component(part, entries[part])
+    status, _ = notification_support.package(part, directory, pin)
+    if status != "present":
+        raise SystemExit(f"Cannot publish with {part} {version}. Notification components {status}.")
+    print(f"Checked {part} {version} notification package.")
+PY
 fi

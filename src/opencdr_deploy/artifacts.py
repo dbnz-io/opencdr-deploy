@@ -148,6 +148,71 @@ def _require_upgrade_protection(live_template, template):
         raise FleetManagerError("Use a hardened release to preserve existing protection")
 
 
+def _fleet_workspace_parameters(stack, current, proposed, stage):
+    """Keep the native workspace pair together. A masked external ID is never an input."""
+    from . import fleet_control_plane as workspace
+    from .core_console_observer import BOOTSTRAP_ARN
+
+    role, external = workspace.BOOTSTRAP, workspace.EXTERNAL
+    rows = workspace._parameter_rows(stack)
+    previous = current.get("Parameters", {})
+    incoming = proposed.get("Parameters", {})
+    names = {role, external}
+    if names.isdisjoint(rows) and names.isdisjoint(previous):
+        # Older Fleet stacks have no native connection. Never adopt a workspace by default.
+        if not names.isdisjoint(incoming):
+            workspace._require_observer_template(proposed, stage)
+        return {}
+
+    error = "Fleet upgrade cannot preserve the original workspace connection parameters"
+    if not names <= rows.keys() or not names <= previous.keys() or not names <= incoming.keys():
+        raise FleetManagerError(error)
+    for template in (current, proposed):
+        workspace._require_observer_template(template, stage)
+    for key in names:
+        if previous[key].get("Type") != "String" or previous[key] != incoming[key]:
+            raise FleetManagerError(error)
+    for section, key in (
+        ("Rules", "PlatformConnectionInputPair"),
+        ("Conditions", workspace.CONDITION),
+    ):
+        if current.get(section, {}).get(key) != proposed.get(section, {}).get(key):
+            raise FleetManagerError(error)
+
+    arn = rows[role].get("ParameterValue")
+    value = rows[external].get("ParameterValue")
+    if (
+        not isinstance(arn, str)
+        or not isinstance(value, str)
+        or (arn and not re.fullmatch(BOOTSTRAP_ARN, arn))
+        or not (
+            re.fullmatch(r"\*{4,1224}", value)
+            or (not arn and not value)
+            or (arn and re.fullmatch(r"[A-Za-z0-9_+=,.@:/-]{2,1224}", value))
+        )
+    ):
+        raise FleetManagerError(error)
+    return {role: arn, external: value}
+
+
+def _verify_fleet_workspace_review(review, retained):
+    from . import fleet_control_plane as workspace
+
+    rows = workspace._parameter_rows(review)
+    for key, value in retained.items():
+        row = rows.get(key, {})
+        observed = row.get("ParameterValue")
+        if row.get("UsePreviousValue") is not True or not (
+            observed in (None, value)
+            or (
+                key == workspace.EXTERNAL
+                and isinstance(observed, str)
+                and re.fullmatch(r"\*{4,1224}", observed)
+            )
+        ):
+            raise FleetManagerError("Fleet change set does not retain the workspace parameters")
+
+
 def prepare_change(
     args, session=None, *, create_only=False, change_set_name=None, platform_connection=None
 ):
@@ -313,6 +378,10 @@ def prepare_change(
                 raise FleetManagerError(
                     "The existing Core has no reviewed workspace observer to retain"
                 )
+        else:
+            retained_observer_values = _fleet_workspace_parameters(
+                live, live_template, template, args.stage
+            )
         from .ownership_contract import require_compatible
 
         require_compatible(live_template, template)
@@ -487,6 +556,8 @@ def prepare_change(
         changes.extend(page.get("Changes", []))
     if upgrade_connection is not None:
         observer.verify_upgrade_review(deployed_template, review, changes, upgrade_connection)
+    elif retained_observer_values:
+        _verify_fleet_workspace_review(review, retained_observer_values)
     return {
         "change_set_arn": result["Id"],
         "stack": stack,
@@ -993,6 +1064,15 @@ def execute_change(args, session=None, *, create_only=False, request_token=None)
     if previous_template is not None:
         require_compatible(previous_template, proposed_template)
         _require_upgrade_protection(previous_template, proposed_template)
+        if review.get("StackName", "").startswith("opencdr-fleet-manager-"):
+            retained = _fleet_workspace_parameters(
+                state,
+                previous_template,
+                proposed_template,
+                review["StackName"].removeprefix("opencdr-fleet-manager-"),
+            )
+            if retained:
+                _verify_fleet_workspace_review(review, retained)
     if previous_template is not None and observer.has_observer(previous_template):
         stack_name = review.get("StackName", "")
         stage = stack_name.removeprefix("opencdr-")

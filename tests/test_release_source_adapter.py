@@ -58,7 +58,15 @@ def test_catalogue_displays_reviewed_compatibility_and_preserves_pins():
     assert component_source.tagged_releases("fleet")[FLEET_TAG]["commit"] == FLEET_COMMIT
     core = component_source.tagged_releases("core")
     assert list(core)[:3] == [CORE_TAG, "v1.3.0", "v1.2.2"]
-    assert core[CORE_TAG] == {"commit": CORE_COMMIT, "blocked": "", "warning": ""}
+    assert core[CORE_TAG] == {
+        "commit": CORE_COMMIT,
+        "blocked": "",
+        "warning": (
+            "Standalone notification setup requires a newer Core. "
+            "Centralized alerts use Fleet Manager."
+        ),
+    }
+    assert "centralized alerts" in fleet[FLEET_TAG]["warning"]
     assert all(row["blocked"] for tag, row in core.items() if tag != CORE_TAG)
 
 

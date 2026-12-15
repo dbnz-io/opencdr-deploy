@@ -7,6 +7,34 @@ your installation as it is. You can return at any time.
 ocdr notifications setup
 ```
 
+## Check support before choosing a destination
+
+Run `ocdr notifications check` to inspect the original packages saved by the
+installer. This reads local plans and verifies their release digests. A named
+connection without a saved package will show **Package unverified**.
+The offline result can be stale after an AWS upgrade.
+
+For a read-only check of the running service, use the name from `ocdr list`.
+
+```bash
+ocdr notifications check --live --name NAME
+```
+
+The live check reads the selected service's status and settings. It sends no
+test message. **Settings readable** still requires approval to make changes.
+Add `--json` for the report. A missing, blocked or unverified result exits
+with status 1. If the original guided deployment has changed, verify the
+upgrade and choose an independently verified named administrator connection
+for that endpoint. Keep the original receipts.
+
+- **Centralized alerts** require a newer Fleet Manager than 0.2.0.
+  Core 1.3.1 can already supply eligible live detections to that Fleet.
+- **Standalone alerts** require a newer Core than 1.3.1 for setup with
+  `ocdr`. Existing integrations may still run on an older Core.
+- If Core reports a legacy webhook or disabled global routing conflict,
+  review those routes with the owner before adding credentials. A disabled
+  destination can still be removed.
+
 ## Choose where alerts come from
 
 | Installation | Where you configure alerts | What to check |
@@ -106,6 +134,17 @@ cannot establish rule coverage, feed health or receipt by a person.
 
 ## Offline developer checks
 
+Before deploying a portable release, check its reviewed manifest SHA-256
+and notification components. Substitute `fleet` for `core` for Fleet Manager.
+
+```bash
+ocdr notifications check --mode core --directory RELEASE_DIR --sha256 MANIFEST_SHA256
+```
+
+The check verifies package digests and inspects the ZIP and template for
+the notification components. It cannot establish runtime permissions,
+active polling or delivery.
+
 Run the CLI suite from this repository. The optional contract tests exercise
 the actual sibling service handlers with mocked AWS and provider delivery.
 Use existing checkouts on the corresponding feature branches and their
@@ -117,4 +156,7 @@ PYTHONPATH="$PWD:../opencdr-deploy/src" python -B -m pytest -p no:cacheprovider 
 
 # From opencdr-fleet-manager
 PYTHONPATH="$PWD/src:$PWD/tests:../opencdr-deploy/src" python -B -m pytest -p no:cacheprovider -o addopts= -p conftest -q ../opencdr-deploy/contract_checks/fleet_notifications.py
+
+# Also from opencdr-fleet-manager, with Core test dependencies
+PYTHONPATH="$PWD/src:$PWD/tests:../opencdr-internal:../opencdr-deploy/src" python -B -m pytest -p no:cacheprovider -o addopts= -p conftest -q ../opencdr-deploy/contract_checks/feed_notifications.py
 ```

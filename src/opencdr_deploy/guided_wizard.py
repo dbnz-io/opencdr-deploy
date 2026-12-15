@@ -25,6 +25,7 @@ from . import (
     guided_organization,
     guided_registration,
     guided_releases,
+    notification_support,
     regional_preflight,
     sso_access,
     stackset_deploy,
@@ -410,6 +411,13 @@ def _verify_release(part, directory, pin, *, stackset=False, warn_packages=True)
                 "or package handler was not found in this Core release. "
                 "Choose a newer reviewed release for that step.",
                 color="33",
+            )
+    if warn_packages:
+        status, _ = notification_support.inspect_package(part, directory, manifest, template)
+        if status == "missing":
+            feature = "Standalone" if part == "core" else "Centralized"
+            print_wrapped(
+                f"{feature} notification setup is unavailable in this package.", color="33"
             )
     return directory, pin, manifest["version"]
 
@@ -1808,6 +1816,9 @@ def offer_core(registry_path, result, requested_enrollment_mode=None):
         return result
     plan = {key: result[key] for key in ("plan", "plan_sha256")}
     core = None
+    alerts, version = notification_support.saved("fleet", plan["plan"], plan["plan_sha256"])
+    if alerts == "missing":
+        print_wrapped(notification_support.remedy("fleet", version), color="33")
     while True:
         options = {}
         if "connection" not in result:
@@ -1821,7 +1832,7 @@ def offer_core(registry_path, result, requested_enrollment_mode=None):
         if not options:
             break
         options["status"] = "Check Fleet Manager status"
-        if core is None:
+        if core is None and alerts != "missing":
             options["notifications"] = "Set up Fleet notifications (optional)"
         options["exit"] = "Finish for now"
         try:

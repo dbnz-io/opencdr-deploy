@@ -130,6 +130,12 @@ PYTHONPATH=src python -m opencdr_deploy.official_releases \
 Review the candidate and copy it to the path above before building the wheel.
 The offline check cannot establish whether the assets have been published.
 
+Before committing the pair for CLI 0.15, run the offline
+[notification package checks](notifications.md#offline-developer-checks)
+against both directories. The official wheel smoke test checks both pinned
+packages for notification components and their template configuration.
+Older packages remain available for installations that skip this feature.
+
 Test the installed wheel in a clean environment with
 `ocdr release sync --official`. The pip publication workflow runs this
 download and verification against both reviewed releases before either PyPI

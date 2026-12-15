@@ -58,6 +58,10 @@ _TAGS = {
         "v1.3.1": _Tag(
             "82e8db7676f92862a8d938c66e21939a2eb9f879",
             "931801f59ac6bcb4fb94096d312efd7ed2e0fd6be7208017cc6080ab9aa825bc",
+            warning=(
+                "Standalone notification setup requires a newer Core. "
+                "Centralized alerts use Fleet Manager."
+            ),
         ),
         **{tag: _Tag(commit, blocked=_CORE_BLOCK) for tag, commit in _LEGACY_CORE.items()},
     },
@@ -67,7 +71,8 @@ _TAGS = {
             "e6d639f733145141612972f784af4ac0036ce687258a71eb4aa3280c5125caf5",
             warning=(
                 "Hosted Control Plane access uses a separate connection stack after observer "
-                "verification. StackSet operation reporting requires a newer Fleet release."
+                "verification. StackSet operation reporting and centralized alerts "
+                "require a newer Fleet release."
             ),
         ),
         "v0.1.1": _Tag("e139272ec2d789bf050049ec5ff661127aa3b7ac", blocked=_FLEET_BLOCK),

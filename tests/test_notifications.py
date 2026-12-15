@@ -333,3 +333,118 @@ def test_fleet_created_by_first_child_binds_to_verified_handoff(console, monkeyp
         fleet_installation, "read_local", lambda child, config: {"fleet": {"stack_id": "stack-A"}}
     )
     assert n._installed(registry, {}, fleet=False) == [target]
+
+
+def test_local_check_never_connects(console, monkeypatch, capsys):
+    _, target, _, run = console
+    target.connect = lambda: pytest.fail("AWS on local check")
+    monkeypatch.setattr(n, "_interactive", lambda: False)
+    monkeypatch.setattr(n.support, "local", lambda _: ("missing", "0.2.0"))
+    assert run("check", "--json") == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["source"] == "saved"
+    assert report["results"] == [
+        {
+            "status": "missing",
+            "version": "0.2.0",
+            "name": "demo",
+            "account": target.account,
+            "region": target.region,
+            "stage": "prod",
+            "mode": "fleet",
+        }
+    ]
+    assert run("check") == 1
+    output = capsys.readouterr().out
+    assert "Keep your existing Core" in output and "Offline" in output
+
+
+def test_live_check_reads_settings_only(console, monkeypatch, capsys):
+    _, target, api, run = console
+    monkeypatch.setattr(n, "_interactive", lambda: False)
+    assert run("check", "--live", "--json") == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["source"] == "live" and report["results"][0]["status"] == "available"
+    assert SECRET not in str(report)
+    api.state["collection_enabled"] = False
+    assert run("check", "--live", "--json") == 1
+    row = json.loads(capsys.readouterr().out)["results"][0]
+    assert row["status"] == "blocked" and "collection" in row["reason"]
+    assert not api.calls
+    target.connect = lambda: pytest.fail("ambiguous service")
+    monkeypatch.setattr(n.targets, "discover", lambda *a, **kw: [target, target])
+    assert run("check", "--live") == 1
+
+
+@pytest.mark.parametrize("value", ["1.3.1", SECRET, "1.3.1\nunsafe"])
+def test_live_legacy_service_shows_only_valid_version(console, capsys, value):
+    _, target, api, run = console
+    target.mode = "core"
+    api.verify = lambda: {"capabilities": {}, "core_version": value}
+    api.request = lambda *args: pytest.fail("Legacy service queried")
+    assert run("setup") == 1
+    output = capsys.readouterr().err
+    assert ("v1.3.1" in output) == (value == "1.3.1")
+    assert "centralized alerts" in output and "unsafe" not in output and SECRET not in output
+
+
+@pytest.mark.parametrize(
+    "flag,action,text",
+    [
+        ("global_enable_blocked", "setup", "switched off"),
+        ("legacy_webhook_migration_required", "setup", "existing webhook"),
+        ("legacy_webhook_migration_required", "remove", "existing webhook"),
+        ("disabled", "test", "disabled"),
+    ],
+)
+def test_blocked_before_prompt(console, capsys, flag, action, text):
+    _, target, api, run = console
+    target.mode = "core"
+    api.state.update(
+        review_setup="configured",
+        notifications_enabled=True,
+        channels=[dict(channel="discord", severities=["HIGH"], enabled=False)],
+    )
+    api.state[flag] = True
+
+    def request(method, path, body):
+        assert method == "GET" and path == "/notifications"
+        return 200, api.state
+
+    api.request = request
+    assert run(action, "--channel", "discord") == 1
+    assert text in capsys.readouterr().err
+    assert run("list") == 0
+
+
+def test_disabled_can_still_remove(console, monkeypatch):
+    _, target, api, run = console
+    target.mode = "core"
+    api.state.update(
+        review_setup="configured",
+        notifications_enabled=False,
+        global_enable_blocked=True,
+        channels=[dict(channel="discord", severities=["HIGH"], enabled=False)],
+    )
+    api.request = lambda *args: (200, api.state)
+    monkeypatch.setattr(n, "_change", lambda *args: args[4:6] == ("remove", "discord"))
+    assert run("remove", "--channel", "discord") == 0
+
+
+def test_offer_skips_old_release_before_decision(console, monkeypatch, capsys):
+    registry, target, _, _ = console
+    target.connect = lambda: pytest.fail("Unexpected live check")
+    monkeypatch.setattr(n, "_installed", lambda *a, **kw: [target])
+    monkeypatch.setattr(n.support, "local", lambda _: ("missing", "0.2.0"))
+    monkeypatch.setattr(n.ui, "decide", lambda *a, **kw: pytest.fail("No offer"))
+    plan = dict(plan="fleet.json", plan_sha256="a" * 64)
+    n.offer(registry, plan)
+    assert "Upgrade Fleet Manager" in " ".join(capsys.readouterr().out.split())
+    monkeypatch.setattr(n.support, "saved", lambda *args: ("missing", "0.2.0"))
+
+    def choose(prompt, options):
+        assert "notifications" not in options
+        return "exit"
+
+    monkeypatch.setattr(n.ui, "choose", choose)
+    n.ui.offer_core(registry, dict(**plan, deployment_verified=True))

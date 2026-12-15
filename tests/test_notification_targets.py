@@ -303,6 +303,16 @@ def test_ambiguous_endpoint_and_changed_prebuilt_stack(tmp_path, monkeypatch):
         choice.connect()
     session.client.return_value.describe_stacks.assert_called_once_with(StackName=stack)
 
+    # A named administrator can use the same physical Fleet after a reviewed update.
+    stack_view = session.client.return_value.describe_stacks.return_value["Stacks"][0]
+    stack_view["Outputs"][0]["OutputValue"] = FLEET_URL
+    verify = Mock()
+    monkeypatch.setattr(fleet_api.FleetAPI, "verify", verify)
+    updated = choice.connect()
+    assert updated.url == FLEET_URL + "/management/administrator"
+    assert updated.session is session
+    verify.assert_called_once()
+
 
 def test_session_expiry_has_guidance_without_raw_provider_data(tmp_path, monkeypatch):
     path = registry(tmp_path, fleet={"boss": FLEET})
