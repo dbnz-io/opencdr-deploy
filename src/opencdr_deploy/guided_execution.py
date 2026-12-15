@@ -285,11 +285,14 @@ def _member(args, config, row):
     attempted = set()
     while True:
         _check_member_files(args, account, member, context["backfill_id"])
-        step = wizard.completed_status(args, config, account, member)
-        if row["detection"] != "active" and step not in {"prepare activation", "apply activation"}:
-            # completed_status requires a new authenticated feed read after activation.
-            row["detection"] = "active"
-            wizard.print_wrapped("✓ Core detection feed verified", color="32")
+        step = wizard.activation_step(args, config, account, member)
+        if step is None:
+            if row["detection"] != "active":
+                row["detection"] = "active"
+                wizard.print_wrapped("✓ Core detection feed verified", color="32")
+                if "fleet" in config:
+                    wizard.print_wrapped("Checking whether Fleet Manager knows this Core…")
+            step = wizard.registration_step(args, config, account)
         if step is None:
             break
         guide.require(
@@ -419,13 +422,23 @@ def _member_recovery(detail):
         wizard.print_wrapped("Retained resources unverified.", indent="    ")
 
 
-def _summary(data):
+def print_summary(data):
     ready = data["setup"] == "complete"
+    packages = {
+        (item["account_id"], item["home_region"]): item
+        for item in data.get("detection_packages", [])
+    }
+    collection_pending = any(
+        "stackset_result" not in row and row["collection"] not in {"not used", "verified"}
+        for row in data["targets"]
+    )
     title = {
         "complete": "Core infrastructure verified",
         "paused": "Core installation paused",
         "partial": "Core installation needs attention",
     }[data["setup"]]
+    if ready and collection_pending:
+        title = "Core installed · Fleet collection needs verification"
     wizard.heading(title)
     active = sum(row["detection"] == "active" for row in data["targets"])
     wizard.print_wrapped(
@@ -460,10 +473,29 @@ def _summary(data):
         wizard.print_wrapped(
             f"Deployment {row['deployment']} · Detection feed {row['detection']}", indent="    "
         )
-        if row["fleet_registration"] != "not used":
+        registration = row["fleet_registration"]
+        if registration != "not used":
+            registered = registration == "registered"
             wizard.print_wrapped(
-                f"Fleet registration {row['fleet_registration']} · Collection {row['collection']}",
+                f"Fleet registration {'verified' if registered else registration} · "
+                f"Collection {row['collection']}",
                 indent="    ",
+                color="32" if registered and row["collection"] == "verified" else "33",
+            )
+            if not registered and row["detection"] == "active":
+                wizard.print_wrapped(
+                    "Core is active. Fleet registration still needs confirmation.",
+                    indent="    ",
+                    color="33",
+                )
+        package = packages.get((row["account_id"], row["region"]))
+        if package:
+            name = package.get("package_id", "")
+            label = {"attention": "needs attention", "pending": "waiting for approval"}.get(
+                package["state"], package["state"]
+            )
+            wizard.print_wrapped(
+                f"Detection package · {name + ' · ' if name else ''}{label}", indent="    "
             )
     for route in data["forwarding"]:
         wizard.print_wrapped(
@@ -472,10 +504,7 @@ def _summary(data):
         )
     for missed in data["excluded"]:
         wizard.print_wrapped(f"Excluded · {missed['account_id']} · {missed['region']}", color="33")
-    if "recovery_region" not in data and any(
-        "stackset_result" not in row and row["collection"] not in {"not used", "verified"}
-        for row in data["targets"]
-    ):
+    if "recovery_region" not in data and collection_pending and not ready:
         wizard.print_wrapped("Fleet detection collection still needs verification.", color="33")
     wizard.print_wrapped(f"Private installation plan saved at {terminal_ui.clean(data['plan'])}")
     if "recovery_region" in data:
@@ -502,9 +531,21 @@ def _summary(data):
             "Review retained resources and name conflicts before any retry or cleanup.",
             color="33",
         )
+    elif any(
+        row["detection"] == "active" and row["fleet_registration"] == "unverified"
+        for row in data["targets"]
+    ):
+        wizard.print_wrapped(
+            "Run ocdr install core and choose Continue setup. "
+            "The installer checks the original registration before asking to add an agent.",
+            color="33",
+        )
+    elif ready and collection_pending:
+        wizard.print_wrapped(
+            "Run ocdr install core and choose Continue setup to recheck collection."
+        )
     elif not ready and (
         active < len(data["targets"])
-        or any(row["fleet_registration"] == "unverified" for row in data["targets"])
         or any(route["state"] != "verified" for route in data["forwarding"])
     ):
         wizard.print_wrapped("Run ocdr install core to resume the original plan.")
@@ -591,5 +632,9 @@ def run(args, plan):
                 data["setup"] = "partial"
     except (wizard.Back, KeyboardInterrupt, EOFError):
         data["setup"] = "paused"
-    _summary(data)
+    # The interactive wizard can still update collection and package outcomes.
+    if getattr(args, "defer_summary", False) and data["setup"] != "paused":
+        data["summary_pending"] = True
+    else:
+        print_summary(data)
     return data

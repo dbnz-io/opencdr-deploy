@@ -187,9 +187,19 @@ def configure_parser(commands) -> None:
             command.add_argument("--next-token")
         if action == "credentials":
             command.add_argument("--kind", choices=["read", "write"], default="read")
-    register = agent_commands.add_parser("register", help="register a reviewed agent JSON file")
+    register = agent_commands.add_parser(
+        "register",
+        help="register an existing Core with a saved Fleet Manager",
+        description=(
+            "Register an existing Core with a saved Fleet Manager. This sends the reviewed "
+            "registration without a confirmation prompt. For a guided installation, use "
+            "ocdr install core and choose Continue setup to resume the original plan."
+        ),
+    )
     _target(register)
-    register.add_argument("--file", required=True)
+    register.add_argument(
+        "--file", required=True, help="Core agent registration JSON (see examples/fleet-agent.json)"
+    )
     register.add_argument(
         "--core-profile", help="prepare an IAM trust plan or explicit legacy credentials"
     )

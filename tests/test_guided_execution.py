@@ -757,3 +757,149 @@ def test_declining_first_approval_pauses_without_mutation(approved, monkeypatch,
     message = capsys.readouterr().out
     assert "Core installation paused" in message and "ocdr install core" in message
     assert "{" not in message
+
+
+def test_resume_activated_core_registers_once_then_summarizes_after_packages(
+    approved, tmp_path, monkeypatch, capsys
+):
+    from test_guided_install import MEMBER_ACCOUNT, organization
+
+    from opencdr_deploy import guided_collection, guided_registration
+
+    config = organization(tmp_path)
+    saved = regional.write_plan(
+        tmp_path / "active.json",
+        topology="regional",
+        requested=[REGION],
+        cohorts=[{"config": config, "region": REGION, "members": {MEMBER_ACCOUNT: "member"}}],
+        forwarding=[],
+        excluded=[],
+    )
+    approved.plan, approved.plan_sha256 = Path(saved["plan"]), saved["plan_sha256"]
+    _, parent = regional.open_parent(approved)
+    child, _ = regional.receipt_for(approved, parent, parent["cohorts"][0], create=True)
+    guide.private_write(guide.companion(child.plan, "core", "stackset-receipt.json"), {})
+
+    def path(suffix):
+        return guide.companion(child.plan, "member", f"{MEMBER_ACCOUNT}.{suffix}.json")
+
+    guide.private_write(
+        path("backfill-receipt"),
+        {"job_id": "original", "retained_scan_verified": True, "state": "completed"},
+    )
+    guide.private_write(
+        path("activation"),
+        {"account_id": MEMBER_ACCOUNT, "snapshot": {"backfill": {"id": "original"}}},
+    )
+    guide.private_write(path("activation-receipt"), {"applied": True})
+    verified = {"deployment_verified": True}
+    monkeypatch.setattr(
+        guide, "status", lambda *_: {"parts": {"fleet": verified, "core": verified}}
+    )
+    monkeypatch.setattr(wizard, "infrastructure_step", disallow_session)
+    monkeypatch.setattr(guided_members, "backfill", disallow_session)
+    monkeypatch.setattr(guide, "activate", disallow_session)
+    monkeypatch.setattr(guided_members, "activation_readback", lambda *_: {"active": True})
+    name = f"core-{MEMBER_ACCOUNT}-{REGION}-core"
+    member = {
+        "account_id": MEMBER_ACCOUNT,
+        "agent_id": name,
+        "name": name,
+        "region": REGION,
+        "stage": "core",
+        "api_url": f"https://example123.execute-api.{REGION}.amazonaws.com/core",
+        "auth_mode": "iam",
+        "enabled": True,
+        "allow_writes": False,
+        "allow_triage": False,
+    }
+    monkeypatch.setattr(guided_registration, "membership", lambda *_: ("stack", member))
+    posted = []
+    denied = True
+
+    def request(method, route, body=None):
+        if method == "POST":
+            assert route == "/v1/agents" and body == member and not posted
+            posted.append(body)
+            return 201, {}
+        assert method == "GET" and route == f"/v1/agents/{name}"
+        if denied:
+            return 403, {"error_code": "access_denied"}
+        if not posted:
+            return 404, {"error_code": "agent_not_found", "request_id": "fixture"}
+        return 200, {"agent": {**posted[0], "rev": 1}}
+
+    api = Mock()
+    api.request.side_effect = request
+    api.agents.return_value = {"items": [], "next_token": None}
+    monkeypatch.setattr(guided_registration, "fleet_api", lambda *_: api)
+    approval = Mock(side_effect=["no", "yes"])
+    monkeypatch.setattr(wizard, "ask", approval)
+    observe = Mock(return_value={"package_id": "aws-standard", "state": "stored"})
+    monkeypatch.setattr(guided_packages, "_observe", observe)
+    monkeypatch.setattr(guided_collection, "observe_collection", lambda *_: "paused")
+    monkeypatch.setattr(guided_collection, "offer_collection", lambda *_: None)
+
+    def resume():
+        summary = regional_wizard._review_plan(None, saved, resumed=True)
+        final = wizard._after_core(summary)
+        return final, " ".join(capsys.readouterr().out.split())
+
+    result, out = resume()
+    assert result["setup"] == "partial"
+    assert out.count("Core installation needs attention") == 1
+    assert "Fleet registration unverified" in out and "Continue setup" in out
+    assert "HTTP 403" in out and "permission to read this agent" in out
+    assert "Final step" not in out and "Detection packages stored" not in out
+    assert not path("registration").exists() and not posted
+    observe.assert_not_called()
+    approval.assert_not_called()
+
+    denied = False
+    result, out = resume()
+    assert result["setup"] == "paused" and "Core installation paused" in out
+    assert "Register this Core with Fleet Manager" in out
+    assert path("registration").exists() and not posted
+    observe.assert_not_called()
+
+    for _ in range(2):
+        result, out = resume()
+        assert result["targets"][0]["fleet_registration"] == "registered"
+        assert out.count("Fleet collection needs verification") == 1
+        assert out.index("Detection packages stored") < out.index("Fleet registration verified ·")
+        assert "Collection paused" in out and "Detection package · aws-standard · stored" in out
+    assert approval.call_count == 2 and posted == [member]
+    assert observe.call_count == 2
+
+    denied = True
+    result, out = resume()
+    assert result["setup"] == "partial" and "Detection feed active" in out
+    assert "Fleet registration unverified" in out
+    assert observe.call_count == 2 and posted == [member]
+
+
+def test_packages_skip_only_unregistered_members(monkeypatch, capsys):
+    accounts = ["111111111111", "222222222222", "333333333333"]
+    rows = [
+        {
+            "account_id": account,
+            "region": REGION,
+            "deployment": "verified",
+            "detection": "active",
+            "fleet_registration": state,
+        }
+        for account, state in zip(accounts, ["unverified", "registered", "not used"], strict=True)
+    ]
+    summary = {"setup": "partial", "targets": rows, "plan": "saved", "plan_sha256": "a" * 64}
+    targets = [
+        Namespace(account=account, deployment={"home_region": REGION}) for account in accounts[1:]
+    ]
+    selected = Mock(return_value=targets)
+    monkeypatch.setattr(guided_packages, "_targets", selected)
+    configure = Mock(return_value=[{"state": "stored"}, {"state": "stored"}])
+    monkeypatch.setattr(guided_packages, "configure", configure)
+    guided_packages.offer(summary)
+    assert selected.call_args.kwargs["active"] == {(account, REGION) for account in accounts[1:]}
+    assert configure.call_args.args[1] == targets
+    assert summary["setup"] == "partial"
+    assert "Skipping package setup" in capsys.readouterr().out

@@ -1580,13 +1580,16 @@ def _after_core(result, registry_path=None, *, fleet_reference=None):
             reference = None
     installed = reference if _used_fleet(result, reference) else None
     offer_collection(result, installed)
-    if result["setup"] == "paused":
-        return result
-    if registry_path and installed:
+    if result["setup"] != "paused":
+        guided_packages.offer(result)
+    if result.pop("summary_pending", False):
+        from .guided_execution import print_summary
+
+        print_summary(result)
+    if registry_path and installed and result["setup"] == "complete":
         print_wrapped(
             "Optional · run ocdr install connect to connect this Fleet to the Control Plane."
         )
-    guided_packages.offer(result)
     return result
 
 
@@ -1814,6 +1817,12 @@ def delegated_next(args, config):
 
 
 def completed_status(args, config, account, member):
+    return activation_step(args, config, account, member) or registration_step(
+        args, config, account
+    )
+
+
+def activation_step(args, config, account, member):
     activation = guide.companion(args.plan, "member", f"{account}.activation.json")
     if not activation.exists():
         return "prepare activation"
@@ -1822,6 +1831,10 @@ def completed_status(args, config, account, member):
         return "apply activation"
     readback = guided_members.activation_readback(step_args(args, **member), config)
     guide.require(readback["active"], "Core activation cannot currently be verified")
+    return None
+
+
+def registration_step(args, config, account):
     if "fleet" not in config:
         return None
     registration = guide.companion(args.plan, "member", f"{account}.registration.json")
@@ -2093,7 +2106,12 @@ def members_step(args, config, step, context):
     pin = existing_pin(registration)
     approved = step == "register Core"
     if approved:
-        confirm(registration, pin, "Register one Core with write and triage permissions off")
+        fleet = config["fleet"]
+        print_wrapped(
+            f"Fleet Manager · {fleet['account_id']} · {fleet['region']} · {fleet['stage']}",
+            color="36",
+        )
+        confirm(registration, pin, "Register this Core with Fleet Manager for read-only access")
     action = guided_registration.apply if approved else guided_registration.status
     return action(
         step_args(args, registration_review=registration, registration_sha256=pin), config

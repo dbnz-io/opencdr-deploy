@@ -137,15 +137,37 @@ def membership(args, config):
 
 def check_agent(api, body):
     code, view = api.request("GET", f"/v1/agents/{body['agent_id']}")
-    if code == 404 and isinstance(view, dict) and view.get("code") == "agent_not_found":
+    if code in (401, 403):
+        raise FleetManagerError(
+            f"Fleet did not confirm registration (HTTP {code}). Check the Fleet profile's "
+            "AWS sign-in and permission to read this agent."
+        )
+    require(isinstance(view, dict), "Fleet did not confirm the queried registration")
+    # Accept the current error_code and the legacy code format only for
+    # unambiguous missing-agent responses.
+    errors = {"error_code", "code"}.intersection(view)
+    if (
+        code == 404
+        and errors
+        and all(view[key] == "agent_not_found" for key in errors)
+        and view.keys() <= errors | {"request_id"}
+        and (
+            "request_id" not in view
+            or isinstance(view["request_id"], str)
+            and view["request_id"].strip()
+        )
+    ):
         return {"state": "absent"}
     require(
-        code == 200 and isinstance(view, dict) and isinstance(view.get("agent"), dict),
+        code == 200 and not errors and isinstance(view.get("agent"), dict),
         "Fleet did not confirm the queried registration",
     )
     observed = view["agent"]
     require(
-        all(observed.get(key) == value for key, value in body.items()),
+        all(
+            key in observed and type(observed[key]) is type(value) and observed[key] == value
+            for key, value in body.items()
+        ),
         "An existing registration differs from the reviewed member",
     )
     observation = view.get("observation")
@@ -159,11 +181,29 @@ def check_agent(api, body):
 
 
 def require_unique_member(api, body):
-    for row in api.agents()["items"]:
-        observed = row.get("agent", {})
-        same = all(observed.get(key) == body[key] for key in ("account_id", "region", "stage"))
+    inventory = api.agents()
+    require(
+        isinstance(inventory, dict)
+        and isinstance(inventory.get("items"), list)
+        and inventory.get("next_token") is None,
+        "Fleet did not confirm the complete registration inventory",
+    )
+    scope = ("account_id", "region", "stage")
+    for row in inventory["items"]:
+        observed = row.get("agent") if isinstance(row, dict) else None
         require(
-            not same or observed.get("agent_id") == body["agent_id"],
+            isinstance(observed, dict)
+            and all(isinstance(observed.get(k), str) and observed[k] for k in ("agent_id", *scope)),
+            "Fleet did not confirm a registration identity",
+        )
+        # This check follows an exact GET reporting absence. A listing for that
+        # same ID is conflicting evidence, even if the member fields match.
+        require(
+            observed["agent_id"] != body["agent_id"],
+            "Fleet reported conflicting registration state. Check the original agent.",
+        )
+        require(
+            not all(observed[key] == body[key] for key in scope),
             "A different Fleet registration already owns this Core installation",
         )
 

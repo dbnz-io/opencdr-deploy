@@ -1168,6 +1168,7 @@ def _review_plan(registry_path, plan, *, resumed=False):
     args = argparse.Namespace(
         install_command="resume",
         guided=True,
+        defer_summary=True,
         plan=Path(plan["plan"]),
         plan_sha256=plan["plan_sha256"],
         output=None,

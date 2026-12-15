@@ -710,8 +710,12 @@ def _run(args, plan=None, config=None, summary=None):
             active = {
                 (row["account_id"], row["region"])
                 for row in summary["targets"]
-                if row["deployment"] == "verified" and row["detection"] == "active"
+                if row["deployment"] == "verified"
+                and row["detection"] == "active"
+                and row.get("fleet_registration", "not used") in {"registered", "not used"}
             }
+            if not active:
+                return
         targets = list(_targets(args, plan, config, active=active))
         guide.require(
             active is None or active == {(t.account, t.deployment["home_region"]) for t in targets},
@@ -752,6 +756,11 @@ def _run(args, plan=None, config=None, summary=None):
 def offer(summary):
     if summary.get("targets") and all("stackset_result" in row for row in summary["targets"]):
         return
+    if any(
+        row["detection"] == "active" and row["fleet_registration"] == "unverified"
+        for row in summary["targets"]
+    ):
+        say("Skipping package setup for Core agents awaiting Fleet registration.", color="33")
     args = Namespace(plan=Path(summary["plan"]), plan_sha256=summary["plan_sha256"])
     _run(args, summary=summary)
 

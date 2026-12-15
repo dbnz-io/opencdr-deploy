@@ -485,6 +485,28 @@ The summary shows deployment, detection activation, Fleet registration and
 collection for each account and Region. A registered Core can still show
 **paused** or **catching up** for collection.
 
+**If Core is active and Fleet registration is unverified**, run
+`ocdr install core` and choose **Continue setup**. Check the displayed plan,
+account and Region. The wizard rechecks the deployed Core and its feed.
+If Fleet confirms the agent is missing and no earlier submission is pending,
+review the proposed read-only registration. Approve it to add the agent.
+A lost response requires checking the original registration before any
+further action. Keep the plan and its receipts.
+
+The guided installer skips package setup for agents awaiting registration.
+It checks for previously stored packages on resume. The final summary
+reports registration, collection and package status separately. After
+registration, sync the connected Fleet in the Control Plane to refresh
+the account list.
+
+For a Core installed outside this wizard, the separate manual command is
+`ocdr fleet agents register --fleet <saved-name> --file agent.json`.
+Check `ocdr fleet list` for a saved manager with administrator access.
+If needed, use `ocdr fleet connect --help` to see how to save one with
+`--access administrator`. Prepare the [Core agent file](../examples/fleet-agent.json)
+and verify IAM trust first. The register command submits that file without
+a confirmation prompt. The workspace connection JSON is for the Control Plane only.
+
 ## Turn on collection after registration
 
 For a new, dedicated Fleet, the wizard checks that every registration
