@@ -36,11 +36,10 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: python -m pip install --upgrade pip build twine
-      - run: python -m build --outdir dist/deploy
-      - run: python packaging/ocdr/build.py --outdir dist/ocdr
-      - run: python -m twine check --strict dist/deploy/* dist/ocdr/*
+      - run: python -m build --outdir dist/ocdr
+      - run: python -m twine check --strict dist/ocdr/*
       - name: Verify installed CLI outside the repository
-        run: bash packaging/ocdr/smoke.sh dist/deploy dist/ocdr
+        run: bash packaging/ocdr/smoke.sh dist/ocdr
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: python-distributions

@@ -1,4 +1,4 @@
-# OpenCDR Deploy
+# ocdr · OpenCDR CLI
 
 `ocdr` installs and manages multiple named
 [OpenCDR Core](https://github.com/dbnz-io/opencdr) deployments from one
@@ -19,7 +19,7 @@ The tool is an orchestrator, not a second infrastructure engine. OpenCDR Core's
 `serverless.yml` remains the infrastructure source of truth.
 
 **Updating a deployment from the platform?** Start with the
-[SOC operator walkthrough](https://github.com/dbnz-io/opencdr-deploy/blob/main/docs/operator-walkthrough.md). It gives one sequence
+[SOC operator walkthrough](https://github.com/dbnz-io/ocdr/blob/main/docs/operator-walkthrough.md). It gives one sequence
 of commands, expected results and troubleshooting, without requiring a Core clone.
 
 ## Customize Core
@@ -73,18 +73,23 @@ installed tool. These shell commands apply to macOS/Linux or Windows WSL.
 
 ## Guided and manual installation
 
-The guided installer runs as `ocdr`. Once a guided release is on PyPI, install
-it in a dedicated Python environment:
+The installer ships as one Python package, `ocdr`. Until the first release
+appears on [PyPI](https://pypi.org/project/ocdr/), use the source instructions
+above. After publication, install the CLI in a fresh environment with Python 3.11+.
 
 ```bash
+python3 -m venv "$HOME/.ocdr-cli"
+. "$HOME/.ocdr-cli/bin/activate"
 python -m pip install --upgrade ocdr
+ocdr --version
 ocdr install
 ```
 
-The `ocdr` distribution installs the matching `opencdr-deploy` package. Existing
-scripts can still use the original executable. Until the guided release is on
-PyPI, use the source instructions above or a reviewed wheel that provides `ocdr`. If you installed a historical
-`ocdr` Core wheel from GitHub, use a separate Python environment for this CLI.
+**Moving from an older installation?** Use a new environment if you have
+`opencdr-deploy` or an older Core wheel named `ocdr` from GitHub. Installing
+over either package can leave conflicting files. Keep your existing plans,
+receipts and configuration. The new wheel provides both the `ocdr` and
+`opencdr-deploy` commands and the `opencdr_deploy` Python module.
 
 ### Choose what to install
 
@@ -332,7 +337,7 @@ If the response is lost, keep the original registry directory and agent file.
 Retrying with the same Fleet and agent checks the recorded attempt. Switching
 to the guided command cannot safely start a second registration. This protection
 depends on the same local records. It cannot coordinate separate workstations.
-Copy the [agent example](https://github.com/dbnz-io/opencdr-deploy/blob/main/examples/fleet-agent.json) to `agent.json`. Set its actual
+Copy the [agent example](https://github.com/dbnz-io/ocdr/blob/main/examples/fleet-agent.json) to `agent.json`. Set its actual
 AWS account, region, Core stage and API URL. Start with `allow_writes: false`.
 The reviewed file contains no credentials.
 
@@ -613,7 +618,7 @@ records that fact in the artifact manifest. `--dry-run` is non-mutating.
 
 ## Apply an update downloaded from the platform
 
-Start with the [SOC operator walkthrough](https://github.com/dbnz-io/opencdr-deploy/blob/main/docs/operator-walkthrough.md). It covers
+Start with the [SOC operator walkthrough](https://github.com/dbnz-io/ocdr/blob/main/docs/operator-walkthrough.md). It covers
 installation, AWS sign-in, checking the account, downloading Core, checking the
 workstation, deploying and verifying the result. Each step says what to expect
 and what to do if it fails.
@@ -795,25 +800,27 @@ handling guidance.
 
 ## Releasing to PyPI
 
-Releases use PyPI Trusted Publishing through GitHub OIDC.
+1. Protect the GitHub environment `pypi-ocdr` with release approval and
+   restrict it to release tags. Configure the [PyPI Trusted Publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
+   for project `ocdr`, owner `dbnz-io`, repository `ocdr`, workflow
+   `publish.yml` and environment `pypi-ocdr`. A pending publisher does
+   not reserve a project name. Check availability again before release.
+2. Check the [signed official catalogue](docs/prebuilt-releases.md#signed-official-catalogue).
+   Confirm the wheel contains the approved signer and resolves a tested Core
+   and Fleet pair. A routine component update only needs a catalogue update.
+3. Match `project.version` to `opencdr_deploy.__version__`. Run CI and
+   check the wheel in a fresh environment with
+   `bash packaging/ocdr/smoke.sh dist/ocdr --official`.
+4. Publish the GitHub Release for tag `v<version>` on the approved commit.
+   Review the exact build before approving the PyPI environment.
+5. Verify the uploaded wheel and source archive hashes against the build.
+   Install the released version in a new environment, check both commands
+   and run `python -m pip check` before publishing dependent clients.
 
-1. Use the existing `pypi` environment and PyPI publisher for
-   `opencdr-deploy`. Create a `pypi-ocdr` GitHub environment and configure a
-   pending PyPI publisher for project `ocdr`, owner `dbnz-io`, repository
-   `opencdr-deploy`, workflow `publish.yml`, and environment `pypi-ocdr`.
-   [Create a PyPI project with a Trusted Publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
-2. Confirm the [signed official catalogue](docs/prebuilt-releases.md#signed-official-catalogue)
-   is current and the approved public signer is in the wheel. A routine
-   component release only needs a catalogue update.
-3. Set `project.version` and `opencdr_deploy.__version__` to the same version.
-   The `ocdr` alias inherits that version and requires the exact matching
-   `opencdr-deploy` distribution.
-4. Merge after CI passes and publish the GitHub Release with tag `v<version>`.
-
-The workflow builds both distributions, installs the CLI through the alias,
-and verifies both packages from the signed catalogue. It uploads
-`opencdr-deploy` to PyPI first and then publishes `ocdr`. If only the alias
-job fails, rerun the failed job after resolving its publishing error.
+The workflow publishes only `ocdr` through GitHub OIDC. Keep ownership of
+the legacy `opencdr-deploy` project and retire its publisher after migration.
+An owner or repository rename requires updating the publisher, workflow
+guards and catalogue location together.
 
 ## License
 

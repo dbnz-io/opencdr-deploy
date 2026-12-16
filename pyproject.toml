@@ -3,10 +3,10 @@ requires = ["hatchling==1.27.0"]
 build-backend = "hatchling.build"
 
 [project]
-name = "opencdr-deploy"
+name = "ocdr"
 version = "0.16.0"
-description = "Install and manage multiple OpenCDR Core deployments"
-readme = "README.md"
+description = "Install and manage OpenCDR Core and Fleet Manager on AWS"
+readme = "packaging/ocdr/README.md"
 requires-python = ">=3.11"
 license = "MPL-2.0"
 license-files = ["LICENSE"]
@@ -37,9 +37,9 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/dbnz-io/opencdr-deploy"
-Repository = "https://github.com/dbnz-io/opencdr-deploy"
-Issues = "https://github.com/dbnz-io/opencdr-deploy/issues"
+Homepage = "https://github.com/dbnz-io/ocdr"
+Repository = "https://github.com/dbnz-io/ocdr"
+Issues = "https://github.com/dbnz-io/ocdr/issues"
 
 [project.scripts]
 opencdr-deploy = "opencdr_deploy.cli:main"

@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -278,7 +279,7 @@ def run(
     dry_run: bool = False,
     conceal_arguments: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    printable = command[0] + " [arguments concealed]" if conceal_arguments else " ".join(command)
+    printable = command[0] + " [arguments concealed]" if conceal_arguments else shlex.join(command)
     if dry_run:
         print(f"Would run in {cwd}: {printable}")
         return subprocess.CompletedProcess(command, 0, "", "")
@@ -1397,19 +1398,41 @@ def installed_mcp_version() -> str | None:
 
 
 def mcp_executable() -> str | None:
-    """Find the MCP console script, including beside this Python interpreter."""
-    discovered = shutil.which(MCP_EXECUTABLE)
-    if discovered:
-        return discovered
+    """Do not report an unrelated PATH installation next to this interpreter's version."""
+    try:
+        dist = importlib.metadata.distribution(MCP_DISTRIBUTION)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+    owned = {
+        Path(dist.locate_file(entry)).resolve()
+        for entry in dist.files or ()
+        if entry.name == MCP_EXECUTABLE
+    }
     adjacent = Path(sys.executable).parent / MCP_EXECUTABLE
-    return str(adjacent) if adjacent.is_file() else None
+    for item in (adjacent, shutil.which(MCP_EXECUTABLE)):
+        if (
+            item
+            and Path(item).resolve() in owned
+            and Path(item).is_file()
+            and os.access(item, os.X_OK)
+        ):
+            return str(item)
+    return None
 
 
 def mcp_package_spec(version: str | None) -> str:
     if version is None:
-        return MCP_DISTRIBUTION
+        from .mcp_runtime import PACKAGE
+
+        return PACKAGE
     if not MCP_VERSION_RE.fullmatch(version):
         raise DeployError("MCP version contains unsupported characters")
+    # Older MCP releases install a distribution that owns the same files as ocdr.
+    if not re.fullmatch(r"0\.4\.[1-9][0-9]*", version):
+        raise DeployError(
+            "Use opencdr-mcp 0.4.1 or a later 0.4.x release with ocdr 0.16. "
+            "Keep older MCP versions in a separate environment."
+        )
     return f"{MCP_DISTRIBUTION}=={version}"
 
 
@@ -1432,6 +1455,16 @@ def cmd_mcp(args: argparse.Namespace) -> int:
         return 0 if version and executable else 1
 
     package = mcp_package_spec(args.version)
+    if not args.dry_run:
+        try:
+            importlib.metadata.distribution("opencdr-deploy")
+        except importlib.metadata.PackageNotFoundError:
+            pass
+        else:
+            raise DeployError(
+                "This environment contains opencdr-deploy. Install ocdr and MCP in a fresh "
+                "environment to avoid overlapping CLI files."
+            )
     command = [
         sys.executable,
         "-m",
@@ -1634,7 +1667,9 @@ def build_parser() -> argparse.ArgumentParser:
     mcp_install = mcp_commands.add_parser(
         "install", help="install opencdr-mcp into this Python environment"
     )
-    mcp_install.add_argument("--version", help="install an exact PyPI version")
+    mcp_install.add_argument(
+        "--version", help="install an exact MCP version (0.4.1 or later in 0.4.x)"
+    )
     mcp_install.add_argument("--upgrade", action="store_true", help="upgrade an existing install")
     mcp_install.add_argument("--dry-run", action="store_true")
     for task, label in (

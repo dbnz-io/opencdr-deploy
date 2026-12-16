@@ -20,9 +20,11 @@ from .fleet_api import FleetManagerError, open_request
 from .guided_release_index import PRODUCTS, _local_directory
 from .guided_releases import home_directory
 
-REPO = "dbnz-io/opencdr-deploy"
+REPO = "dbnz-io/ocdr"
+LEGACY_REPO = "dbnz-io/opencdr-deploy"
+REPO_ID = 1436057056
 TAG = "ocdr-catalogue-v1"
-API = f"https://api.github.com/repos/{REPO}/releases"
+API = f"https://api.github.com/repositories/{REPO_ID}/releases"
 CACHE = "official-catalogue-v1.json"
 ASSET = re.compile(r"catalogue-([0-9]{20})\.json")
 INVALID = "Cannot identify the current official release catalogue on GitHub."
@@ -48,7 +50,7 @@ def _fetch(url: str, deadline: float, *, asset: bool = False) -> bytes:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError
-    request = Request(url, headers={"User-Agent": "opencdr-deploy"})
+    request = Request(url, headers={"User-Agent": "ocdr"})
     try:
         with opener(request, timeout=min(6, remaining)) as response:
             raw = response.read(limit + 1)
@@ -62,7 +64,7 @@ def _fetch(url: str, deadline: float, *, asset: bool = False) -> bytes:
         raise FleetManagerError(INVALID) from error
 
 
-def _head(deadline: float) -> int:
+def _head(deadline: float) -> tuple[int, str]:
     """Treat API metadata as untrusted. Never follow URLs supplied by API responses."""
     try:
         release = json.loads(_fetch(f"{API}/tags/{TAG}", deadline))
@@ -75,6 +77,12 @@ def _head(deadline: float) -> int:
             or number <= 0
         ):
             raise ValueError
+        # Select one local constant. Never follow a URL or repository name from metadata.
+        allowed = {
+            f"https://api.github.com/repos/{name}/releases/{number}": name
+            for name in (REPO, LEGACY_REPO)
+        }
+        repository = allowed[release["url"]]
         found = set()
         for page in range(1, 101):
             rows = json.loads(_fetch(f"{API}/{number}/assets?per_page=100&page={page}", deadline))
@@ -89,7 +97,7 @@ def _head(deadline: float) -> int:
                     raise ValueError
                 found.add(seq)
             if len(rows) < 100:
-                return max(found)
+                return max(found), repository
         raise ValueError
     except (TypeError, ValueError, KeyError, RecursionError) as exc:
         raise FleetManagerError(INVALID) from exc
@@ -97,8 +105,8 @@ def _head(deadline: float) -> int:
 
 def _download() -> tuple[int, bytes]:
     deadline = time.monotonic() + 15
-    sequence = _head(deadline)
-    url = f"https://github.com/{REPO}/releases/download/{TAG}/catalogue-{sequence:020}.json"
+    sequence, repository = _head(deadline)
+    url = f"https://github.com/{repository}/releases/download/{TAG}/catalogue-{sequence:020}.json"
     return sequence, _fetch(url, deadline, asset=True)
 
 

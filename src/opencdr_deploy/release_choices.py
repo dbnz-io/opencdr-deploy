@@ -29,7 +29,7 @@ def published(part):
     repository = "dbnz-io/" + PRODUCTS[part]
     request = Request(
         f"https://api.github.com/repos/{repository}/releases?per_page=100",
-        headers={"Accept": "application/vnd.github+json", "User-Agent": "opencdr-deploy"},
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "ocdr"},
     )
     try:
         with open_request(request, timeout=5) as response:

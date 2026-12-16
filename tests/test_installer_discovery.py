@@ -140,3 +140,17 @@ def test_stackset_rejects_nonretaining_core_before_deployment(clean, monkeypatch
     assert wizard._verify_release("core", *release[:2]) == release
     resources["Evidence"].update(DeletionPolicy="Retain", UpdateReplacePolicy="Retain")
     assert wizard._verify_release("core", *release[:2], stackset=True) == release
+
+
+@pytest.mark.parametrize("slug", ["ocdr", "opencdr-deploy"])
+@pytest.mark.parametrize("location", ["cwd", "module"])
+def test_sibling_discovery_across_cli_rename(tmp_path, monkeypatch, slug, location):
+    cli = tmp_path / "projects" / slug
+    (cli / ".git").mkdir(parents=True)
+    fleet = _checkout(cli.parent, "opencdr-fleet-manager", "")
+    module_root = cli if location == "module" else tmp_path
+    monkeypatch.setattr(
+        wizard, "__file__", str(module_root / "src/opencdr_deploy/guided_wizard.py")
+    )
+    monkeypatch.chdir(cli if location == "cwd" else tmp_path)
+    assert wizard._nearby_repository("fleet") == str(fleet.resolve())

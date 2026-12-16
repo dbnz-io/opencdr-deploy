@@ -81,8 +81,13 @@ run `ocdr remove mcp --name NAME` to confirm. AWS resources stay in place.
 Remove manually imported entries yourself. Restart apps to end sessions.
 
 Setup prefers its private environment, then a compatible `opencdr-mcp`
-0.3.x or 0.4.x alongside `ocdr`. If needed it attempts a private install
-from PyPI. Under `~/.config/opencdr/mcp/`, keep `connections/` and `records/`
+0.3.x or 0.4.x already installed alongside `ocdr`. New private installs
+request MCP 0.4.1 or a later 0.4.x release from PyPI.
+An existing private MCP environment keeps its own version. To replace it,
+review saved connections with `ocdr list mcp` and `ocdr remove mcp --dry-run`.
+Recreate the private environment through setup only after reviewing removal.
+
+Under `~/.config/opencdr/mcp/`, keep `connections/` and `records/`
 private. Removing the last connection offers to uninstall `runtime/`.
 Use `--local` to keep it. Shared packages stay installed.
 
@@ -94,4 +99,7 @@ Run `ocdr remove mcp` to review a leftover private environment.
 The older `ocdr mcp install` runs pip in the Python environment running
 `ocdr` and leaves client settings unchanged. Use `--dry-run` to inspect the
 pip command, `--upgrade` to request an upgrade or `--version VERSION` for a
-specific version.
+specific version. In this shared environment, ocdr 0.16 supports MCP 0.4.1
+and later 0.4.x releases. Earlier releases can bring in the legacy
+`opencdr-deploy` package, which conflicts with `ocdr`. Keep earlier MCP
+installations in separate environments.

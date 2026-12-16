@@ -1,7 +1,7 @@
 # Security policy
 
 Please report vulnerabilities privately through GitHub's security-advisory
-interface for `dbnz-io/opencdr-deploy`. Do not open a public issue containing
+interface for `dbnz-io/ocdr`. Do not open a public issue containing
 credentials, customer identifiers, deployment manifests, or exploit details.
 
 The deployment registry must never contain AWS credentials, API keys, webhook

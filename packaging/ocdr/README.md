@@ -1,15 +1,24 @@
-# OpenCDR deployment CLI
+# ocdr · OpenCDR CLI
 
-Install the CLI in a dedicated Python environment and run the guided installer.
+Install and manage OpenCDR Core and Fleet Manager on AWS. Use Python 3.11 or
+newer in a dedicated environment. On macOS, Linux or WSL, run
 
-```sh
-python -m pip install ocdr
+```bash
+python3 -m venv "$HOME/.ocdr-cli"
+. "$HOME/.ocdr-cli/bin/activate"
+python -m pip install --upgrade ocdr
+ocdr --version
 ocdr install
 ```
 
-The `ocdr` distribution installs the same version of `opencdr-deploy`, which
-provides the `ocdr` and `opencdr-deploy` commands.
+- Run `ocdr install core` to monitor one AWS account or join a Fleet.
+- Run `ocdr install fleet` to start a multi-account deployment.
+- Run `ocdr list` to see your local installation records.
 
-The CLI obtains the compatible AWS deployment artifacts during installation.
-See the [OpenCDR installation guide](https://github.com/dbnz-io/opencdr-deploy/blob/main/docs/manual-installation.md)
-for AWS access, supported installation scopes, and artifact verification.
+**Upgrading from opencdr-deploy or a historical Core wheel?** Use a fresh
+Python environment to avoid overlapping files. Keep your saved configuration.
+This package includes the `ocdr` and `opencdr-deploy` commands and the
+`opencdr_deploy` Python module.
+
+See the [installation guide](https://github.com/dbnz-io/ocdr/blob/main/docs/manual-installation.md)
+for AWS access, installation scopes and artifact verification.

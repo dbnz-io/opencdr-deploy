@@ -1,0 +1,28 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Identity-only build role for OpenCDR release packaging in GitHub Actions.
+# This stack relies on an existing GitHub OIDC provider in the build account.
+# The owner and repository IDs below must match the GitHub OIDC subject configuration.
+Resources:
+  ReleaseBuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Identifies the packaging account. No deployment permissions.
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated:
+                Fn::Sub: arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub:
+                  - repo:dbnz-io@261654217/opencdr-deploy@1436057056:environment:release-build
+                  - repo:dbnz-io@261654217/ocdr@1436057056:environment:release-build
+Outputs:
+  ReleaseBuildRoleArn:
+    Description: Store this ARN as OPENCDR_RELEASE_BUILD_ROLE_ARN in the release-build environment.
+    Value:
+      Fn::GetAtt: [ReleaseBuildRole, Arn]

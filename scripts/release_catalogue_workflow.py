@@ -11,7 +11,9 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-REPO = "dbnz-io/opencdr-deploy"
+REPO = "dbnz-io/ocdr"
+LEGACY_REPO = "dbnz-io/opencdr-deploy"
+REPO_ID = "1436057056"
 TAG = "ocdr-catalogue-v1"
 TRUST = Path("src/opencdr_deploy/data/official-allowed-signers")
 PRODUCTS = {"core": "opencdr", "fleet": "opencdr-fleet-manager"}
@@ -24,6 +26,15 @@ FILES = {"release.json", "template.json", "runtime.zip"}
 def require(condition, message):
     if not condition:
         raise SystemExit(message)
+
+
+def repository():
+    name = os.environ.get("GITHUB_REPOSITORY")
+    require(
+        name in {REPO, LEGACY_REPO} and os.environ.get("GITHUB_REPOSITORY_ID") == REPO_ID,
+        "Run catalogue publication in the original ocdr repository.",
+    )
+    return name
 
 
 def gh(*args):
@@ -40,7 +51,7 @@ def pages(path):
 
 
 def head():
-    path = f"repos/{REPO}/releases"
+    path = f"repos/{repository()}/releases"
     release = json.loads(gh("api", f"{path}/tags/{TAG}"))
     rid = release["id"]
     require(
@@ -255,7 +266,7 @@ def publish(work, args, payload, sequence):
     build(*args, "--verify", envelope)
     unchanged(head()[0])
     # Unique next sequence, no overwrite. A racing writer gets a duplicate-name error.
-    gh("release", "upload", TAG, str(envelope), "--repo", REPO)
+    gh("release", "upload", TAG, str(envelope), "--repo", repository())
     _, current, uploaded = head()
     require(
         current == sequence and uploaded == envelope.read_bytes(),

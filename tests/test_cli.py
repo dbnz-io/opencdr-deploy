@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -30,15 +31,21 @@ def test_cli_reports_package_version(capsys):
 def test_mcp_install_uses_current_python_and_exact_version(monkeypatch, capsys):
     calls = []
 
+    def clean_environment(name):
+        assert name == "opencdr-deploy"
+        raise deploy.importlib.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(deploy.importlib.metadata, "distribution", clean_environment)
+
     def fake_run(command, **kwargs):
         calls.append((command, kwargs))
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(deploy, "run", fake_run)
-    monkeypatch.setattr(deploy, "installed_mcp_version", lambda: "0.1.0")
+    monkeypatch.setattr(deploy, "installed_mcp_version", lambda: "0.4.1")
     monkeypatch.setattr(deploy, "mcp_executable", lambda: "/venv/bin/opencdr-mcp")
 
-    assert deploy.main(["mcp", "install", "--version", "0.1.0", "--upgrade"]) == 0
+    assert deploy.main(["mcp", "install", "--version", "0.4.1", "--upgrade"]) == 0
     command, kwargs = calls[0]
     assert command == [
         deploy.sys.executable,
@@ -48,10 +55,17 @@ def test_mcp_install_uses_current_python_and_exact_version(monkeypatch, capsys):
         "--disable-pip-version-check",
         "--no-input",
         "--upgrade",
-        "opencdr-mcp==0.1.0",
+        "opencdr-mcp==0.4.1",
     ]
     assert kwargs["cwd"] == Path.cwd()
-    assert "Installed opencdr-mcp 0.1.0" in capsys.readouterr().out
+    assert "Installed opencdr-mcp 0.4.1" in capsys.readouterr().out
+
+
+def test_mcp_install_preserves_legacy_environment(monkeypatch):
+    monkeypatch.setattr(deploy.importlib.metadata, "distribution", lambda name: object())
+    monkeypatch.setattr(deploy, "run", lambda *a, **kw: pytest.fail("unexpected pip install"))
+    with pytest.raises(deploy.DeployError, match="fresh environment"):
+        deploy.cmd_mcp(argparse.Namespace(mcp_command="install", version=None, dry_run=False))
 
 
 def test_mcp_install_dry_run_does_not_verify_install(monkeypatch, capsys):
@@ -63,12 +77,38 @@ def test_mcp_install_dry_run_does_not_verify_install(monkeypatch, capsys):
     assert deploy.main(["mcp", "install", "--dry-run"]) == 0
     output = capsys.readouterr().out
     assert f"{deploy.sys.executable} -m pip install" in output
-    assert output.rstrip().endswith("opencdr-mcp")
+    assert "'opencdr-mcp>=0.4.1,<0.5'" in output
+    assert shlex.split(output.split(": ", 1)[1])[-1] == "opencdr-mcp>=0.4.1,<0.5"
+
+
+@pytest.mark.parametrize("version", ["0.3.9", "0.4.0", "0.5.0", "0.4.1rc1"])
+def test_mcp_shared_install_requires_compatible_package(version):
+    with pytest.raises(deploy.DeployError, match="separate environment"):
+        deploy.mcp_package_spec(version)
 
 
 def test_mcp_install_rejects_unsafe_version():
     with pytest.raises(deploy.DeployError, match="unsupported characters"):
         deploy.mcp_package_spec("0.1.0 /tmp/package")
+
+
+def test_mcp_executable_belongs_to_installed_distribution(monkeypatch, tmp_path):
+    current = tmp_path / "opencdr-mcp"
+    other = tmp_path / "old" / "opencdr-mcp"
+    other.parent.mkdir()
+    for script in (current, other):
+        script.touch(mode=0o755)
+
+    class Installed:
+        files = [current]
+        locate_file = staticmethod(lambda entry: entry)
+
+    monkeypatch.setattr(deploy.importlib.metadata, "distribution", lambda name: Installed())
+    monkeypatch.setattr(deploy.sys, "executable", str(tmp_path / "python"))
+    monkeypatch.setattr(deploy.shutil, "which", lambda _: str(other))
+    assert deploy.mcp_executable() == str(current)
+    current.unlink()
+    assert deploy.mcp_executable() is None
 
 
 def test_mcp_status_reports_absent_package(monkeypatch, capsys, tmp_path):

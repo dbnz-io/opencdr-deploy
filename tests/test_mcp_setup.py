@@ -268,16 +268,16 @@ def test_previously_unsaved_runtime_installs_once_and_only_last_can_uninstall(mo
             python.touch()
         else:
             assert cmd[-1] == runtime.PACKAGE and "--isolated" in cmd
-            dist = runtime.directory() / "lib/python3.14/site-packages/opencdr_mcp-0.3.0.dist-info"
+            dist = runtime.directory() / "lib/python3.14/site-packages/opencdr_mcp-0.4.1.dist-info"
             dist.mkdir(parents=True)
-            (dist / "METADATA").write_text("Name: opencdr-mcp\nVersion: 0.3.0\n")
+            (dist / "METADATA").write_text("Name: opencdr-mcp\nVersion: 0.4.1\n")
 
     monkeypatch.setattr(runtime, "shared_version", lambda: None)
     monkeypatch.setattr(runtime, "_run", fake_run)
     assert invoke("install", "mcp", "--name", "first") == 0
     assert invoke("install", "mcp", "--name", "second") == 0
     assert len(calls) == 2
-    assert records.load()["first"].verify() == "0.3.0"
+    assert records.load()["first"].verify() == "0.4.1"
     assert invoke("remove", "mcp", "--name", "first") == 0
     assert runtime.managed()
     assert records.load()["second"].verify()
@@ -387,3 +387,27 @@ def test_only_service_failures_suggest_renewing_sso(offline, capsys, error, logi
     offline.side_effect = error
     assert invoke("install", "mcp") == 1
     assert ("aws sso login --profile dev" in capsys.readouterr().out) is login_hint
+
+
+def test_legacy_private_environment_stays_separate_after_cli_rename(monkeypatch):
+    monkeypatch.setattr(runtime, "_run", Mock(side_effect=FleetManagerError("interrupted")))
+    with pytest.raises(FleetManagerError, match="interrupted"):
+        runtime.install()
+    monkeypatch.setattr(runtime, "_run", lambda *a: pytest.fail("unexpected installation"))
+    site = runtime.directory() / "lib/python3.14/site-packages"
+
+    def add(name, version):
+        meta = site / f"{name}-{version}.dist-info"
+        meta.mkdir(parents=True)
+        (meta / "METADATA").write_text(f"Name: {name}\nVersion: {version}\n")
+
+    add("opencdr_deploy", "0.15.0")
+    with pytest.raises(FleetManagerError, match="still contains opencdr-deploy"):
+        runtime.install()
+    runtime.interpreter().parent.mkdir()
+    runtime.interpreter().touch()
+    add("opencdr_mcp", "0.4.0")
+    assert runtime.select() == (runtime.interpreter(), "0.4.0")
+    add("ocdr", "0.16.0")
+    with pytest.raises(FleetManagerError, match="overlapping CLI files"):
+        runtime.select()

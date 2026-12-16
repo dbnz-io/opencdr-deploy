@@ -95,11 +95,32 @@ The candidate workflow's automatic profile builds hardened Core and standard
 Fleet Manager, matching the installer. A standard Core build cannot be used
 for Organization StackSets because it allows storage deletion.
 
-The candidate build workflow requires the `release-build` GitHub environment,
-`OPENCDR_RELEASE_BUILD_ROLE_ARN` variable and Serverless license secret. It uploads
-review artifacts without publishing a public release. Core v1.3.1 supports
+The candidate build runs from `main` with approval in GitHub's `release-build`
+environment. Set its `SERVERLESS_LICENSE_KEY` secret and the
+`OPENCDR_RELEASE_BUILD_ROLE_ARN` variable. Keep credentials out of dispatch inputs.
+It uploads review artifacts without publishing a public release. Core v1.3.1 supports
 [guided source builds](regional-installation.md#choose-a-version). The
 prebuilt path separately requires verified deployment assets.
+
+### Prepare the release build account
+
+Choose a dedicated AWS packaging account with an existing GitHub OIDC provider
+for `token.actions.githubusercontent.com` and audience `sts.amazonaws.com`.
+Review [the build role](../examples/release-build-role.yaml) with its administrator.
+The template uses the [GitHub immutable OIDC subject](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws)
+for repository 1436057056 in owner 261654217. Only the two names for the
+approved rename and the `release-build` environment are listed. Keep that
+environment restricted to `main` with required reviewer approval. Remove the
+old name after cutover. Recheck the subject before any organization transfer.
+
+Use CloudFormation to review this template in the chosen build account and
+set the environment variable above to the resulting `ReleaseBuildRoleArn`.
+The role has no attached permission policies. The build reads its own
+[account identity](https://docs.aws.amazon.com/STS/latest/APIReference/API_GetCallerIdentity.html)
+to make the exported template portable. If a service build requests more
+AWS access, inspect that call before changing permissions. Keep deployment
+roles and customer accounts out of the build. The first real packaging run
+must verify the service's build requirements.
 
 ### Signed official catalogue
 
@@ -137,7 +158,9 @@ installer update. New releases never upgrade installed AWS stacks automatically.
    runner requires a key usable without an interactive passphrase. Do not
    put the key in workflow inputs, repository files or build artifacts.
 3. With the workflow changes on main, create one public, non-draft **prerelease**
-   on `dbnz-io/opencdr-deploy` tagged `ocdr-catalogue-v1`. Leave its assets
+   tagged `ocdr-catalogue-v1` on repository 1436057056. Both
+   `dbnz-io/opencdr-deploy` and `dbnz-io/ocdr` work during the rename.
+   Keep the original release and asset sequence after renaming. Leave its assets
    empty for bootstrap. It must allow appending new assets. Reserve this
    prerelease for catalogue entries. It is excluded from PyPI publication.
 4. Prepare both components. Run **Review and publish signed release catalogue**

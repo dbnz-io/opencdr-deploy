@@ -14,7 +14,7 @@ from . import mcp_clients as files
 from .fleet_api import FleetManagerError
 from .guided_install import require
 
-PACKAGE = "opencdr-mcp>=0.3.0,<0.5"
+PACKAGE = "opencdr-mcp>=0.4.1,<0.5"
 _MARKER = ".ocdr-managed-runtime"
 _UNSAFE = "Cannot verify the private MCP environment. Keep it and check its ownership."
 
@@ -63,9 +63,16 @@ def private_version():
 
 
 def _version(sites):
+    distributions = list(metadata.distributions(path=sites))
+    names = {dist.name.lower().replace("_", "-") for dist in distributions if dist.name}
+    require(
+        not {"opencdr-deploy", "ocdr"} <= names,
+        "This Python environment contains both opencdr-deploy and ocdr. "
+        "Use a fresh environment to avoid overlapping CLI files.",
+    )
     versions = [
         dist.version
-        for dist in metadata.distributions(path=sites)
+        for dist in distributions
         if dist.name and dist.name.lower().replace("_", "-") == "opencdr-mcp"
     ]
     return versions[0] if len(versions) == 1 and _supported(versions[0]) else None
@@ -123,6 +130,16 @@ def install():
         directory().mkdir(mode=0o700)
         files.Change(directory() / _MARKER, None, _ownership()).apply()
     require(managed(), _UNSAFE)
+    # venv reuses existing directories. Never overlay a partial legacy install.
+    sites = [str(p) for p in directory().glob("lib/python*/site-packages")]
+    require(
+        not any(
+            dist.name and dist.name.lower().replace("_", "-") == "opencdr-deploy"
+            for dist in metadata.distributions(path=sites)
+        ),
+        "The private MCP environment still contains opencdr-deploy. "
+        "Review it with ocdr remove mcp --dry-run before setting up a new environment.",
+    )
     _run([sys.executable, "-I", "-m", "venv", str(directory())])
     _run(
         [

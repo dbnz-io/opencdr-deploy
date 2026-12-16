@@ -20,6 +20,10 @@ permissions:
 
 jobs:
   build:
+    if: >-
+      github.repository_id == '1436057056' &&
+      (github.repository == 'dbnz-io/ocdr' || github.repository == 'dbnz-io/opencdr-deploy') &&
+      github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: release-build
     permissions:
@@ -29,11 +33,35 @@ jobs:
       PRODUCT: ${{ inputs.product }}
       SOURCE_TAG: ${{ inputs.source_tag }}
       SECURITY_PROFILE: ${{ inputs.security_profile }}
-      SERVERLESS_LICENSE_KEY: ${{ secrets.SERVERLESS_LICENSE_KEY }}
     steps:
-      - name: Validate immutable input
+      - name: Validate release inputs and environment
+        id: preflight
+        env:
+          BUILD_ROLE: ${{ vars.OPENCDR_RELEASE_BUILD_ROLE_ARN }}
+          HAS_LICENSE: ${{ secrets.SERVERLESS_LICENSE_KEY != '' }}
         run: |
-          [[ "$SOURCE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]
+          set -euo pipefail
+          [[ "$PRODUCT" == opencdr || "$PRODUCT" == opencdr-fleet-manager ]] || {
+            echo "::error::Choose opencdr or opencdr-fleet-manager."
+            exit 1
+          }
+          [[ "$SECURITY_PROFILE" =~ ^(automatic|standard|hardened)$ ]] || {
+            echo "::error::Choose automatic, standard or hardened."
+            exit 1
+          }
+          if [[ ! "$BUILD_ROLE" =~ ^arn:aws:iam::([0-9]{12}):role/[A-Za-z0-9+=,.@_/-]+$ ]]; then
+            echo "::error::Set OPENCDR_RELEASE_BUILD_ROLE_ARN in release-build to the dedicated IAM role ARN."
+            exit 1
+          fi
+          echo "account=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          if [[ "$HAS_LICENSE" != true ]]; then
+            echo "::error::Set SERVERLESS_LICENSE_KEY in the protected release-build environment."
+            exit 1
+          fi
+          [[ "$SOURCE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]] || {
+            echo "::error::Use a version tag such as v1.4.0."
+            exit 1
+          }
           if [[ "$SECURITY_PROFILE" == automatic ]]; then
             if [[ "$PRODUCT" == opencdr ]]; then
               echo 'SECURITY_PROFILE=hardened' >> "$GITHUB_ENV"
@@ -63,11 +91,6 @@ jobs:
         with: {python-version: '3.12'}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with: {node-version: '22'}
-      - name: Use dedicated release build role
-        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a
-        with:
-          role-to-assume: ${{ vars.OPENCDR_RELEASE_BUILD_ROLE_ARN }}
-          aws-region: us-east-1
       - name: Install locked build dependencies
         working-directory: service
         run: |
@@ -79,17 +102,31 @@ jobs:
             python -m pip install -e '.[dev]'
           fi
           python -m pip install ../installer 'cfn-lint==1.60.0'
-      - name: Test and build runtime
+      - name: Test service and prepare Fleet runtime
         working-directory: service
         run: |
-          params=(--param="securityProfile=$SECURITY_PROFILE")
           if [[ "$PRODUCT" == opencdr ]]; then
             PYTHONPATH="$GITHUB_WORKSPACE/opencdr-fleet-manager/src:$GITHUB_WORKSPACE/installer/src" \
               python -m pytest -q
-            params+=(--param="coreVersion=${SOURCE_TAG#v}")
           else
             python -m pytest -q
             python scripts/verify_package.py
+          fi
+      - name: Use dedicated release build role
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a
+        with:
+          role-to-assume: ${{ vars.OPENCDR_RELEASE_BUILD_ROLE_ARN }}
+          allowed-account-ids: ${{ steps.preflight.outputs.account }}
+          role-duration-seconds: 900
+          aws-region: us-east-1
+      - name: Package the reviewed service
+        working-directory: service
+        env:
+          SERVERLESS_LICENSE_KEY: ${{ secrets.SERVERLESS_LICENSE_KEY }}
+        run: |
+          params=(--param="securityProfile=$SECURITY_PROFILE")
+          if [[ "$PRODUCT" == opencdr ]]; then
+            params+=(--param="coreVersion=${SOURCE_TAG#v}")
           fi
           npx serverless package --stage releasebuild --package .serverless "${params[@]}"
           if [[ "$PRODUCT" == opencdr ]]; then
@@ -102,7 +139,7 @@ jobs:
           if [[ "$PRODUCT" == opencdr-fleet-manager ]]; then
             runtime=service/build/fleet-manager.zip
           fi
-          opencdr-deploy release export service/.serverless/cloudformation-template-update-stack.json \
+          ocdr release export service/.serverless/cloudformation-template-update-stack.json \
             "$runtime" release --product "$PRODUCT" --version "${SOURCE_TAG#v}" \
             --account-id "$build_account" --region us-east-1 --stage releasebuild > candidate.json
           cfn-lint --ignore-checks W -t release/template.json

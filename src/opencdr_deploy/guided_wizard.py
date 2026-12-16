@@ -445,10 +445,10 @@ def _nearby_repository(part):
     names = [product, "opencdr-internal"] if part == "core" else [product]
     here = Path.cwd()
     roots = [here]
-    if here.name in ("opencdr-deploy", *names):
+    if here.name in ("ocdr", "opencdr-deploy", *names):
         roots.insert(0, here.parent)
     checkout = Path(__file__).resolve().parents[2]
-    if checkout.name == "opencdr-deploy" and (checkout / ".git").exists():
+    if checkout.name in {"ocdr", "opencdr-deploy"} and (checkout / ".git").exists():
         roots.append(checkout.parent)
     fallback = None
     for root in dict.fromkeys(roots):

@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import tempfile
+import tomllib
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -15,7 +16,7 @@ import yaml
 from test_catalogue_publish import component, pair  # noqa: F401
 from test_core_console_observer import template as observer_template  # noqa: F401
 
-from opencdr_deploy import official_releases, signed_catalogue
+from opencdr_deploy import catalogue_client, official_releases, signed_catalogue
 
 REPO = Path(__file__).resolve().parents[1]
 WORKFLOW = (REPO / ".github/workflows/release-catalogue.yml").read_text()
@@ -28,6 +29,29 @@ SPEC.loader.exec_module(ci)
 
 MONDAY = 1_735_516_800  # 2024-12-30
 SHA = "a" * 64
+
+
+@pytest.fixture(autouse=True)
+def catalogue_repo(monkeypatch):
+    monkeypatch.setenv("GITHUB_REPOSITORY", ci.REPO)
+    monkeypatch.setenv("GITHUB_REPOSITORY_ID", ci.REPO_ID)
+
+
+@pytest.mark.parametrize(
+    "slug,rid",
+    [
+        (ci.REPO, "1"),
+        (ci.LEGACY_REPO, "1"),
+        ("other/ocdr", ci.REPO_ID),
+        ("dbnz-io/ocdr-fork", ci.REPO_ID),
+    ],
+)
+def test_catalogue_rejects_unexpected_repository_before_access(monkeypatch, slug, rid):
+    monkeypatch.setenv("GITHUB_REPOSITORY", slug)
+    monkeypatch.setenv("GITHUB_REPOSITORY_ID", rid)
+    monkeypatch.setattr(ci, "gh", lambda *a: pytest.fail("unexpected GitHub call"))
+    with pytest.raises(SystemExit, match="original ocdr"):
+        ci.head()
 
 
 def test_only_reviewed_main_can_sign_or_publish():
@@ -152,7 +176,11 @@ def outputs(path):
     return dict(line.split("=", 1) for line in path.read_text().splitlines())
 
 
-def test_end_to_end_approval_uses_exact_payload_and_ssh_identity(tmp_path, monkeypatch, request):
+@pytest.mark.parametrize("slug", [ci.LEGACY_REPO, ci.REPO])
+def test_end_to_end_approval_uses_exact_payload_and_ssh_identity(
+    tmp_path, monkeypatch, request, slug
+):
+    monkeypatch.setenv("GITHUB_REPOSITORY", slug)
     approved = request.getfixturevalue("pair")
     # GitHub and provider network are mocked. The builder, signing step and verifier are real.
     monkeypatch.chdir(tmp_path)
@@ -183,7 +211,7 @@ def test_end_to_end_approval_uses_exact_payload_and_ssh_identity(tmp_path, monke
 
     def github(*args):
         if args[0] == "release":
-            assert args[:3] == ("release", "upload", ci.TAG) and args[4:] == ("--repo", ci.REPO)
+            assert args[:3] == ("release", "upload", ci.TAG) and args[4:] == ("--repo", slug)
             assert Path(args[3]).name == "catalogue-00000000000000000001.json"
             published.append(Path(args[3]).read_bytes())
             return b"ok"
@@ -258,7 +286,9 @@ def test_unchanged_active_release_must_still_verify(mode, monkeypatch, tmp_path)
 def test_prerelease_does_not_trigger_pypi_and_smoke_requires_signed_pair():
     actions = REPO / ".github/workflows"
     build = yaml.safe_load((actions / "publish.yml").read_text())["jobs"]["build"]
-    assert build["if"] == f"github.event.release.tag_name != '{ci.TAG}'"
+    assert build["if"] == (
+        f"github.event.release.tag_name != '{ci.TAG}' && !github.event.release.prerelease"
+    )
     assert any("--official" in step.get("run", "") for step in build["steps"])
     smoke = (REPO / "packaging/ocdr/smoke.sh").read_text()
     assert 'receipt["source"] != "signed-official"' in smoke
@@ -282,3 +312,123 @@ def test_candidate_eligibility_step_uses_real_verifier(tmp_path, monkeypatch, re
     monkeypatch.setenv("SOURCE_TAG", "v99.0.0")
     with pytest.raises(official_releases.FleetManagerError):
         exec(source, {})
+
+
+def test_cli_wheel_owns_both_commands_and_matches_catalogue_repository():
+    project = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]
+    assert project["name"] == "ocdr"
+    assert not any("opencdr-deploy" in dep for dep in project["dependencies"])
+    assert project["scripts"] == dict.fromkeys(
+        ["ocdr", "opencdr-deploy"], "opencdr_deploy.cli:main"
+    )
+    assert ci.REPO == catalogue_client.REPO == "dbnz-io/ocdr"
+    assert project["urls"]["Repository"] == f"https://github.com/{ci.REPO}"
+    assert ci.LEGACY_REPO == catalogue_client.LEGACY_REPO == "dbnz-io/opencdr-deploy"
+    assert str(catalogue_client.REPO_ID) == ci.REPO_ID == "1436057056"
+    expected_api = f"https://api.github.com/repositories/{ci.REPO_ID}/releases"
+    assert expected_api == catalogue_client.API
+
+
+def test_only_reviewed_ocdr_artifacts_reach_trusted_publisher():
+    actions = REPO / ".github/workflows"
+    workflow = yaml.safe_load((actions / "publish.yml").read_text())
+    assert workflow["permissions"] == {"contents": "read"}
+    jobs = workflow["jobs"]
+    assert set(jobs) == {"build", "publish"}
+    assert "id-token" not in jobs["build"].get("permissions", {})
+    publish = jobs["publish"]
+    assert publish["needs"] == "build"
+    assert publish["environment"]["name"] == "pypi-ocdr"
+    assert publish["permissions"] == {"id-token": "write"}
+    guard = f"github.repository == '{ci.REPO}' && github.repository_id == '1436057056'"
+    assert publish["if"] == guard
+    review = JOBS["review"]["if"]
+    assert f"github.repository_id == '{ci.REPO_ID}' &&" in review
+    assert f"github.repository == '{ci.REPO}' || github.repository == '{ci.LEGACY_REPO}'" in review
+    assert ci.LEGACY_REPO not in publish["if"]
+    upload = jobs["build"]["steps"][-1]
+    download, trusted_publisher = publish["steps"]
+    assert upload["uses"].startswith("actions/upload-artifact@")
+    assert upload["with"]["path"] == "dist/ocdr/"
+    assert download["uses"].startswith("actions/download-artifact@")
+    assert upload["with"]["name"] == download["with"]["name"] == "ocdr-distributions"
+    assert download["with"]["path"] == "dist/"
+    assert trusted_publisher["uses"].startswith("pypa/gh-action-pypi-publish@")
+    assert "password" not in trusted_publisher.get("with", {})
+
+
+def test_release_build_identity_and_license_scope():
+    job = yaml.safe_load((REPO / ".github/workflows/deployment-candidate.yml").read_text())["jobs"][
+        "build"
+    ]
+    assert job["environment"] == "release-build"
+    assert "github.ref == 'refs/heads/main'" in job["if"]
+    assert f"github.repository_id == '{ci.REPO_ID}'" in job["if"]
+    assert "SERVERLESS_LICENSE_KEY" not in job["env"]
+    steps = job["steps"]
+    by_name = {s["name"]: s for s in steps if "name" in s}
+    creds = by_name["Use dedicated release build role"]
+    package = by_name["Package the reviewed service"]
+    assert steps.index(by_name["Test service and prepare Fleet runtime"]) < steps.index(creds)
+    assert steps.index(creds) < steps.index(package)
+    assert creds["with"]["allowed-account-ids"] == "${{ steps.preflight.outputs.account }}"
+    assert [s for s in steps if "SERVERLESS_LICENSE_KEY" in s.get("env", {})] == [package]
+    role = yaml.safe_load((REPO / "examples/release-build-role.yaml").read_text())
+    assert set(role["Resources"]) == {"ReleaseBuildRole"}
+    properties = role["Resources"]["ReleaseBuildRole"]["Properties"]
+    assert set(properties) == {"Description", "AssumeRolePolicyDocument"}
+    (statement,) = properties["AssumeRolePolicyDocument"]["Statement"]
+    assert statement["Action"] == "sts:AssumeRoleWithWebIdentity"
+    assert statement["Effect"] == "Allow"
+    assert statement["Principal"]["Federated"]["Fn::Sub"] == (
+        "arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com"
+    )
+    assert statement["Condition"] == {
+        "StringEquals": {
+            "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+            "token.actions.githubusercontent.com:sub": [
+                f"repo:dbnz-io@261654217/{name}@{ci.REPO_ID}:environment:release-build"
+                for name in ("opencdr-deploy", "ocdr")
+            ],
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    "part,profile", [("opencdr", "hardened"), ("opencdr-fleet-manager", "standard")]
+)
+def test_build_preflight_reports_missing_settings_and_validates_target(tmp_path, part, profile):
+    job = yaml.safe_load((REPO / ".github/workflows/deployment-candidate.yml").read_text())["jobs"][
+        "build"
+    ]
+    check = job["steps"][0]
+    assert check["id"] == "preflight"
+    env = dict(
+        BUILD_ROLE="arn:aws:iam::111111111111:role/ci/ocdr-build",
+        PRODUCT=part,
+        SOURCE_TAG="v1.4.0",
+        HAS_LICENSE="true",
+        SECURITY_PROFILE="automatic",
+        GITHUB_OUTPUT=str(tmp_path / "output"),
+        GITHUB_ENV=str(tmp_path / "env"),
+    )
+    for setting, value, message in [
+        ("BUILD_ROLE", "", "OPENCDR_RELEASE_BUILD_ROLE_ARN"),
+        ("BUILD_ROLE", "arn:aws:iam::111111111111:user/admin", "OPENCDR_RELEASE_BUILD_ROLE_ARN"),
+        ("HAS_LICENSE", "false", "SERVERLESS_LICENSE_KEY"),
+        ("SOURCE_TAG", "main", "Use a version tag"),
+        ("PRODUCT", "unknown", "Choose opencdr"),
+        ("SECURITY_PROFILE", "other", "Choose automatic"),
+    ]:
+        result = subprocess.run(
+            ["bash", "-c", check["run"]],
+            env={**env, setting: value},
+            text=True,
+            capture_output=True,
+        )
+        assert result.returncode != 0 and message in result.stdout
+        assert not (tmp_path / "env").exists()
+        (tmp_path / "output").unlink(missing_ok=True)
+    subprocess.run(["bash", "-c", check["run"]], env=env, check=True)
+    assert (tmp_path / "output").read_text().strip() == "account=111111111111"
+    assert (tmp_path / "env").read_text().strip() == f"SECURITY_PROFILE={profile}"

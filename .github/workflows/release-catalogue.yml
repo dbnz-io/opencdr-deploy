@@ -34,7 +34,9 @@ env:
 jobs:
   review:
     if: >-
-      github.repository == 'dbnz-io/opencdr-deploy' && github.ref == 'refs/heads/main' &&
+      github.repository_id == '1436057056' &&
+      (github.repository == 'dbnz-io/ocdr' || github.repository == 'dbnz-io/opencdr-deploy') &&
+      github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' || vars.OCDR_CATALOGUE_AUTOMATION == 'true')
     runs-on: ubuntu-latest
     outputs:

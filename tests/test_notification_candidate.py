@@ -8,7 +8,8 @@ import yaml
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/deployment-candidate.yml"
 STEPS = yaml.safe_load(WORKFLOW.read_text())["jobs"]["build"]["steps"]
-BUILD = next(step for step in STEPS if step.get("name") == "Test and build runtime")
+TEST = next(step for step in STEPS if step.get("name") == "Test service and prepare Fleet runtime")
+BUILD = next(step for step in STEPS if step.get("name") == "Package the reviewed service")
 # Mirror the reviewed integration source in Core public-release-assets/ci.yml.
 FLEET_REF = "d76013b463357f8402947e514c4c4e7bbccf00a1"
 
@@ -22,8 +23,8 @@ def test_core_integration_checkout_is_pinned_and_separate():
     assert fleet["with"]["ref"] == FLEET_REF
     assert fleet["with"]["persist-credentials"] is False
     assert sources["service"]["with"]["ref"] == "${{ inputs.source_tag }}"
-    assert STEPS.index(fleet) < STEPS.index(BUILD)
-    assert BUILD["working-directory"] == "service"
+    assert STEPS.index(fleet) < STEPS.index(TEST) < STEPS.index(BUILD)
+    assert TEST["working-directory"] == BUILD["working-directory"] == "service"
 
 
 def _run(product, tag, *, pytest_exit=0):
@@ -35,7 +36,7 @@ python() {
 npx() { printf 'npx [%s] %s\n' "${PYTHONPATH-}" "$*"; }
 """
     return subprocess.run(
-        ["/bin/bash", "-e", "-c", doubles + BUILD["run"]],
+        ["/bin/bash", "-e", "-c", doubles + "(\n" + TEST["run"] + "\n)\n" + BUILD["run"]],
         env={
             "PATH": "/no-external-commands",
             "PRODUCT": product,
