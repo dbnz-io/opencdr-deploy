@@ -15,6 +15,11 @@ ocdr install
 - Run `ocdr install fleet` to start a multi-account deployment.
 - Run `ocdr list` to see your local installation records.
 
+Installing the CLI does not require AWS credentials or a Serverless license.
+Deploying services requires AWS access. Without an official signing key in
+the CLI, choose a reviewed source release or an approved catalogue. Building
+from source may require Serverless, Docker and Python 3.12.
+
 **Upgrading from opencdr-deploy or a historical Core wheel?** Use a fresh
 Python environment to avoid overlapping files. Keep your saved configuration.
 This package includes the `ocdr` and `opencdr-deploy` commands and the

@@ -179,8 +179,10 @@ the current owner.
 5. Compare the review summary against the build digests and deployment evidence
    before approving the signing job. Verify `ocdr release sync --official`
    using a fresh installation with the approved signer. Expect both versions
-   and sequence 1. The PyPI release workflow repeats this check on the installed
-   wheel. Distribute the catalogue-aware CLI once.
+   and sequence 1. To check the signed pair against a built CLI wheel, run
+   `bash packaging/ocdr/smoke.sh dist/ocdr --official` from the installer
+   repository. This service release check needs the approved signer in the
+   wheel and the live catalogue. PyPI publication checks the CLI independently.
 
 #### Publish further versions
 

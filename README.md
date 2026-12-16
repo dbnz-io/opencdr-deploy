@@ -151,8 +151,9 @@ Run `ocdr release sync --official` to check both components without deploying.
 The [release workflow](docs/prebuilt-releases.md#signed-official-catalogue)
 lets maintainers update Core and Fleet Manager independently.
 
-Development builds without the official signer still offer reviewed source
-versions. Those builds may need Serverless, Docker and Python 3.12.
+The CLI can ship before the official signer is available. Without that
+signer, use an approved catalogue or a reviewed source version. Building a
+service from source may require Serverless, Docker and Python 3.12.
 
 AWS identity checks are read-only. OpenCDR reuses verified regional S3
 storage automatically. When storage changes are required, review the
@@ -805,12 +806,13 @@ handling guidance.
    for project `ocdr`, owner `opencdr-io`, repository `ocdr`, workflow
    `publish.yml` and environment `pypi-ocdr`. A pending publisher does
    not reserve a project name. Check availability again before release.
-2. Check the [signed official catalogue](docs/prebuilt-releases.md#signed-official-catalogue).
-   Confirm the wheel contains the approved signer and resolves a tested Core
-   and Fleet pair. A routine component update only needs a catalogue update.
-3. Match `project.version` to `opencdr_deploy.__version__`. Run CI and
-   check the wheel in a fresh environment with
-   `bash packaging/ocdr/smoke.sh dist/ocdr --official`.
+2. Match `project.version` to `opencdr_deploy.__version__`. Run CI and
+   build the distribution with `python -m build --outdir dist/ocdr`.
+3. Run `python -m twine check --strict dist/ocdr/*` and
+   `bash packaging/ocdr/smoke.sh dist/ocdr`. The CLI installation check
+   requires no AWS credentials, Serverless license or live service catalogue.
+   Check [official Core and Fleet artifacts](docs/prebuilt-releases.md#signed-official-catalogue)
+   separately when releasing those components.
 4. Publish the GitHub Release for tag `v<version>` on the approved commit.
    Review the exact build before approving the PyPI environment.
 5. Verify the uploaded wheel and source archive hashes against the build.

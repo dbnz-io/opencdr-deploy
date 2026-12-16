@@ -315,15 +315,27 @@ def test_unchanged_active_release_must_still_verify(mode, monkeypatch, tmp_path)
     assert "fleet" in checked
 
 
-def test_prerelease_does_not_trigger_pypi_and_smoke_requires_signed_pair():
+def test_pypi_checks_stable_installer_without_requiring_a_live_catalogue():
     actions = REPO / ".github/workflows"
     build = yaml.safe_load((actions / "publish.yml").read_text())["jobs"]["build"]
     assert build["if"] == (
         f"github.event.release.tag_name != '{ci.TAG}' && !github.event.release.prerelease"
     )
-    assert any("--official" in step.get("run", "") for step in build["steps"])
+    runs = [step["run"] for step in build["steps"] if "run" in step]
+    assert "python -m build --outdir dist/ocdr" in runs
+    assert "python -m twine check --strict dist/ocdr/*" in runs
+    assert "bash packaging/ocdr/smoke.sh dist/ocdr" in runs
+    assert not any("--official" in command for command in runs)
+    assert "secrets." not in str(build)
+    assert "aws-actions/configure-aws-credentials" not in str(build)
+
+
+def test_optional_service_check_still_requires_a_signed_pair():
     smoke = (REPO / "packaging/ocdr/smoke.sh").read_text()
+    assert 'if [[ "${2:-}" == "--official" ]]; then' in smoke
+    assert '"$ocdr" release sync --official' in smoke
     assert 'receipt["source"] != "signed-official"' in smoke
+    assert 'set(receipt["versions"]) != {"core", "fleet"}' in smoke
 
 
 @pytest.mark.parametrize("part", ["core", "fleet"])

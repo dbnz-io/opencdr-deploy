@@ -48,8 +48,8 @@ jobs:
           PY
       - run: python -m build --outdir dist/ocdr
       - run: python -m twine check --strict dist/ocdr/*
-      - name: Verify pip installation and official Core and Fleet artifacts
-        run: bash packaging/ocdr/smoke.sh dist/ocdr --official
+      - name: Verify the installed CLI outside the repository
+        run: bash packaging/ocdr/smoke.sh dist/ocdr
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ocdr-distributions
