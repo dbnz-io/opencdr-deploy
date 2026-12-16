@@ -250,7 +250,7 @@ def test_no_pins_fail_before_network_and_foreign_origin_is_rejected(official):
 
 def test_redirect_permits_only_github_release_assets():
     redirect = official_releases._GitHubReleaseRedirect()
-    source = Request("https://github.com/dbnz-io/opencdr/releases/download/v3.1.0/release.json")
+    source = Request("https://github.com/opencdr-io/opencdr/releases/download/v3.1.0/release.json")
     official = "https://release-assets.githubusercontent.com/path?temporary=1"
     result = redirect.redirect_request(source, None, 302, "", {}, official)
     assert result.full_url == official

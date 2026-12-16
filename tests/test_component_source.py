@@ -70,7 +70,7 @@ def test_exact_public_revision_and_snapshot_rechecked_by_builder(public_source):
         "--depth=1",
         "--no-tags",
         "--no-recurse-submodules",
-        "https://github.com/dbnz-io/opencdr-fleet-manager.git",
+        "https://github.com/opencdr-io/opencdr-fleet-manager.git",
         data.commit,
     ]
     assert verify[-3:] == ["rev-parse", "--verify", "FETCH_HEAD^{commit}"]

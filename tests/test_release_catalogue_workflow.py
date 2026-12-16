@@ -35,6 +35,14 @@ SHA = "a" * 64
 def catalogue_repo(monkeypatch):
     monkeypatch.setenv("GITHUB_REPOSITORY", ci.REPO)
     monkeypatch.setenv("GITHUB_REPOSITORY_ID", ci.REPO_ID)
+    monkeypatch.setenv("GITHUB_REPOSITORY_OWNER_ID", ci.OWNER_ID)
+
+
+def test_catalogue_rejects_wrong_owner_id(monkeypatch):
+    assert ci.OWNER_ID == "366256653"
+    monkeypatch.setenv("GITHUB_REPOSITORY_OWNER_ID", "261654217")
+    with pytest.raises(SystemExit, match="original ocdr"):
+        ci.repository()
 
 
 @pytest.mark.parametrize(
@@ -43,7 +51,9 @@ def catalogue_repo(monkeypatch):
         (ci.REPO, "1"),
         (ci.LEGACY_REPO, "1"),
         ("other/ocdr", ci.REPO_ID),
-        ("dbnz-io/ocdr-fork", ci.REPO_ID),
+        ("dbnz-io/ocdr", ci.REPO_ID),
+        ("dbnz-io/opencdr-deploy", ci.REPO_ID),
+        ("opencdr-io/ocdr-fork", ci.REPO_ID),
     ],
 )
 def test_catalogue_rejects_unexpected_repository_before_access(monkeypatch, slug, rid):
@@ -152,14 +162,14 @@ def test_no_overwrite_on_stale_head_or_unknown_outcome(tmp_path, monkeypatch, ch
         entries = {
             name: [
                 dict(
-                    url=f"https://github.com/dbnz-io/{product}/releases/download/v1.0.0/release.json",
+                    url=f"https://github.com/opencdr-io/{product}/releases/download/v1.0.0/release.json",
                     manifest_sha256=SHA,
                 )
             ]
             for name, product in ci.PRODUCTS.items()
         }
         with pytest.raises(SystemExit, match="unpublished"):
-            ci.recheck(json.dumps(dict(sequence=9, releases=entries)), 8)
+            ci.recheck(json.dumps(dict(sequence=9, releases=entries)), 8, baseline=b"")
         assert all(call.args[0] == "api" for call in upload.call_args_list)
         return
     monkeypatch.setattr(
@@ -170,6 +180,28 @@ def test_no_overwrite_on_stale_head_or_unknown_outcome(tmp_path, monkeypatch, ch
         ci.publish(tmp_path, [], b"unsigned", 9)
     assert upload.call_count == int(change == "readback")
     assert "clobber" not in str(upload.call_args_list)
+
+
+def test_recheck_only_carries_forward_an_exact_pre_transfer_pin(monkeypatch):
+    item = {
+        "url": "https://github.com/dbnz-io/opencdr/releases/download/v1.0.0/release.json",
+        "manifest_sha256": SHA,
+    }
+    data = {"sequence": 5, "releases": {"core": [item]}}
+    baseline = json.dumps({"payload": base64.b64encode(json.dumps(data).encode()).decode()})
+    data["sequence"] += 1
+    gh = Mock(return_value=json.dumps(release("v1.0.0", draft=True)))
+    monkeypatch.setattr(ci, "gh", gh)
+    with pytest.raises(SystemExit, match="unpublished"):
+        ci.recheck(json.dumps(data), 5, baseline=baseline)
+    gh.assert_called_once_with("api", "repos/opencdr-io/opencdr/releases/tags/v1.0.0")
+    gh.reset_mock()
+    with pytest.raises(SystemExit, match="Invalid release URL"):
+        ci.recheck(json.dumps(data), 5, baseline=b"")
+    item["manifest_sha256"] = "f" * 64
+    with pytest.raises(SystemExit, match="prior signed release"):
+        ci.recheck(json.dumps(data), 5, baseline=baseline)
+    gh.assert_not_called()
 
 
 def outputs(path):
@@ -321,9 +353,9 @@ def test_cli_wheel_owns_both_commands_and_matches_catalogue_repository():
     assert project["scripts"] == dict.fromkeys(
         ["ocdr", "opencdr-deploy"], "opencdr_deploy.cli:main"
     )
-    assert ci.REPO == catalogue_client.REPO == "dbnz-io/ocdr"
+    assert ci.REPO == catalogue_client.REPO == "opencdr-io/ocdr"
     assert project["urls"]["Repository"] == f"https://github.com/{ci.REPO}"
-    assert ci.LEGACY_REPO == catalogue_client.LEGACY_REPO == "dbnz-io/opencdr-deploy"
+    assert ci.LEGACY_REPO == catalogue_client.LEGACY_REPO == "opencdr-io/opencdr-deploy"
     assert str(catalogue_client.REPO_ID) == ci.REPO_ID == "1436057056"
     expected_api = f"https://api.github.com/repositories/{ci.REPO_ID}/releases"
     assert expected_api == catalogue_client.API
@@ -340,9 +372,13 @@ def test_only_reviewed_ocdr_artifacts_reach_trusted_publisher():
     assert publish["needs"] == "build"
     assert publish["environment"]["name"] == "pypi-ocdr"
     assert publish["permissions"] == {"id-token": "write"}
-    guard = f"github.repository == '{ci.REPO}' && github.repository_id == '1436057056'"
+    guard = (
+        f"github.repository == '{ci.REPO}' && github.repository_owner_id == '{ci.OWNER_ID}' && "
+        f"github.repository_id == '{ci.REPO_ID}'"
+    )
     assert publish["if"] == guard
     review = JOBS["review"]["if"]
+    assert f"github.repository_owner_id == '{ci.OWNER_ID}' &&" in review
     assert f"github.repository_id == '{ci.REPO_ID}' &&" in review
     assert f"github.repository == '{ci.REPO}' || github.repository == '{ci.LEGACY_REPO}'" in review
     assert ci.LEGACY_REPO not in publish["if"]
@@ -362,6 +398,7 @@ def test_release_build_identity_and_license_scope():
         "build"
     ]
     assert job["environment"] == "release-build"
+    assert f"github.repository_owner_id == '{ci.OWNER_ID}' &&" in job["if"]
     assert "github.ref == 'refs/heads/main'" in job["if"]
     assert f"github.repository_id == '{ci.REPO_ID}'" in job["if"]
     assert "SERVERLESS_LICENSE_KEY" not in job["env"]
@@ -387,7 +424,7 @@ def test_release_build_identity_and_license_scope():
         "StringEquals": {
             "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
             "token.actions.githubusercontent.com:sub": [
-                f"repo:dbnz-io@261654217/{name}@{ci.REPO_ID}:environment:release-build"
+                f"repo:opencdr-io@366256653/{name}@{ci.REPO_ID}:environment:release-build"
                 for name in ("opencdr-deploy", "ocdr")
             ],
         }

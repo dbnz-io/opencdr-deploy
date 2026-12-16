@@ -21,8 +21,9 @@ permissions:
 jobs:
   build:
     if: >-
+      github.repository_owner_id == '366256653' &&
       github.repository_id == '1436057056' &&
-      (github.repository == 'dbnz-io/ocdr' || github.repository == 'dbnz-io/opencdr-deploy') &&
+      (github.repository == 'opencdr-io/ocdr' || github.repository == 'opencdr-io/opencdr-deploy') &&
       github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: release-build
@@ -73,7 +74,7 @@ jobs:
         with: {path: installer, persist-credentials: false}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: dbnz-io/${{ inputs.product }}
+          repository: opencdr-io/${{ inputs.product }}
           ref: ${{ inputs.source_tag }}
           path: service
           submodules: recursive
@@ -83,7 +84,7 @@ jobs:
         if: inputs.product == 'opencdr'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: dbnz-io/opencdr-fleet-manager
+          repository: opencdr-io/opencdr-fleet-manager
           ref: d76013b463357f8402947e514c4c4e7bbccf00a1
           path: opencdr-fleet-manager
           persist-credentials: false

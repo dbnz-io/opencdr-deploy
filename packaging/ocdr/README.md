@@ -20,5 +20,5 @@ Python environment to avoid overlapping files. Keep your saved configuration.
 This package includes the `ocdr` and `opencdr-deploy` commands and the
 `opencdr_deploy` Python module.
 
-See the [installation guide](https://github.com/dbnz-io/ocdr/blob/main/docs/manual-installation.md)
+See the [installation guide](https://github.com/opencdr-io/ocdr/blob/main/docs/manual-installation.md)
 for AWS access, installation scopes and artifact verification.

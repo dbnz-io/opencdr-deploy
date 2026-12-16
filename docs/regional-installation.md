@@ -190,7 +190,7 @@ Review its directory, commit and working-tree changes before confirming.
 
 Source builds use the repository build tools, Serverless credentials and
 the selected AWS profile. Core also uses Docker for Linux dependencies.
-The [Core v1.3.1 source](https://github.com/dbnz-io/opencdr/releases/tag/v1.3.1)
+The [Core v1.3.1 source](https://github.com/opencdr-io/opencdr/releases/tag/v1.3.1)
 includes detection activation, the IAM observer and all three detection packages.
 Core v1.3.0 and earlier lack the required guided installation features.
 Resuming a saved plan keeps its original verified package.

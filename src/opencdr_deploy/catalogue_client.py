@@ -20,8 +20,8 @@ from .fleet_api import FleetManagerError, open_request
 from .guided_release_index import PRODUCTS, _local_directory
 from .guided_releases import home_directory
 
-REPO = "dbnz-io/ocdr"
-LEGACY_REPO = "dbnz-io/opencdr-deploy"
+REPO = "opencdr-io/ocdr"
+LEGACY_REPO = "opencdr-io/opencdr-deploy"
 REPO_ID = 1436057056
 TAG = "ocdr-catalogue-v1"
 API = f"https://api.github.com/repositories/{REPO_ID}/releases"

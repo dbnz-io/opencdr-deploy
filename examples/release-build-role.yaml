@@ -19,8 +19,8 @@ Resources:
               StringEquals:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
                 token.actions.githubusercontent.com:sub:
-                  - repo:dbnz-io@261654217/opencdr-deploy@1436057056:environment:release-build
-                  - repo:dbnz-io@261654217/ocdr@1436057056:environment:release-build
+                  - repo:opencdr-io@366256653/opencdr-deploy@1436057056:environment:release-build
+                  - repo:opencdr-io@366256653/ocdr@1436057056:environment:release-build
 Outputs:
   ReleaseBuildRoleArn:
     Description: Store this ARN as OPENCDR_RELEASE_BUILD_ROLE_ARN in the release-build environment.

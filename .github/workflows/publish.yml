@@ -58,7 +58,10 @@ jobs:
 
   publish:
     needs: build
-    if: github.repository == 'dbnz-io/ocdr' && github.repository_id == '1436057056'
+    if: >-
+      github.repository == 'opencdr-io/ocdr' &&
+      github.repository_owner_id == '366256653' &&
+      github.repository_id == '1436057056'
     runs-on: ubuntu-latest
     environment:
       name: pypi-ocdr

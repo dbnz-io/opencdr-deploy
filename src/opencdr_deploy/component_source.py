@@ -154,7 +154,7 @@ def build_tag(part, target, tag, commit):
 
 
 def _build_pinned(part, target, commit, digest, *, tag=None):
-    url = f"https://github.com/dbnz-io/{PRODUCTS[part]}.git"
+    url = f"https://github.com/opencdr-io/{PRODUCTS[part]}.git"
     with TemporaryDirectory(prefix="ocdr-source-") as temporary:
         root = Path(temporary)
         _git(root, "init", "--quiet", "--template=", ".")

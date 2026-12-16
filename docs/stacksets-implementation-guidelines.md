@@ -143,12 +143,12 @@ permissions to the short-lived member profiles in the customer's IAM IaC.
    `release plan`. Review and execute the exact change set. Verify the Fleet
    stack and its reported deployment identity after completion.
 3. Record the exact AWS role ARNs exported by the Fleet stack. Use the
-   [Fleet IAM onboarding contract](https://github.com/dbnz-io/opencdr-fleet-manager/blob/main/docs/iam-and-rollouts.md)
+   [Fleet IAM onboarding contract](https://github.com/opencdr-io/opencdr-fleet-manager/blob/main/docs/iam-and-rollouts.md)
    to choose the principals for the reviewed Core plan and the intended access
    level. For StackSets, supply the approved Core trust principals before first
    deployment, including the approved human administrator path for backfill.
 4. Connect the hosted workspace to the verified Fleet deployment using the
-   [Fleet connection bundle](https://github.com/dbnz-io/opencdr-fleet-manager/blob/main/docs/access.md#connect-the-hosted-platform).
+   [Fleet connection bundle](https://github.com/opencdr-io/opencdr-fleet-manager/blob/main/docs/access.md#connect-the-hosted-platform).
    Keep the bundle in the authorized connection workflow. Use the Fleet API and
    CLI for registration if hosted onboarding is unavailable.
 
@@ -200,7 +200,7 @@ successful observation file and record its byte SHA-256 as `OBSERVE_SHA256`.
 1. In the starter, pin the reviewed Deploy wheel and dependencies in
    `deploy-install.lock`. Review and merge `stackset-rollout.json` with the
    release digest, AWS scope, Core IAM trust and storage details above.
-2. Configure [protected rollout environments](https://github.com/dbnz-io/opencdr-gitops-starter/blob/main/docs/stackset-rollout.md)
+2. Configure [protected rollout environments](https://github.com/opencdr-io/opencdr-gitops-starter/blob/main/docs/stackset-rollout.md)
    and their exact OIDC roles. Dispatch **OpenCDR StackSet rollout** on the
    protected default branch with the full commit and manifest byte digest.
    Use plan-only for rehearsal. Rehearse the role and scope checks before
@@ -243,7 +243,7 @@ successful observation file and record its byte SHA-256 as `OBSERVE_SHA256`.
 
 2. Wait at least **16 minutes after the latest stack or Lambda change**. Then run a
    new retained-source backfill using the
-   [Core backfill procedure](https://github.com/dbnz-io/opencdr/blob/main/docs/detection-backfill.md).
+   [Core backfill procedure](https://github.com/opencdr-io/opencdr/blob/main/docs/detection-backfill.md).
    An empty new installation still requires a completed backfill. Save its
    job ID, final revision and findings. Account for missing retained history.
 3. Prepare the fresh-member activation plan. Its AWS checks bind the original
@@ -302,9 +302,9 @@ successful observation file and record its byte SHA-256 as `OBSERVE_SHA256`.
 3. Run `stacksets inventory` and publish its sanitized result with the exact
    [Fleet report envelope](stackset-inventory.md#show-the-report-in-fleet-manager)
    and authorized publisher. The CLI publisher uses the report instructions in
-   [Fleet access](https://github.com/dbnz-io/opencdr-fleet-manager/blob/main/docs/access.md#connect-stackset-deployment-reporting).
+   [Fleet access](https://github.com/opencdr-io/opencdr-fleet-manager/blob/main/docs/access.md#connect-stackset-deployment-reporting).
    GitHub can collect and publish the same evidence through the
-   [protected evidence workflow](https://github.com/dbnz-io/opencdr-gitops-starter/blob/main/docs/stackset-evidence.md).
+   [protected evidence workflow](https://github.com/opencdr-io/opencdr-gitops-starter/blob/main/docs/stackset-evidence.md).
 
    ```sh
    stackset_scoped inventory --profile "$STACKSET_INVENTORY_PROFILE" > stackset-report.json

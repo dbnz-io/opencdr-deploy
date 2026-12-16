@@ -37,9 +37,9 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/dbnz-io/ocdr"
-Repository = "https://github.com/dbnz-io/ocdr"
-Issues = "https://github.com/dbnz-io/ocdr/issues"
+Homepage = "https://github.com/opencdr-io/ocdr"
+Repository = "https://github.com/opencdr-io/ocdr"
+Issues = "https://github.com/opencdr-io/ocdr/issues"
 
 [project.scripts]
 opencdr-deploy = "opencdr_deploy.cli:main"

@@ -39,9 +39,15 @@ from .fleet_recovery import (
     retained_tables,
     verify_recovery_template,
 )
-from .sources import SourceError, install_core_source, validate_repository_url, validate_version
+from .sources import (
+    DEFAULT_FLEET_REPOSITORY,
+    SourceError,
+    install_core_source,
+    validate_repository_url,
+    validate_version,
+)
 
-REPOSITORY = "https://github.com/dbnz-io/opencdr-fleet-manager.git"
+REPOSITORY = DEFAULT_FLEET_REPOSITORY
 DEFAULT_VERSION = "v0.2.0"
 SOURCE_ROOT = Path(
     os.environ.get("OPENCDR_FLEET_SOURCE_ROOT", "~/.local/share/opencdr-deploy/fleet-manager")
@@ -131,7 +137,7 @@ def configure_parser(commands) -> None:
         parser.add_argument(
             "--version", dest="fleet_version", help="Fleet Manager tag, e.g. v0.1.0"
         )
-        parser.add_argument("--repository-url", help="source repository; default is dbnz-io's repo")
+        parser.add_argument("--repository-url", help="source repository (default owner opencdr-io)")
         parser.add_argument("--source-root", type=Path)
         parser.add_argument("--python", help="Python 3.12+ executable for build tools")
         parser.add_argument("--security-profile", choices=["standard", "hardened"])
@@ -382,15 +388,18 @@ def _source(config, runner, dry_run=False):
     url = config.get("repository_url", REPOSITORY)
     root = Path(config.get("source_root", SOURCE_ROOT))
     validate_version(version)
-    validate_repository_url(url)
+    url = validate_repository_url(url)
     expected = root.expanduser().resolve() / config["name"] / version
     metadata = expected.parent / f"{version}.source.json"
     if metadata.is_file():
         try:
             old = json.loads(metadata.read_text())
-        except (OSError, ValueError) as error:
+            if not isinstance(old, dict) or not isinstance(old.get("repository_url"), str):
+                raise ValueError
+            origin = validate_repository_url(old["repository_url"])
+        except (OSError, ValueError, SourceError) as error:
             raise FleetManagerError("Managed fleet source metadata is unreadable") from error
-        if old.get("repository_url") != url:
+        if origin != url:
             raise FleetManagerError(
                 "Managed checkout belongs to another repository; use a new source root"
             )

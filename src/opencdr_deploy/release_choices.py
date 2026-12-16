@@ -26,7 +26,7 @@ def _versions(tags):
 
 def published(part):
     """Names are informative only. Never follow a URL or use a commit from the response."""
-    repository = "dbnz-io/" + PRODUCTS[part]
+    repository = "opencdr-io/" + PRODUCTS[part]
     request = Request(
         f"https://api.github.com/repos/{repository}/releases?per_page=100",
         headers={"Accept": "application/vnd.github+json", "User-Agent": "ocdr"},
@@ -114,7 +114,7 @@ def pick(part, component, options):
             ui.print_wrapped(f"{latest} · {warning}", color="33")
         ui.print_wrapped(
             "Choosing a supported version downloads the verified source from "
-            f"dbnz-io/{PRODUCTS[part]} and builds it with Serverless. "
+            f"opencdr-io/{PRODUCTS[part]} and builds it with Serverless. "
             "The build runs code and may read the selected AWS account."
         )
         menu[latest] = f"{label} · {latest}"

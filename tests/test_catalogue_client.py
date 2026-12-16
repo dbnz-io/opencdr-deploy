@@ -143,6 +143,26 @@ def test_initial_pair_and_independent_upgrades_without_cli_edits(github, pair, c
     assert github.cache.stat().st_mode & 0o777 == 0o600
 
 
+def test_signed_pre_transfer_pins_stay_intact_and_download_only_from_new_owner(
+    github, pair, component
+):
+    github.advance(pair)
+    previous = json.loads(signed.unpack(github.raw)[0])
+    for entries in previous["releases"].values():
+        entries[0]["url"] = entries[0]["url"].replace("/opencdr-io/", "/dbnz-io/")
+    github.publish(signed.serialize(previous))
+    assert official.sync_official()["versions"] == {"core": "1.4.0", "fleet": "0.3.0"}
+    assert github.cache.read_bytes() == github.raw
+    github.advance({"core": component("core", "1.10.0")}, NOW + 1)
+    assert official.sync_official()["versions"] == {"core": "1.10.0", "fleet": "0.3.0"}
+    current = signed.verify(github.cache.read_bytes(), signed.TRUST)
+    assert current["releases"]["core"][1:] == previous["releases"]["core"]
+    assert current["releases"]["fleet"] == previous["releases"]["fleet"]
+    assert current["releases"]["core"][0]["url"].startswith("https://github.com/opencdr-io/")
+    assert len(github.requests) == 9
+    assert all(url.startswith("https://github.com/opencdr-io/") for url in github.requests)
+
+
 def test_signed_wizard_defaults_and_saved_install_remains_pinned(
     github, pair, component, tmp_path, monkeypatch, capsys
 ):
@@ -366,9 +386,11 @@ def test_catalogue_uses_fixed_id_and_approved_download_host(monkeypatch, slug):
     "bad",
     [
         "https://api.github.com/repos/other/ocdr/releases/123",
-        "https://api.github.com/repos/dbnz-io/ocdr/releases/999",
-        "https://example.org/repos/dbnz-io/ocdr/releases/123",
-        "https://api.github.com/repos/dbnz-io/opencdr-deploy/releases/123?x=1",
+        "https://api.github.com/repos/dbnz-io/ocdr/releases/123",
+        "https://api.github.com/repos/dbnz-io/opencdr-deploy/releases/123",
+        "https://api.github.com/repos/opencdr-io/ocdr/releases/999",
+        "https://example.org/repos/opencdr-io/ocdr/releases/123",
+        "https://api.github.com/repos/opencdr-io/opencdr-deploy/releases/123?x=1",
         None,
     ],
 )

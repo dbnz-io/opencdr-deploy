@@ -19,7 +19,7 @@ def test_core_integration_checkout_is_pinned_and_separate():
     fleet = sources["opencdr-fleet-manager"]
     assert fleet["if"] == "inputs.product == 'opencdr'"
     assert fleet["uses"] == sources["service"]["uses"] == sources["installer"]["uses"]
-    assert fleet["with"]["repository"] == "dbnz-io/opencdr-fleet-manager"
+    assert fleet["with"]["repository"] == "opencdr-io/opencdr-fleet-manager"
     assert fleet["with"]["ref"] == FLEET_REF
     assert fleet["with"]["persist-credentials"] is False
     assert sources["service"]["with"]["ref"] == "${{ inputs.source_tag }}"

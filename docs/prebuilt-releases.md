@@ -108,10 +108,12 @@ Choose a dedicated AWS packaging account with an existing GitHub OIDC provider
 for `token.actions.githubusercontent.com` and audience `sts.amazonaws.com`.
 Review [the build role](../examples/release-build-role.yaml) with its administrator.
 The template uses the [GitHub immutable OIDC subject](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws)
-for repository 1436057056 in owner 261654217. Only the two names for the
+for repository 1436057056 in owner 366256653 (`opencdr-io`). Only the two names for the
 approved rename and the `release-build` environment are listed. Keep that
 environment restricted to `main` with required reviewer approval. Remove the
-old name after cutover. Recheck the subject before any organization transfer.
+old name after cutover. Before using a role created before the transfer, review
+and update its trust policy against this template. Verify the actual subject
+before issuing credentials. Changing this file does not update a deployed role.
 
 Use CloudFormation to review this template in the chosen build account and
 set the environment variable above to the resulting `ReleaseBuildRoleArn`.
@@ -130,6 +132,13 @@ Routine component releases require no CLI edits, rebuild or PyPI upload.
 A different signer, deployment format or installer contract needs a coordinated
 installer update. New releases never upgrade installed AWS stacks automatically.
 
+When migrating, keep previously signed catalogue entries intact. Historical
+component addresses remain valid in signed records. The installer retrieves
+their assets from `opencdr-io` and checks the original manifest and file
+digests. Signing a renewal carries forward an old address only when the
+entire active pin matches the previous signed entry. New releases must use
+the current owner.
+
 #### Prepare a component
 
 1. Run **Build deployment candidate** on Deploy main with the immutable service
@@ -139,8 +148,8 @@ installer update. New releases never upgrade installed AWS stacks automatically.
    Core detection packages, activation and Fleet registration as applicable.
    Keep the build's `MANIFEST.sha256` and approval evidence.
 3. Attach the exact `release.json`, `template.json` and `runtime.zip` to that
-   stable public GitHub release in `dbnz-io/opencdr` or
-   `dbnz-io/opencdr-fleet-manager`. Keep all three files accessible without
+   stable public GitHub release in `opencdr-io/opencdr` or
+   `opencdr-io/opencdr-fleet-manager`. Keep all three files accessible without
    a GitHub login. A source tag or SBOM alone is insufficient. Corrections
    require a new version. Never overwrite previously signed assets.
 
@@ -159,7 +168,7 @@ installer update. New releases never upgrade installed AWS stacks automatically.
    put the key in workflow inputs, repository files or build artifacts.
 3. With the workflow changes on main, create one public, non-draft **prerelease**
    tagged `ocdr-catalogue-v1` on repository 1436057056. Both
-   `dbnz-io/opencdr-deploy` and `dbnz-io/ocdr` work during the rename.
+   `opencdr-io/opencdr-deploy` and `opencdr-io/ocdr` work during the rename.
    Keep the original release and asset sequence after renaming. Leave its assets
    empty for bootstrap. It must allow appending new assets. Reserve this
    prerelease for catalogue entries. It is excluded from PyPI publication.

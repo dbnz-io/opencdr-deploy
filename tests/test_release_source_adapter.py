@@ -97,7 +97,7 @@ def test_stable_build_fetches_only_exact_ref_and_passes_stable_version(
                 "--depth=1",
                 "--no-tags",
                 "--no-recurse-submodules",
-                f"https://github.com/dbnz-io/{project}.git",
+                f"https://github.com/opencdr-io/{project}.git",
                 f"refs/tags/{tag}",
             ),
         ),

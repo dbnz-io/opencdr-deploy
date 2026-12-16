@@ -126,7 +126,7 @@ def test_initial_cli_emits_exact_canonical_bytes(pair, capsysbinary):
         _, tag, pin = pair[part]
         assert doc["releases"][part] == [
             {
-                "url": f"https://github.com/dbnz-io/{product}/releases/download/{tag}/release.json",
+                "url": f"https://github.com/opencdr-io/{product}/releases/download/{tag}/release.json",
                 "manifest_sha256": pin,
             }
         ]
