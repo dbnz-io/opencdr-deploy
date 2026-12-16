@@ -81,7 +81,15 @@ def github(monkeypatch, tmp_path, signing):
         if remote.fault:
             raise remote.fault
         if req.full_url == f"{client.API}/tags/ocdr-catalogue-v1":
-            return response(dict(id=42, tag_name=client.TAG, prerelease=True, draft=False))
+            return response(
+                dict(
+                    id=42,
+                    tag_name=client.TAG,
+                    prerelease=True,
+                    draft=False,
+                    url=f"https://api.github.com/repos/{client.REPO}/releases/42",
+                )
+            )
         assert req.full_url == f"{client.API}/42/assets?per_page=100&page=1"
         return response(
             [
@@ -133,6 +141,26 @@ def test_initial_pair_and_independent_upgrades_without_cli_edits(github, pair, c
     assert latest["sequence"] == 3 and len(github.requests) == 12
     assert github.cache.read_bytes() == github.raw
     assert github.cache.stat().st_mode & 0o777 == 0o600
+
+
+def test_signed_pre_transfer_pins_stay_intact_and_download_only_from_new_owner(
+    github, pair, component
+):
+    github.advance(pair)
+    previous = json.loads(signed.unpack(github.raw)[0])
+    for entries in previous["releases"].values():
+        entries[0]["url"] = entries[0]["url"].replace("/opencdr-io/", "/dbnz-io/")
+    github.publish(signed.serialize(previous))
+    assert official.sync_official()["versions"] == {"core": "1.4.0", "fleet": "0.3.0"}
+    assert github.cache.read_bytes() == github.raw
+    github.advance({"core": component("core", "1.10.0")}, NOW + 1)
+    assert official.sync_official()["versions"] == {"core": "1.10.0", "fleet": "0.3.0"}
+    current = signed.verify(github.cache.read_bytes(), signed.TRUST)
+    assert current["releases"]["core"][1:] == previous["releases"]["core"]
+    assert current["releases"]["fleet"] == previous["releases"]["fleet"]
+    assert current["releases"]["core"][0]["url"].startswith("https://github.com/opencdr-io/")
+    assert len(github.requests) == 9
+    assert all(url.startswith("https://github.com/opencdr-io/") for url in github.requests)
 
 
 def test_signed_wizard_defaults_and_saved_install_remains_pinned(
@@ -268,7 +296,12 @@ def test_signed_download_rejects_changed_runtime_and_rechecks_cache(github, pair
 
 def test_github_pagination_and_unknown_assets(monkeypatch):
     rows = [dict(name=f"catalogue-{n:020d}.json", state="uploaded") for n in range(1, 102)]
-    pages = [dict(id=10, draft=False, prerelease=True, tag_name=client.TAG), rows[:100], rows[100:]]
+    url = f"https://api.github.com/repos/{client.REPO}/releases/10"
+    pages = [
+        dict(id=10, draft=False, prerelease=True, tag_name=client.TAG, url=url),
+        rows[:100],
+        rows[100:],
+    ]
     calls = []
 
     def request(req, timeout):
@@ -276,7 +309,7 @@ def test_github_pagination_and_unknown_assets(monkeypatch):
         return response(pages[len(calls) - 1])
 
     monkeypatch.setattr(client, "open_request", request)
-    assert client._head(time.monotonic() + 5) == 101
+    assert client._head(time.monotonic() + 5) == (101, client.REPO)
     assert calls[-1].endswith("/10/assets?per_page=100&page=2")
     for invalid in (
         rows[0],
@@ -323,3 +356,49 @@ def test_expiry_while_picking_release_blocks_download(github, pair, monkeypatch)
     with pytest.raises(EOFError):
         wizard.release("core", TARGET)
     assert not github.requests
+
+
+@pytest.mark.parametrize("slug", [client.LEGACY_REPO, client.REPO])
+def test_catalogue_uses_fixed_id_and_approved_download_host(monkeypatch, slug):
+    def get(url, deadline, *, asset=False):
+        if url == f"{client.API}/tags/{client.TAG}":
+            return json.dumps(
+                dict(
+                    id=123,
+                    tag_name=client.TAG,
+                    prerelease=True,
+                    draft=False,
+                    url=f"https://api.github.com/repos/{slug}/releases/123",
+                )
+            ).encode()
+        if url == f"{client.API}/123/assets?per_page=100&page=1":
+            return json.dumps([dict(name=f"catalogue-{2:020d}.json", state="uploaded")]).encode()
+        assert asset
+        prefix = f"https://github.com/{slug}/releases/download/{client.TAG}/"
+        assert url == f"{prefix}catalogue-{2:020d}.json"
+        return b"payload"
+
+    monkeypatch.setattr(client, "_fetch", get)
+    assert client._download() == (2, b"payload")
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "https://api.github.com/repos/other/ocdr/releases/123",
+        "https://api.github.com/repos/dbnz-io/ocdr/releases/123",
+        "https://api.github.com/repos/dbnz-io/opencdr-deploy/releases/123",
+        "https://api.github.com/repos/opencdr-io/ocdr/releases/999",
+        "https://example.org/repos/opencdr-io/ocdr/releases/123",
+        "https://api.github.com/repos/opencdr-io/opencdr-deploy/releases/123?x=1",
+        None,
+    ],
+)
+def test_catalogue_rejects_unexpected_repository_metadata(monkeypatch, bad):
+    def bad_response(url, deadline):
+        assert url == f"{client.API}/tags/{client.TAG}"
+        return json.dumps(dict(id=123, tag_name=client.TAG, prerelease=True, draft=False, url=bad))
+
+    monkeypatch.setattr(client, "_fetch", bad_response)
+    with pytest.raises(FleetManagerError, match="Cannot identify"):
+        client._download()

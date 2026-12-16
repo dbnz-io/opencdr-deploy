@@ -472,7 +472,7 @@ def _download_build(part, target, component):
     from . import component_source
 
     commit = component_source.source_pin(part)
-    print_wrapped(f"{component} · github.com/dbnz-io/{guide.PRODUCTS[part]} · {commit}")
+    print_wrapped(f"{component} · github.com/opencdr-io/{guide.PRODUCTS[part]} · {commit}")
     print_wrapped(
         "The installer can fetch and verify this exact source revision, then build it "
         "using Git, Node.js, npm, Python 3.12+ and Serverless. The build runs code and "

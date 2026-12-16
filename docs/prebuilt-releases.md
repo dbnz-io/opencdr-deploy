@@ -118,8 +118,8 @@ installer update. New releases never upgrade installed AWS stacks automatically.
    Core detection packages, activation and Fleet registration as applicable.
    Keep the build's `MANIFEST.sha256` and approval evidence.
 3. Attach the exact `release.json`, `template.json` and `runtime.zip` to that
-   stable public GitHub release in `dbnz-io/opencdr` or
-   `dbnz-io/opencdr-fleet-manager`. Keep all three files accessible without
+   stable public GitHub release in `opencdr-io/opencdr` or
+   `opencdr-io/opencdr-fleet-manager`. Keep all three files accessible without
    a GitHub login. A source tag or SBOM alone is insufficient. Corrections
    require a new version. Never overwrite previously signed assets.
 
@@ -137,7 +137,7 @@ installer update. New releases never upgrade installed AWS stacks automatically.
    runner requires a key usable without an interactive passphrase. Do not
    put the key in workflow inputs, repository files or build artifacts.
 3. With the workflow changes on main, create one public, non-draft **prerelease**
-   on `dbnz-io/opencdr-deploy` tagged `ocdr-catalogue-v1`. Leave its assets
+   on `opencdr-io/ocdr` tagged `ocdr-catalogue-v1`. Leave its assets
    empty for bootstrap. It must allow appending new assets. Reserve this
    prerelease for catalogue entries. It is excluded from PyPI publication.
 4. Prepare both components. Run **Review and publish signed release catalogue**

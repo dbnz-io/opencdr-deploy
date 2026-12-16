@@ -11,7 +11,10 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-REPO = "dbnz-io/opencdr-deploy"
+REPO = "opencdr-io/ocdr"
+LEGACY_REPO = "opencdr-io/opencdr-deploy"
+OWNER_ID = "366256653"
+REPO_ID = "1436057056"
 TAG = "ocdr-catalogue-v1"
 TRUST = Path("src/opencdr_deploy/data/official-allowed-signers")
 PRODUCTS = {"core": "opencdr", "fleet": "opencdr-fleet-manager"}
@@ -24,6 +27,17 @@ FILES = {"release.json", "template.json", "runtime.zip"}
 def require(condition, message):
     if not condition:
         raise SystemExit(message)
+
+
+def repository():
+    name = os.environ.get("GITHUB_REPOSITORY")
+    require(
+        name in {REPO, LEGACY_REPO}
+        and os.environ.get("GITHUB_REPOSITORY_OWNER_ID") == OWNER_ID
+        and os.environ.get("GITHUB_REPOSITORY_ID") == REPO_ID,
+        "Run catalogue publication in the original ocdr repository.",
+    )
+    return name
 
 
 def gh(*args):
@@ -40,7 +54,7 @@ def pages(path):
 
 
 def head():
-    path = f"repos/{REPO}/releases"
+    path = f"repos/{repository()}/releases"
     release = json.loads(gh("api", f"{path}/tags/{TAG}"))
     rid = release["id"]
     require(
@@ -75,7 +89,7 @@ def version(tag):
 def latest(product):
     """Discover candidates only. Fetch and verify all three files before review."""
     choices = {}
-    for release in pages(f"repos/dbnz-io/{product}/releases"):
+    for release in pages(f"repos/opencdr-io/{product}/releases"):
         tag = release["tag_name"]
         if release["draft"] is not False or release["prerelease"] is not False:
             continue
@@ -95,20 +109,26 @@ def latest(product):
     return tag, digest[7:]
 
 
-def recheck(payload, sequence):
+def recheck(payload, sequence, *, baseline):
     """Check both approved manifest pins again before signing or appending."""
     data = json.loads(payload)
     require(data["sequence"] == sequence + 1, "Candidate sequence changed.")
     for part, product in PRODUCTS.items():
         top = data["releases"][part][0]
         tag = top["url"].split("/")[-2]
-        require(
-            VERSION.fullmatch(tag)
-            and top["url"]
-            == (f"https://github.com/dbnz-io/{product}/releases/download/{tag}/release.json"),
-            "Invalid release URL.",
-        )
-        path = f"repos/dbnz-io/{product}/releases"
+        path = f"{product}/releases/download/{tag}/release.json"
+        if top["url"] == f"https://github.com/dbnz-io/{path}" and baseline:
+            # Review verifies this envelope. The isolated signing step checks
+            # its exact hash against BASELINE before reusing any historical pin.
+            previous = json.loads(base64.b64decode(json.loads(baseline)["payload"], validate=True))
+            require(
+                previous["sequence"] == sequence and previous["releases"][part][0] == top,
+                "Legacy URL must match the prior signed release.",
+            )
+        else:
+            require(top["url"] == f"https://github.com/opencdr-io/{path}", "Invalid release URL.")
+        require(VERSION.fullmatch(tag), "Invalid release URL.")
+        path = f"repos/opencdr-io/{product}/releases"
         release = json.loads(gh("api", f"{path}/tags/{tag}"))
         assets = {a["name"]: a for a in release["assets"] if a["state"] == "uploaded"}
         require(
@@ -214,13 +234,13 @@ def prepare(work, raw, sequence, issued):
         args.append("--renew")
     for part, (tag, pin) in updates.items():
         entry = {
-            "url": f"https://github.com/dbnz-io/{PRODUCTS[part]}/releases/download/{tag}/release.json",
+            "url": f"https://github.com/opencdr-io/{PRODUCTS[part]}/releases/download/{tag}/release.json",
             "manifest_sha256": pin,
         }
         directory, _, _ = official_releases.fetch_component(part, entry, root=work)
         args.extend([f"--{part}", directory, tag, pin])
     payload = build(*args)
-    recheck(payload, sequence)
+    recheck(payload, sequence, baseline=raw)
     return args, payload
 
 
@@ -255,7 +275,7 @@ def publish(work, args, payload, sequence):
     build(*args, "--verify", envelope)
     unchanged(head()[0])
     # Unique next sequence, no overwrite. A racing writer gets a duplicate-name error.
-    gh("release", "upload", TAG, str(envelope), "--repo", REPO)
+    gh("release", "upload", TAG, str(envelope), "--repo", repository())
     _, current, uploaded = head()
     require(
         current == sequence and uploaded == envelope.read_bytes(),
@@ -275,7 +295,7 @@ def main(action):
         unchanged(baseline)
         approved = base64.b64decode(os.environ["PAYLOAD"], validate=True)
         if action == "check":
-            recheck(approved, sequence)
+            recheck(approved, sequence, baseline=raw)
             (temp / "catalogue-payload").write_bytes(approved)
             return
     if scheduled and action == "plan" and not raw:

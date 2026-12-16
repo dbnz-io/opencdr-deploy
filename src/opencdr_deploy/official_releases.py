@@ -21,7 +21,9 @@ from .guided_release_index import CONTRACT, PRODUCTS, SCHEMA, _entries, _local_d
 from .guided_releases import home_directory
 
 CATALOG = Path(__file__).with_name("data") / "official-release-set.json"
-RELEASES = "https://github.com/dbnz-io"
+RELEASES = "https://github.com/opencdr-io"
+# Historical signed catalogues retain the original URL and digest byte for byte.
+_LEGACY_RELEASES = "https://github.com/dbnz-io"
 ASSET_HOST = "release-assets.githubusercontent.com"
 TAG = r"v(\d+\.\d+\.\d+(?:-[A-Za-z0-9][A-Za-z0-9.-]*)?)"
 UNAVAILABLE = (
@@ -31,11 +33,12 @@ UNAVAILABLE = (
 
 
 def _version(part, url):
-    prefix = re.escape(f"{RELEASES}/{PRODUCTS[part]}/releases/download/")
-    match = re.fullmatch(prefix + TAG + r"/release\.json", url)
-    if match is None:
-        raise FleetManagerError("Official component URLs must name exact OpenCDR GitHub tags")
-    return match.group(1)
+    for origin in (RELEASES, _LEGACY_RELEASES):
+        prefix = re.escape(f"{origin}/{PRODUCTS[part]}/releases/download/")
+        match = re.fullmatch(prefix + TAG + r"/release\.json", url)
+        if match:
+            return match.group(1)
+    raise FleetManagerError("Official component URLs must name exact OpenCDR GitHub tags")
 
 
 def catalogue():
@@ -110,8 +113,10 @@ def fetch_component(part, entry, root=None, *, signed=False):
         from .catalogue_publish import verify_component
 
         verify = verify_component
-    url, pin = entry["url"], entry["manifest_sha256"]
-    version = _version(part, url)
+    pin = entry["manifest_sha256"]
+    version = _version(part, entry["url"])
+    # Download exclusively from the current owner, including for a pre-transfer pin.
+    url = f"{RELEASES}/{PRODUCTS[part]}/releases/download/v{version}/release.json"
     root = root or home_directory()
     cache = root / "official-releases"
     destination = cache / f"{part}-{pin}"

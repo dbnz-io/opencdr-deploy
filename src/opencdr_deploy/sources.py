@@ -14,7 +14,13 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-DEFAULT_CORE_REPOSITORY = "https://github.com/dbnz-io/opencdr.git"
+DEFAULT_CORE_REPOSITORY = "https://github.com/opencdr-io/opencdr.git"
+DEFAULT_FLEET_REPOSITORY = "https://github.com/opencdr-io/opencdr-fleet-manager.git"
+# Older saved installations use these exact defaults. Never redirect a custom remote.
+_MOVED_REPOSITORIES = {
+    "https://github.com/dbnz-io/opencdr.git": DEFAULT_CORE_REPOSITORY,
+    "https://github.com/dbnz-io/opencdr-fleet-manager.git": DEFAULT_FLEET_REPOSITORY,
+}
 DEFAULT_SOURCE_ROOT = Path(
     os.environ.get("OPENCDR_CORE_ROOT", "~/.local/share/opencdr-deploy/core")
 ).expanduser()
@@ -44,7 +50,7 @@ def validate_repository_url(url: str) -> str:
         raise SourceError("Core repository URLs must not embed credentials")
     if parsed.scheme != "file" and not parsed.hostname:
         raise SourceError("Core repository URL is missing a host")
-    return url
+    return _MOVED_REPOSITORIES.get(url, url)
 
 
 def source_path(root: Path, name: str, version: str) -> Path:
@@ -63,6 +69,30 @@ def _verify_checkout(path: Path, version: str, runner: Runner) -> str:
     return runner(["git", "rev-parse", "HEAD"], cwd=path, capture=True).stdout.strip()
 
 
+def _transferred_commit(metadata_path: Path, url: str, version: str) -> str | None:
+    """Bind a pre-transfer checkout or restore to the exact commit in its original receipt."""
+    if url not in _MOVED_REPOSITORIES.values() or not metadata_path.is_file():
+        return None
+    try:
+        receipt = json.loads(metadata_path.read_text())
+        if not isinstance(receipt, dict) or not isinstance(receipt.get("repository_url"), str):
+            raise ValueError
+        original = receipt["repository_url"]
+        if original not in _MOVED_REPOSITORIES:
+            return None
+        commit = receipt.get("commit")
+        if (
+            _MOVED_REPOSITORIES[original] != url
+            or receipt.get("version") != version
+            or not isinstance(commit, str)
+            or not re.fullmatch(r"[0-9a-f]{40}", commit)
+        ):
+            raise ValueError
+        return commit
+    except (OSError, ValueError) as error:
+        raise SourceError("Cannot verify the original managed source receipt") from error
+
+
 def install_core_source(
     *,
     name: str,
@@ -76,9 +106,16 @@ def install_core_source(
     repository_url = validate_repository_url(repository_url)
     destination = source_path(root, name, version)
     metadata_path = destination.parent / f"{version}.source.json"
+    original = _transferred_commit(metadata_path, repository_url, version)
+
+    def checked_commit(path: Path) -> str:
+        commit = _verify_checkout(path, version, runner)
+        if original and commit != original:
+            raise SourceError("Managed source commit differs from its saved receipt")
+        return commit
 
     if destination.exists():
-        commit = _verify_checkout(destination, version, runner)
+        commit = checked_commit(destination)
         return destination, {
             "type": "managed",
             "repository_url": repository_url,
@@ -129,7 +166,7 @@ def install_core_source(
             ],
             cwd=destination.parent,
         )
-        commit = _verify_checkout(temporary, version, runner)
+        commit = checked_commit(temporary)
         temporary.replace(destination)
     except Exception:
         if temporary.exists():
@@ -143,8 +180,9 @@ def install_core_source(
         "commit": commit,
         "installed_at": datetime.now(UTC).isoformat(),
     }
-    metadata_path.write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
-    os.chmod(metadata_path, 0o600)
+    if not original:
+        metadata_path.write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
+        os.chmod(metadata_path, 0o600)
     return destination, metadata
 
 

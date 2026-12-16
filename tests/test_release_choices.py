@@ -20,7 +20,7 @@ def row(tag, **changes):
             tag_name=tag,
             draft=False,
             prerelease=False,
-            html_url=f"https://github.com/dbnz-io/opencdr/releases/tag/{tag}",
+            html_url=f"https://github.com/opencdr-io/opencdr/releases/tag/{tag}",
         )
         | changes
     )
@@ -29,7 +29,8 @@ def row(tag, **changes):
 def serve(monkeypatch, payload, status=200):
     def fetch(request, timeout):
         assert (
-            request.full_url == "https://api.github.com/repos/dbnz-io/opencdr/releases?per_page=100"
+            request.full_url
+            == "https://api.github.com/repos/opencdr-io/opencdr/releases?per_page=100"
         )
         assert timeout <= 5
         stream = io.BytesIO(payload)

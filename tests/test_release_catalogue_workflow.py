@@ -30,6 +30,39 @@ MONDAY = 1_735_516_800  # 2024-12-30
 SHA = "a" * 64
 
 
+@pytest.fixture(autouse=True)
+def catalogue_repo(monkeypatch):
+    monkeypatch.setenv("GITHUB_REPOSITORY", ci.REPO)
+    monkeypatch.setenv("GITHUB_REPOSITORY_ID", ci.REPO_ID)
+    monkeypatch.setenv("GITHUB_REPOSITORY_OWNER_ID", ci.OWNER_ID)
+
+
+def test_catalogue_rejects_wrong_owner_id(monkeypatch):
+    assert ci.OWNER_ID == "366256653"
+    monkeypatch.setenv("GITHUB_REPOSITORY_OWNER_ID", "261654217")
+    with pytest.raises(SystemExit, match="original ocdr"):
+        ci.repository()
+
+
+@pytest.mark.parametrize(
+    "slug,rid",
+    [
+        (ci.REPO, "1"),
+        (ci.LEGACY_REPO, "1"),
+        ("other/ocdr", ci.REPO_ID),
+        ("dbnz-io/ocdr", ci.REPO_ID),
+        ("dbnz-io/opencdr-deploy", ci.REPO_ID),
+        ("opencdr-io/ocdr-fork", ci.REPO_ID),
+    ],
+)
+def test_catalogue_rejects_unexpected_repository_before_access(monkeypatch, slug, rid):
+    monkeypatch.setenv("GITHUB_REPOSITORY", slug)
+    monkeypatch.setenv("GITHUB_REPOSITORY_ID", rid)
+    monkeypatch.setattr(ci, "gh", lambda *a: pytest.fail("unexpected GitHub call"))
+    with pytest.raises(SystemExit, match="original ocdr"):
+        ci.head()
+
+
 def test_only_reviewed_main_can_sign_or_publish():
     assert "refs/heads/main" in JOBS["review"]["if"]
     assert "vars.OCDR_CATALOGUE_AUTOMATION == 'true'" in JOBS["review"]["if"]
@@ -128,14 +161,14 @@ def test_no_overwrite_on_stale_head_or_unknown_outcome(tmp_path, monkeypatch, ch
         entries = {
             name: [
                 dict(
-                    url=f"https://github.com/dbnz-io/{product}/releases/download/v1.0.0/release.json",
+                    url=f"https://github.com/opencdr-io/{product}/releases/download/v1.0.0/release.json",
                     manifest_sha256=SHA,
                 )
             ]
             for name, product in ci.PRODUCTS.items()
         }
         with pytest.raises(SystemExit, match="unpublished"):
-            ci.recheck(json.dumps(dict(sequence=9, releases=entries)), 8)
+            ci.recheck(json.dumps(dict(sequence=9, releases=entries)), 8, baseline=b"")
         assert all(call.args[0] == "api" for call in upload.call_args_list)
         return
     monkeypatch.setattr(
@@ -148,11 +181,37 @@ def test_no_overwrite_on_stale_head_or_unknown_outcome(tmp_path, monkeypatch, ch
     assert "clobber" not in str(upload.call_args_list)
 
 
+def test_recheck_only_carries_forward_an_exact_pre_transfer_pin(monkeypatch):
+    item = {
+        "url": "https://github.com/dbnz-io/opencdr/releases/download/v1.0.0/release.json",
+        "manifest_sha256": SHA,
+    }
+    data = {"sequence": 5, "releases": {"core": [item]}}
+    baseline = json.dumps({"payload": base64.b64encode(json.dumps(data).encode()).decode()})
+    data["sequence"] += 1
+    gh = Mock(return_value=json.dumps(release("v1.0.0", draft=True)))
+    monkeypatch.setattr(ci, "gh", gh)
+    with pytest.raises(SystemExit, match="unpublished"):
+        ci.recheck(json.dumps(data), 5, baseline=baseline)
+    gh.assert_called_once_with("api", "repos/opencdr-io/opencdr/releases/tags/v1.0.0")
+    gh.reset_mock()
+    with pytest.raises(SystemExit, match="Invalid release URL"):
+        ci.recheck(json.dumps(data), 5, baseline=b"")
+    item["manifest_sha256"] = "f" * 64
+    with pytest.raises(SystemExit, match="prior signed release"):
+        ci.recheck(json.dumps(data), 5, baseline=baseline)
+    gh.assert_not_called()
+
+
 def outputs(path):
     return dict(line.split("=", 1) for line in path.read_text().splitlines())
 
 
-def test_end_to_end_approval_uses_exact_payload_and_ssh_identity(tmp_path, monkeypatch, request):
+@pytest.mark.parametrize("slug", [ci.LEGACY_REPO, ci.REPO])
+def test_end_to_end_approval_uses_exact_payload_and_ssh_identity(
+    tmp_path, monkeypatch, request, slug
+):
+    monkeypatch.setenv("GITHUB_REPOSITORY", slug)
     approved = request.getfixturevalue("pair")
     # GitHub and provider network are mocked. The builder, signing step and verifier are real.
     monkeypatch.chdir(tmp_path)
@@ -183,7 +242,7 @@ def test_end_to_end_approval_uses_exact_payload_and_ssh_identity(tmp_path, monke
 
     def github(*args):
         if args[0] == "release":
-            assert args[:3] == ("release", "upload", ci.TAG) and args[4:] == ("--repo", ci.REPO)
+            assert args[:3] == ("release", "upload", ci.TAG) and args[4:] == ("--repo", slug)
             assert Path(args[3]).name == "catalogue-00000000000000000001.json"
             published.append(Path(args[3]).read_bytes())
             return b"ok"

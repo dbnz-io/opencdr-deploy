@@ -19,7 +19,7 @@ NAMESPACE = "ocdr-catalogue-v1"
 
 
 def entry(product, tag):
-    url = f"https://github.com/dbnz-io/{product}/releases/download/{tag}/release.json"
+    url = f"https://github.com/opencdr-io/{product}/releases/download/{tag}/release.json"
     return {"url": url, "manifest_sha256": hashlib.sha256(url.encode()).hexdigest()}
 
 
@@ -119,7 +119,7 @@ def test_both_products_and_only_verified_history_shapes(document):
 @pytest.mark.parametrize(
     "change",
     [
-        {"url": "http://github.com/dbnz-io/opencdr/releases/download/v1.10.0/release.json"},
+        {"url": "http://github.com/opencdr-io/opencdr/releases/download/v1.10.0/release.json"},
         {"url": "https://github.com/other/opencdr/releases/download/v1.10.0/release.json"},
         {"url": entry("opencdr", "v1.10.0")["url"] + "?download=1"},
         {"url": entry("opencdr", "v1.10.0")["url"] + "#fragment"},

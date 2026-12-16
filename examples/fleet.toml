@@ -3,7 +3,7 @@ version = 1
 
 [defaults]
 core_version = "v1.3.1"
-core_repository_url = "https://github.com/dbnz-io/opencdr.git"
+core_repository_url = "https://github.com/opencdr-io/opencdr.git"
 region = "us-east-1"
 
 [defaults.features]

@@ -1,9 +1,9 @@
 # OpenCDR Deploy
 
 `ocdr` installs and manages multiple named
-[OpenCDR Core](https://github.com/dbnz-io/opencdr) deployments from one
+[OpenCDR Core](https://github.com/opencdr-io/opencdr) deployments from one
 computer. It also installs and operates optional
-[OpenCDR Fleet Managers](https://github.com/dbnz-io/opencdr-fleet-manager)
+[OpenCDR Fleet Managers](https://github.com/opencdr-io/opencdr-fleet-manager)
 in security accounts. Each installation can use a different Core checkout/version, AWS
 profile or account, region, stage, and feature set.
 
@@ -19,7 +19,7 @@ The tool is an orchestrator, not a second infrastructure engine. OpenCDR Core's
 `serverless.yml` remains the infrastructure source of truth.
 
 **Updating a deployment from the platform?** Start with the
-[SOC operator walkthrough](https://github.com/dbnz-io/opencdr-deploy/blob/main/docs/operator-walkthrough.md). It gives one sequence
+[SOC operator walkthrough](https://github.com/opencdr-io/ocdr/blob/main/docs/operator-walkthrough.md). It gives one sequence
 of commands, expected results and troubleshooting, without requiring a Core clone.
 
 ## Detection rules
@@ -235,7 +235,7 @@ collection options described below; publication and live acceptance remain pendi
 You can run these commands from any directory. **No fleet-manager clone is
 required.** Git, Node/npm, Python 3.12+ and an authenticated AWS profile are needed
 for packaging/deployment. The CLI obtains the versioned service source from
-`https://github.com/dbnz-io/opencdr-fleet-manager.git`, creates isolated build tools,
+`https://github.com/opencdr-io/opencdr-fleet-manager.git`, creates isolated build tools,
 installs hash-locked Python requirements and locked Node dependencies, and invokes
 the service's pinned Serverless Framework. Serverless authentication still follows
 your organization's setup. API-only operations need the AWS profile and saved URL;
@@ -323,7 +323,7 @@ If the response is lost, keep the original registry directory and agent file.
 Retrying with the same Fleet and agent checks the recorded attempt. Switching
 to the guided command cannot safely start a second registration. This protection
 depends on the same local records. It cannot coordinate separate workstations.
-Copy the [agent example](https://github.com/dbnz-io/opencdr-deploy/blob/main/examples/fleet-agent.json) to `agent.json`. Set its actual
+Copy the [agent example](https://github.com/opencdr-io/ocdr/blob/main/examples/fleet-agent.json) to `agent.json`. Set its actual
 AWS account, region, Core stage and API URL. Start with `allow_writes: false`.
 The reviewed file contains no credentials.
 
@@ -342,7 +342,7 @@ accounts and emits the Fleet role ARNs that Core must trust. Apply those princip
 through the reviewed Core deployment, then register without `--core-profile`.
 IAM uses temporary credentials; no Core keys are created or copied. Select
 `write_access: operator`, `responder` or `administrator` explicitly and start with
-`allow_writes: false`. See [IAM and rollouts](https://github.com/dbnz-io/opencdr-fleet-manager/blob/main/docs/iam-and-rollouts.md).
+`allow_writes: false`. See [IAM and rollouts](https://github.com/opencdr-io/opencdr-fleet-manager/blob/main/docs/iam-and-rollouts.md).
 
 For an explicit `auth_mode: legacy-api-key` migration registration, bootstrap still
 prepares scoped keys in security-account SSM. Its monthly quota must cover polling;
@@ -430,7 +430,7 @@ for the first runtime update. Use the [complete recovery procedure](docs/fleet-s
 for compatible packaging, first-update checks and acceptance measurements.
 Reattaching storage does not repair a replaced worker principal or prove complete
 history. Use `fleet worker-identity NAME` and the separate
-[principal handoff procedure](https://github.com/dbnz-io/opencdr/blob/main/docs/detection-handoffs.md) in the
+[principal handoff procedure](https://github.com/opencdr-io/opencdr/blob/main/docs/detection-handoffs.md) in the
 workspace for that review. These implementations still need live acceptance.
 
 ## Install the optional MCP client
@@ -455,7 +455,7 @@ MCP 0.3.0 supports IAM-capable Core releases with an API URL, expected deploymen
 identity and scoped AWS profile. Legacy API-key connections remain available for
 migration. Installation does not read
 credentials from the deployment registry or silently configure an MCP client.
-See the [opencdr-mcp documentation](https://github.com/dbnz-io/opencdr-mcp) for
+See the [opencdr-mcp documentation](https://github.com/opencdr-io/opencdr-mcp) for
 profiles and client registration.
 
 For local development:
@@ -504,7 +504,7 @@ ocdr installations list
 ocdr installations show customer-production
 ```
 
-Managed releases default to `https://github.com/dbnz-io/opencdr.git` and
+Managed releases default to `https://github.com/opencdr-io/opencdr.git` and
 `~/.local/share/opencdr-deploy/core`. Override those with
 `--core-repository-url` and `--source-root`. Only version-shaped immutable tags
 such as `v1.3.1` are accepted. Use `installations upgrade` with the previous
@@ -606,7 +606,7 @@ records that fact in the artifact manifest. `--dry-run` is non-mutating.
 
 ## Apply an update downloaded from the platform
 
-Start with the [SOC operator walkthrough](https://github.com/dbnz-io/opencdr-deploy/blob/main/docs/operator-walkthrough.md). It covers
+Start with the [SOC operator walkthrough](https://github.com/opencdr-io/ocdr/blob/main/docs/operator-walkthrough.md). It covers
 installation, AWS sign-in, checking the account, downloading Core, checking the
 workstation, deploying and verifying the result. Each step says what to expect
 and what to do if it fails.
@@ -790,10 +790,10 @@ handling guidance.
 
 Releases use PyPI Trusted Publishing through GitHub OIDC.
 
-1. Use the existing `pypi` environment and PyPI publisher for
+1. Before publishing, verify the `pypi` environment and PyPI publisher for
    `opencdr-deploy`. Create a `pypi-ocdr` GitHub environment and configure a
-   pending PyPI publisher for project `ocdr`, owner `dbnz-io`, repository
-   `opencdr-deploy`, workflow `publish.yml`, and environment `pypi-ocdr`.
+   pending PyPI publisher for project `ocdr`, owner `opencdr-io`, repository
+   `ocdr`, workflow `publish.yml`, and environment `pypi-ocdr`.
    [Create a PyPI project with a Trusted Publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
 2. Confirm the [signed official catalogue](docs/prebuilt-releases.md#signed-official-catalogue)
    is current and the approved public signer is in the wheel. A routine
@@ -831,7 +831,7 @@ table and evidence bucket using a reviewed plan, with polling paused. See the
 remaining consumer-identity/restore gates. Current changes are not yet published.
 
 
-Reviewed [feed storage and consumer recovery](https://github.com/dbnz-io/opencdr/blob/main/docs/detection-feed-recovery.md)
+Reviewed [feed storage and consumer recovery](https://github.com/opencdr-io/opencdr/blob/main/docs/detection-feed-recovery.md)
 is implemented locally through Deploy API commands: inspect physical binding,
 review/apply generation rotation, complete retained-source backfill, then queue
 Fleet replay with polling paused. This does not initiate AWS PITR or claim live
@@ -849,7 +849,7 @@ revision checks and stable request IDs. Cases track SIEM work; they do not run
 investigations or change detection handling. Fleet requires explicit principal
 account grants, even for administrators, and never fans out case reads to Core.
 
-Use the [owner deployment/test and KPI guide](https://github.com/dbnz-io/opencdr/blob/main/docs/operational-cases.md) for grants, Deploy commands,
+Use the [owner deployment/test and KPI guide](https://github.com/opencdr-io/opencdr/blob/main/docs/operational-cases.md) for grants, Deploy commands,
 limits, failure scenarios and remaining live/retention/migration gates. This
 candidate is locally tested; it has not been deployed or publicly promoted.
 
@@ -879,7 +879,7 @@ Operator access creates/edits drafts and freezes snapshots; observer/triage read
 Stable request IDs and current head revisions are required for safe retries.
 Saving/freezing never activates, validates or approves runtime content.
 
-See the coordinated [library deployment/test manual and KPIs](https://github.com/dbnz-io/opencdr/blob/main/docs/content-library.md)
+See the coordinated [library deployment/test manual and KPIs](https://github.com/opencdr-io/opencdr/blob/main/docs/content-library.md)
 for payloads, retained-storage limitations and manual acceptance. These changes
 are local source, pending packaging/live acceptance and public release.
 
