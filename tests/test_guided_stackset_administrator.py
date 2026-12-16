@@ -3,8 +3,8 @@ from types import SimpleNamespace
 import pytest
 from botocore.exceptions import EndpointConnectionError
 
+from opencdr_deploy import artifacts, regional_wizard
 from opencdr_deploy import guided_wizard as wizard
-from opencdr_deploy import regional_wizard
 from opencdr_deploy.fleet_api import FleetManagerError
 
 FLEET = "111111111111"
@@ -205,6 +205,7 @@ def test_start_keeps_fleet_host_administrator_and_member_targets_separate(
             )
         ),
     )
+    monkeypatch.setattr(artifacts, "load_release", lambda path, pin: ({"product": "opencdr"}, {}))
     monkeypatch.setattr(wizard, "terminal", lambda: None)
     monkeypatch.setattr(
         wizard.guide,
@@ -360,6 +361,7 @@ def test_start_keeps_fleet_host_administrator_and_member_targets_separate(
 def test_single_account_start_only_collects_core_inputs(tmp_path, monkeypatch):
     plan_path = tmp_path / "single.json"
     responses(monkeypatch, ["1", "1", "1", "2", REGION, "prod", "no", "", str(plan_path), "no"])
+    monkeypatch.setattr(artifacts, "load_release", lambda path, pin: ({"product": "opencdr"}, {}))
     monkeypatch.setattr(wizard, "terminal", lambda: None)
     monkeypatch.setattr(wizard, "org_input", no_aws)
     monkeypatch.setattr(regional_wizard, "_new_fleet", no_aws)

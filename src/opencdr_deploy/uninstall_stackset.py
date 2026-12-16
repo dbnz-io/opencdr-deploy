@@ -1,5 +1,7 @@
 """Remove one reviewed, service-managed Core instance. Never delete the StackSet."""
 
+from dataclasses import replace
+
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
@@ -112,6 +114,11 @@ def _inspect(row, args, config, record, *, token=None):
     operations = deploy.pages(
         cfn.list_stack_set_operations, "Summaries", **deploy.client_request(member), MaxResults=100
     )
+    from .core_config_update import history, member_proof
+
+    configured = history(cfn, reviewed.current, reviewed.plan, operations)
+    if configured:
+        reviewed = replace(reviewed, configured=configured)
     ids = set()
     for item in operations:
         key = item.get("OperationId")
@@ -124,7 +131,7 @@ def _inspect(row, args, config, record, *, token=None):
             and (
                 item.get("Action") == "CREATE"
                 if original
-                else item.get("Action") in ("DELETE", "DETECT_DRIFT")
+                else item.get("Action") in ("DELETE", "DETECT_DRIFT") or key in configured
             ),
             "A conflicting, incomplete or unrecognized StackSet operation blocks removal.",
         )
@@ -137,6 +144,8 @@ def _inspect(row, args, config, record, *, token=None):
         StackInstanceAccount=row.account_id,
         StackInstanceRegion=row.region,
     )
+    proof = member_proof(configured, row.account_id)
+    last = instances[0].get("LastOperationId") if len(instances) == 1 else None
     guide.require(
         len(instances) == 1
         and instances[0].get("StackSetId") == reviewed.current["StackSetId"]
@@ -144,7 +153,7 @@ def _inspect(row, args, config, record, *, token=None):
         and instances[0].get("Region") == row.region
         and instances[0].get("StackId") == row.stack_id
         and instances[0].get("OrganizationalUnitId") == scope["organizational_unit_id"]
-        and instances[0].get("LastOperationId") == scope["operation_id"]
+        and (configured.get(last) == proof if proof else last == scope["operation_id"])
         and instances[0].get("Status") == "CURRENT"
         and instances[0].get("DriftStatus", "NOT_CHECKED") in ("IN_SYNC", "NOT_CHECKED"),
         "StackSet inventory is ambiguous, drifted or inconsistent with the reviewed member.",

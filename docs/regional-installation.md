@@ -259,6 +259,14 @@ excluded pairs visible. A block that appears later stops the affected
 operation. Other reviewed Regions can continue. To add excluded targets,
 resolve the reported access issues and create a separate plan for them.
 
+## Choose Core settings
+
+Before you review the plan, choose recommended defaults, customize the
+selected Core release or load a saved preset. The initial settings apply to
+all selected deployments. After setup, use `ocdr configure core` for one
+deployment or `ocdr configure fleet` for selected members. See
+[Core configuration](core-configuration.md) for options and compatibility.
+
 ## Deploy and verify Core
 
 The installer saves a private plan beside your local registry and works

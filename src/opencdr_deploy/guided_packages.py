@@ -310,7 +310,10 @@ def _description(profile, catalog):
 
 
 def source_names(sources):
+    from .core_config import SOURCES
+
     names = {
+        **SOURCES,
         "cloudtrail-management-events": "CloudTrail management events",
         "cloudtrail-read-management-events": "CloudTrail read-only management events",
         "cloudtrail-signin-events": "CloudTrail sign-in events",
@@ -346,6 +349,8 @@ def _sources(profile):
 
 def _compare(catalog, profiles):
     """Use the approved rule documents and each profile's own source requirements."""
+    from .core_config_packages import rule_inputs
+
     for profile in profiles:
         info = _description(profile, catalog)
         wizard.heading(f"{info['title']} · {info['package_id']} · {info['version']}")
@@ -359,30 +364,80 @@ def _compare(catalog, profiles):
             state = "enabled" if rule["enabled"] else "disabled"
             notify = "on" if rule["notify"] else "off"
             say(f"{label} · {state} · notify {notify}", indent="    ")
+            if inputs := rule_inputs(profile, rule):
+                say(f"Needs {source_names(inputs)}", indent="      ")
 
 
-def _choose(catalog):
+def package_label(profile, catalog):
+    info = _description(profile, catalog)
+    count = info["rules"]
+    return (
+        f"{info['title']} · {count} {'rule' if count == 1 else 'rules'} · {info['notify']} notify"
+    )
+
+
+def _choose(catalog, *, preferred=None, planning=False):
     profiles = _profiles(catalog)
     order = ["aws-essential", "aws-standard", "aws-extended"]
     offered = [profiles[name] for name in order if name in profiles]
     guide.require(offered, packages.UNSUPPORTED)
-    choices = {}
-    for profile in offered:
-        info = _description(profile, catalog)
-        count = info["rules"]
-        choices[info["package_id"]] = (
-            f"{info['title']} · {count} {'rule' if count == 1 else 'rules'} · "
-            f"{info['notify']} notify"
-        )
-    choices["later"] = "Set up later · leave rules unchanged"
+    choices = {profile["id"]: package_label(profile, catalog) for profile in offered}
+    if preferred in choices:
+        saved = choices.pop(preferred)
+        choices = {preferred: f"{saved} · Selected in setup", **choices}
+    elif preferred:
+        say("Your saved package is unavailable in this release. Choose another.", color="33")
+        preferred = None
+    choices["later"] = (
+        "Choose after installation" if planning else "Set up later · leave rules unchanged"
+    )
     choices["compare"] = "Compare rules and required event sources"
     while True:
-        say("Choose one package to review for the empty catalogs above.")
+        if planning:
+            say("Save a preference now. You will review and approve rules after installation.")
+        else:
+            say("Choose one package to review for the empty catalogs above.")
         say("Notify counts rules configured to send alerts. No automatic responses.")
-        selected = wizard.choose("Which detection package should Core use?", choices)
+        question = "Which detection package should Core use?"
+        if preferred:
+            selected = wizard.choose(question, choices, default="1")
+        else:
+            selected = wizard.choose(question, choices)
         if selected != "compare":
             return selected
         _compare(catalog, offered)
+
+
+def _preferred(ready):
+    preferences = {
+        item["target"].config["core"].get("configuration", {}).get("package") for item in ready
+    }
+    if len(preferences) == 1:
+        return preferences.pop()
+    say("The installation plans differ. Choose a package for the accounts above.", color="33")
+    return None
+
+
+def _review_inputs(ready, catalog, profile):
+    """Check the chosen package again if the user changed it after deployment."""
+    groups = {}
+    for item in ready:
+        target = item["target"]
+        if configuration := target.config["core"].get("configuration"):
+            from . import core_config
+
+            disabled = core_config.disabled(configuration)
+            if disabled:
+                groups.setdefault(disabled, []).append(target.label)
+    if groups:
+        from . import core_config_packages, rule_status
+
+        rule_status.catalog_report(catalog)
+        for disabled, targets in groups.items():
+            say("Event sources excluded by the installation plan", color="33")
+            for label in targets:
+                say(label, indent="    ")
+            core_config_packages.report_impact(catalog, profile, disabled)
 
 
 def _confirm(args, question, document, *, action):
@@ -751,7 +806,9 @@ def configure(args, targets, *, results=None, package_id=None):
         )
         say("Continuing with the package from the original review.", color="36")
     else:
-        name = package_id if package_id is not None else _choose(catalog)
+        name = (
+            package_id if package_id is not None else _choose(catalog, preferred=_preferred(ready))
+        )
         guide.require(
             name == "later" or name in _profiles(catalog),
             "Choose a package from this Core release.",
@@ -771,6 +828,7 @@ def configure(args, targets, *, results=None, package_id=None):
     )
     say("These rules apply to new events. Indexing retained detections does not replay events.")
     _sources(profile)
+    _review_inputs(ready, catalog, profile)
     say("This step leaves logging unchanged. Check notification delivery separately.")
     _initialize(args, ready, profile, results)
     ready = [item for item in ready if item["setup"] == "configured"]

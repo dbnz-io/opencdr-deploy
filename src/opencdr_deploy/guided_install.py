@@ -207,6 +207,8 @@ def validate_config(config, base):
             allowed_fields.append(TARGET_FIELDS | {DIRECT_KEY_OPTION})
             allowed_fields.append(TARGET_FIELDS | PLATFORM_FIELDS)
             allowed_fields.append(TARGET_FIELDS | PLATFORM_FIELDS | {DIRECT_KEY_OPTION})
+        if part == "core":
+            allowed_fields += [keys | {"configuration"} for keys in allowed_fields]
         require(
             isinstance(fields, dict) and set(fields) in allowed_fields,
             f"Missing or unexpected {part} fields",
@@ -235,6 +237,12 @@ def validate_config(config, base):
             "principal_arns": roles,
             "release_directory": str((Path(base) / directory).resolve()),
         }
+        if "configuration" in fields:
+            from . import core_config
+
+            result[part]["configuration"] = core_config.validate(
+                fields["configuration"], stackset=mode == "organization"
+            )
         if DIRECT_KEY_OPTION in fields:
             require(
                 type(fields[DIRECT_KEY_OPTION]) is bool,
@@ -337,6 +345,9 @@ def plan(config, output):
             )
             reviewed["platform_observer_bootstrap_role_arn"] = connection["bootstrap_role_arn"]
         if part == "core":
+            artifacts.configuration_parameters(
+                template, target.get("configuration"), stackset=config["mode"] == "organization"
+            )
             if connection := platform_input(target):
                 from .core_console_observer import materialize_native_observer
 
@@ -586,8 +597,13 @@ def verify_change(cfn, record, target, name):
     )
     from .detection_activation import template_body
 
-    digest = deployment_template.digest(template_body(cfn, ChangeSetName=arn))
+    template = template_body(cfn, ChangeSetName=arn)
+    digest = deployment_template.digest(template)
     require(digest == record["template_sha256"], "The live change-set template differs from review")
+    if "configuration" in target:
+        artifacts.verify_core_parameters(
+            template, target["configuration"], info.get("Parameters", [])
+        )
     return info["StackId"], changes
 
 
@@ -601,10 +617,14 @@ def verify_stack(record, target):
         "The original installation stack could not be verified",
     )
     state = remote.get("StackStatus", "UNKNOWN")
-    verified = state in ("CREATE_COMPLETE", "UPDATE_COMPLETE") and (
-        deployment_template.digest(template_body(cfn, StackName=record["stack_id"]))
-        == record["template_sha256"]
-    )
+    verified = False
+    if state in ("CREATE_COMPLETE", "UPDATE_COMPLETE"):
+        template = template_body(cfn, StackName=record["stack_id"])
+        verified = deployment_template.digest(template) == record["template_sha256"]
+        if verified and "configuration" in target:
+            artifacts.verify_core_parameters(
+                template, target["configuration"], remote.get("Parameters", []), stack=remote
+            )
     return cfn, remote, verified
 
 
@@ -620,7 +640,8 @@ def read_review(args, part, config, expected=None):
         and record.get("plan_sha256") == args.plan_sha256
         and record.get("part") == part
         and record.get("target") == part_scope(target)
-        and record.get("release_sha256") == target["release_sha256"],
+        and record.get("release_sha256") == target["release_sha256"]
+        and encode(record.get("configuration")) == encode(target.get("configuration")),
         "The prepared review does not belong to this exact installation",
     )
     if part == "core" and config["mode"] == "organization":
@@ -680,7 +701,9 @@ def native_args(args, config, record):
     require(
         reviewed["scope"] == stackset_deploy.scope_from(scope_arguments(config, roles.values()))
         and reviewed["operation"] == "create"
-        and reviewed["artifact"]["manifest_sha256"] == target["release_sha256"],
+        and reviewed["artifact"]["manifest_sha256"] == target["release_sha256"]
+        and encode(reviewed["artifact"].get("configuration"))
+        == encode(target.get("configuration")),
         "The native StackSet plan differs from the approved installation",
     )
     return argparse.Namespace(
@@ -717,6 +740,13 @@ def prepare(args, config):
         "target": part_scope(target),
         "release_sha256": target["release_sha256"],
     }
+    if "configuration" in target:
+        # Reject incompatible packages before creating any marker or contacting AWS.
+        _, template = artifacts.load_release(target["release_directory"], target["release_sha256"])
+        artifacts.configuration_parameters(
+            template, target["configuration"], stackset=config["mode"] == "organization"
+        )
+        record["configuration"] = target["configuration"]
     roles = fleet_verified(args, config) if part == "core" and "fleet" in config else {}
     if roles:
         record["fleet_core_read_roles"] = roles
@@ -725,6 +755,7 @@ def prepare(args, config):
             argparse.Namespace(
                 **scope_arguments(config, roles.values()),
                 parallel_create=True,
+                core_configuration=target.get("configuration"),
                 profile=target["profile"],
                 directory=Path(target["release_directory"]),
                 sha256=target["release_sha256"],
@@ -794,6 +825,7 @@ def prepare(args, config):
                 legacy_api=target.get(DIRECT_KEY_OPTION, False),
                 principal_arn=sorted(set(target["principal_arns"]) | set(roles.values())),
                 detection_polling_enabled=polling,
+                core_configuration=target.get("configuration"),
             ),
             session,
             create_only=True,
@@ -835,9 +867,13 @@ def apply(args, config):
         claim = companion(args.plan, part, "apply-started.json")
         separate = cohort_scope.separate(scope_arguments(config))
         if not claim.exists():
-            if separate:
+            if separate or "configuration" in target:
                 reviewed = stackset_deploy.read_plan(native.plan, native.plan_sha256, applying=True)
-                cohort_scope.check_install(args, config, reviewed)
+                if "configuration" in target:
+                    # Prove the selected settings before any S3 access policy changes.
+                    stackset_deploy.reviewed_source(native.directory, reviewed)
+                if separate:
+                    cohort_scope.check_install(args, config, reviewed)
             if "runtime_access" in record:
                 from . import guided_runtime_access
 
@@ -869,7 +905,16 @@ def apply(args, config):
         placeholder is not None and placeholder.get("StackStatus") == "REVIEW_IN_PROGRESS",
         "The original new-stack placeholder changed",
     )
-    verify_runtime_artifact(session, cfn, target, record["change_set_arn"])
+    expected_target = target
+    if part == "core" and "fleet" in config:
+        # Preparation adds the verified Fleet read roles even for one linked Core.
+        expected_target = {
+            **target,
+            "principal_arns": sorted(
+                set(target["principal_arns"]) | set(record["fleet_core_read_roles"].values())
+            ),
+        }
+    verify_runtime_artifact(session, cfn, expected_target, record["change_set_arn"])
     claim = companion(args.plan, part, "apply-started.json")
     require(
         not claim.exists(),
@@ -880,6 +925,7 @@ def apply(args, config):
     result = artifacts.execute_change(
         argparse.Namespace(
             change_set_arn=record["change_set_arn"],
+            core_configuration=target.get("configuration"),
             **part_scope(target),
         ),
         session,
@@ -889,8 +935,14 @@ def apply(args, config):
 
 
 def verify_runtime_artifact(session, cfn, target, arn):
-    manifest, _ = artifacts.load_release(target["release_directory"], target["release_sha256"])
+    manifest, template = artifacts.load_release(
+        target["release_directory"], target["release_sha256"]
+    )
     info = cfn.describe_change_set(ChangeSetName=arn)
+    if "configuration" in target:
+        artifacts.verify_core_parameters(
+            template, target["configuration"], info.get("Parameters", [])
+        )
     parameters = {
         row["ParameterKey"]: row.get("ParameterValue") for row in info.get("Parameters", [])
     }

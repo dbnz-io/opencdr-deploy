@@ -67,7 +67,20 @@ def choices(tmp_path, monkeypatch):
     )
 
 
-def _install(tmp_path, monkeypatch, topology, fleet_choice=regional_wizard.INDEPENDENT):
+@pytest.fixture
+def configurable_release(tmp_path, monkeypatch, choices):
+    from test_core_config_packages import _bundle, _release
+
+    root = tmp_path / "core"
+    root.mkdir()
+    pin = _release(root, _bundle(), configurable=True)
+    monkeypatch.setattr(wizard, "release", lambda *_, **__: (str(root), pin))
+    return pin
+
+
+def _install(
+    tmp_path, monkeypatch, topology, fleet_choice=regional_wizard.INDEPENDENT, *, settings=()
+):
     output = tmp_path / "plan.json"
     menu = {
         "Installation scope": "standalone",
@@ -84,7 +97,13 @@ def _install(tmp_path, monkeypatch, topology, fleet_choice=regional_wizard.INDEP
     }
     asks = []
 
-    def choose(label, values):
+    extra = iter(settings)
+
+    def choose(label, values, default=None):
+        if label not in menu:
+            expected, value = next(extra)
+            assert label.startswith(expected) and value in values
+            return value
         assert menu[label] in values
         return menu[label]
 
@@ -124,6 +143,7 @@ def _install(tmp_path, monkeypatch, topology, fleet_choice=regional_wizard.INDEP
     monkeypatch.setattr(wizard, "choose", choose)
     monkeypatch.setattr(wizard, "ask", ask)
     result = regional_wizard.start(tmp_path / "registry.json")
+    assert next(extra, None) is None
     return result, guide.read_json(output, result["plan_sha256"], private=True), asks
 
 
@@ -272,6 +292,32 @@ def test_install_introduces_the_running_cli_before_first_prompt(tmp_path, monkey
     assert capsys.readouterr().out == ""
 
 
+@pytest.mark.parametrize("topology", [regional_wizard.FORWARD, regional_wizard.REGIONAL])
+def test_custom_settings_are_saved_for_every_home_core(
+    tmp_path, monkeypatch, configurable_release, topology, capsys
+):
+    settings = [
+        ("How would you like to configure Core?", "custom"),
+        ("Choose a section", "events"),
+        ("What would you like to change?", "guardduty"),
+        ("Choose a setting", "off"),
+        ("What would you like to change?", "done"),
+        ("Choose a section", "package"),
+        ("Which detection package", "aws-essential"),
+        ("Choose a section", "done"),
+    ]
+    result, plan, _ = _install(tmp_path, monkeypatch, topology, settings=settings)
+    assert result["cloud_writes"] is False
+    assert len(plan["cohorts"]) == (1 if topology == regional_wizard.FORWARD else 2)
+    for row in plan["cohorts"]:
+        core = row["config"]["core"]
+        assert core["configuration"] == {"guardduty": False, "package": "aws-essential"}
+        assert core["release_sha256"] == configurable_release
+    text = " ".join(capsys.readouterr().out.split())
+    assert "review and approve rules after installation" in text
+    assert "Disabled sources affect" not in text
+
+
 @pytest.mark.usefixtures("choices", "pinned_release")
 def test_install_matches_topology_and_keeps_scp_exclusion_explicit(tmp_path, monkeypatch, capsys):
     result, plan, asks = _install(tmp_path, monkeypatch, regional_wizard.FORWARD)
@@ -297,7 +343,7 @@ def test_install_matches_topology_and_keeps_scp_exclusion_explicit(tmp_path, mon
     assert "Deployment status: Not started." in output
 
 
-@pytest.mark.usefixtures("choices", "fleet")
+@pytest.mark.usefixtures("choices", "fleet", "pinned_release")
 def test_region_core_plans_reuse_exact_fleet_and_distinct_stages(
     tmp_path,
     monkeypatch,
@@ -1133,7 +1179,7 @@ def test_organization_parent_lookup_reopens_verified_reader_after_login(monkeypa
 
 
 @pytest.mark.parametrize("access", ["named-profiles", "shared-sso", "sso-over-named"])
-@pytest.mark.usefixtures("choices", "fleet")
+@pytest.mark.usefixtures("fleet", "configurable_release")
 def test_fleet_to_two_core_members_reviews_account_access_together(
     tmp_path, monkeypatch, request, capsys, access
 ):
@@ -1231,6 +1277,21 @@ def test_fleet_to_two_core_members_reviews_account_access_together(
             *([("Member access", "3")] if access == "sso-over-named" else []),
             *([("Find account access", "1")] if sso else []),
             ("Member access", "1"),
+            ("How would you like to configure Core?", "custom" if not sso else "default"),
+            *(
+                []
+                if sso
+                else [
+                    ("Choose a section", "events"),
+                    ("What would you like to change?", "cloudtrail"),
+                    ("Choose a setting", "off"),
+                    ("What would you like to change?", "done"),
+                    ("Choose a section", "package"),
+                    ("Which detection package", "aws-essential"),
+                    ("Choose a section", "done"),
+                    ("Keep this package with reduced coverage?", "yes"),
+                ]
+            ),
         ]
     )
 
@@ -1244,6 +1305,13 @@ def test_fleet_to_two_core_members_reviews_account_access_together(
         _, parent = regional_install.open_parent(args)
         [row] = parent["cohorts"]
         assert row["members"] == expected_members == verified
+        if sso:
+            assert "configuration" not in row["config"]["core"]
+        else:
+            assert row["config"]["core"]["configuration"] == {
+                "cloudtrail": False,
+                "package": "aws-essential",
+            }
         assert reads == ([sorted(members)] if sso else [])
         assert row["config"]["fleet"]["stack_id"] == binding["stack_id"]
         details = row["config"]["organization"]
@@ -1267,6 +1335,7 @@ def test_fleet_to_two_core_members_reviews_account_access_together(
     assert "StackSets deploys Core using the administrator profile" in output
     assert "index retained detections and activate the feed" in output
     assert "Skipping an account excludes it from this deployment" in output
+    assert ("Disabled sources affect 1 of 1" in output) == (not sso)
 
 
 def test_saved_fleet_connection_shortcut_uses_the_same_verified_flow(tmp_path, monkeypatch):

@@ -334,6 +334,13 @@ def forward_target(args, plan, row):
         "home_stack_id": home_stack_id,
         "home_template_sha256": template_pin,
     }
+    settings = home.get("configuration", {})
+    if {"cloudtrail", "guardduty"} & settings.keys():
+        # Service-level exclusions happen inside Core, after regional delivery.
+        target["source_settings"] = {
+            "CloudTrailEnabled": "true" if settings.get("cloudtrail", True) else "false",
+            "GuardDutyFindingsEnabled": "true" if settings.get("guardduty", True) else "false",
+        }
     return target, guide.companion(args.plan, "forward", f"{account}-{row['source_region']}.json")
 
 
@@ -515,11 +522,31 @@ def _resume_forward(args, plan, row, *, attempted=None):
         )
         attempted.add(action)
     if guided:
-        guided_wizard.print_wrapped(
-            "Forward supported AWS events to the default event bus in the home Region. "
-            "AWS may charge for events, queues and cross-Region delivery."
-        )
-        if current["review"].get("template_sha256") == regional_forwarding.FORWARDER:
+        pin = current["review"].get("template_sha256")
+        trail = True
+        if pin == regional_forwarding.CONFIGURABLE_FORWARDER:
+            parameters = current["review"]["parameters"]
+            trail = parameters["CloudTrailEnabled"] == "true"
+            findings = parameters["GuardDutyFindingsEnabled"] == "true"
+            guided_wizard.print_wrapped(
+                f"Send to {target['home_region']} · CloudTrail {'on' if trail else 'off'} · "
+                f"GuardDuty findings {'on' if findings else 'off'}"
+            )
+            if not trail and not findings:
+                guided_wizard.print_wrapped("AWS will create the forwarding rule disabled.")
+            elif trail:
+                guided_wizard.print_wrapped(
+                    "Core filters excluded services after the events reach the home Region."
+                )
+        else:
+            guided_wizard.print_wrapped(
+                "Forward supported AWS events to the default event bus in the home Region."
+            )
+        guided_wizard.print_wrapped("AWS may charge for events, queues and cross-Region delivery.")
+        if trail and pin in (
+            regional_forwarding.FORWARDER,
+            regional_forwarding.CONFIGURABLE_FORWARDER,
+        ):
             guided_wizard.print_wrapped(
                 "Includes selected read-only management calls, GuardDuty changes and DynamoDB "
                 "export and Scan events when logged. This does not enable CloudTrail logging."

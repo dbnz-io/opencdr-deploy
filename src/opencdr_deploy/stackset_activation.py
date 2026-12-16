@@ -113,6 +113,7 @@ class ReviewedStackSet:
     admin_identity: dict
     current: dict
     operation_ids: frozenset
+    configured: dict | None = None
 
     @property
     def scope(self):
@@ -152,7 +153,12 @@ class ReviewedStackSet:
             ) from None
         instance = response.get("StackInstance", {})
         stack_id = instance.get("StackId")
-        if "recovery" in self.receipt:
+        from .core_config_update import member_matches, member_proof
+
+        proof = member_proof(self.configured, account_id)
+        if proof:
+            operation_matches = member_matches(proof, instance)
+        elif "recovery" in self.receipt:
             from . import stackset_recovery
 
             operation_matches = stackset_recovery.member_matches(
@@ -270,6 +276,9 @@ def verify_deployment(
             **deploy.client_request(scope, observed["stack_set_arn"]),
             MaxResults=100,
         )
+        from .core_config_update import history
+
+        configured = {} if guarded_update else history(cfn, current, reviewed, operations)
         originals = [row for row in operations if row.get("OperationId") == reviewed["plan_id"]]
         require(
             len(originals) == 1
@@ -277,6 +286,7 @@ def verify_deployment(
             and originals[0].get("Status") == "SUCCEEDED"
             and all(
                 row.get("OperationId") == reviewed["plan_id"]
+                or row.get("OperationId") in configured
                 or (
                     (guarded_update or row.get("Action") == "DETECT_DRIFT")
                     and (not guarded_update or row.get("Status") in deploy.TERMINAL)
@@ -299,6 +309,7 @@ def verify_deployment(
             for row in operations
             if row["OperationId"] == reviewed["plan_id"] or row.get("Action") == "DETECT_DRIFT"
         ),
+        configured=configured,
     )
 
 
@@ -317,7 +328,7 @@ class MemberRuntime:
     def client(self, service):
         return self.session.client(service, config=deploy.CONFIG)
 
-    def verify_member_template(self, live, template, *, recovered_at=None):
+    def verify_member_template(self, live, template, *, recovered_at=None, overrides=None):
         if recovered_at:
             valid_state = (
                 live.get("StackStatus") == "UPDATE_COMPLETE"
@@ -342,7 +353,8 @@ class MemberRuntime:
             and not live.get("ParentId")
             and not live.get("RootId")
             and len(parameters) == len(values)
-            and parameters == deploy.expected_parameters(self.template, self.artifact)
+            and parameters
+            == deploy.expected_parameters(self.template, self.artifact) | (overrides or {})
             and digest(template) == self.artifact["template_sha256"],
             "Member stack template or parameters differ from the fresh reviewed Core rollout",
         )
@@ -414,7 +426,20 @@ class MemberActivation(MemberRuntime):
             not self.allow_updated or live.get("StackStatus") == "UPDATE_COMPLETE",
             "The guarded member upgrade has not completed",
         )
-        super().verify_member_template(live, template, recovered_at=self.recovered_at)
+        from .core_config_update import member_proof
+
+        proof = member_proof(self.deployment.configured, self.account_id)
+        if proof:
+            require(
+                self.deployment.member_arn(self.account_id, self.region) == self.stack_id,
+                "This configured StackSet member has changed.",
+            )
+        super().verify_member_template(
+            live,
+            template,
+            recovered_at=proof["updated_at"] if proof else self.recovered_at,
+            overrides=proof["claim"]["overrides"] if proof else None,
+        )
         if self.recovered_at:
             from . import stackset_recovery
 

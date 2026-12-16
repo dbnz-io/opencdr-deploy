@@ -235,6 +235,12 @@ def observe(
         if binding:
             verify_physical(session, binding)
         installed = materialize(expected, parameters, binding=binding)
+        if digest(template) not in {digest(expected), digest(installed)}:
+            # A parameter-only update retains the original API deployment logical IDs.
+            from .core_config_update import activation_basis
+
+            original = activation_basis(live, template, parameters)
+            installed = materialize(expected, original, binding=binding)
         if manifest["product"] != "opencdr" or digest(template) not in {
             digest(expected),
             digest(installed),
@@ -264,7 +270,8 @@ def observe(
         )
     expected_pending = (
         getattr(stackset, "pending_deployment", None)
-        if stackset is not None else live.get("ChangeSetId")
+        if stackset is not None
+        else live.get("ChangeSetId")
     )
     if head.get("deployment_pending") and head["deployment_pending"] != expected_pending:
         raise FleetManagerError(

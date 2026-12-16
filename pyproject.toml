@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "opencdr-deploy"
-version = "0.15.0"
+version = "0.16.0"
 description = "Install and manage multiple OpenCDR Core deployments"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -49,6 +49,7 @@ ocdr = "opencdr_deploy.cli:main"
 packages = ["src/opencdr_deploy"]
 
 [tool.hatch.build.targets.wheel.force-include]
+"docs/core-configuration.md" = "opencdr_deploy/docs/core-configuration.md"
 "docs/rules.md" = "opencdr_deploy/docs/rules.md"
 "docs/mcp.md" = "opencdr_deploy/docs/mcp.md"
 "docs/notifications.md" = "opencdr_deploy/docs/notifications.md"

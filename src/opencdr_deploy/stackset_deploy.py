@@ -14,7 +14,7 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 from . import stackset_read
-from .artifacts import load_release, sha256
+from .artifacts import configuration_parameters, load_release, sha256
 from .deployment_template import digest, materialize
 from .fleet_api import FleetManagerError
 from .sso_access import open_session
@@ -327,7 +327,9 @@ def _regional_archive(template, scope):
         )
 
 
-def source_template(directory, release_hash, scope, *, regional_archive=False):
+def source_template(
+    directory, release_hash, scope, *, regional_archive=False, configuration=None, retained=None
+):
     manifest, template = load_release(directory, release_hash)
     require(manifest["product"] == "opencdr", "StackSets deploy a reviewed OpenCDR Core release")
     runtime = (Path(directory) / "runtime.zip").read_bytes()
@@ -371,6 +373,25 @@ def source_template(directory, release_hash, scope, *, regional_archive=False):
         "ManagementPrincipalArns": ",".join(scope["principal_arn"]),
         "PreserveRoleNames": "false",
     }
+    if configuration is not None:
+        require(
+            scope["stack_set_arn"] is None,
+            "A runtime upgrade cannot change the reviewed Core configuration.",
+        )
+        parameters.update(configuration_parameters(template, configuration, stackset=True))
+    if retained is not None:
+        from . import core_config
+
+        require(
+            scope["stack_set_arn"] is not None
+            and isinstance(retained, dict)
+            and retained
+            and retained.keys() <= core_config.PARAMETER_NAMES
+            and all(isinstance(value, str) for value in retained.values()),
+            "Only retain known Core settings on a runtime upgrade.",
+        )
+        core_config.validate_parameters(retained, template, stackset=True)
+        parameters.update(retained)
     require(
         all(
             "Default" in spec
@@ -402,6 +423,10 @@ def source_template(directory, release_hash, scope, *, regional_archive=False):
         "template_key": root + "/templates/" + sha256(body) + ".json",
         "parameters": parameters,
     }
+    if configuration is not None:
+        artifact["configuration"] = configuration
+    if retained is not None:
+        artifact["retained_parameters"] = retained
     if qualify:
         artifact["archive_naming"] = _ARCHIVE_RENDERER
     return artifact, deployed, runtime, body
@@ -415,6 +440,8 @@ def reviewed_source(directory, native):
         artifact["manifest_sha256"],
         native["scope"],
         regional_archive=artifact.get("archive_naming") == _ARCHIVE_RENDERER,
+        configuration=artifact.get("configuration"),
+        retained=artifact.get("retained_parameters"),
     )
     require(rendered[0] == artifact, "Local release no longer matches the reviewed plan")
     return rendered
@@ -1038,7 +1065,11 @@ def plan(args, session=None, *, member_profiles=None):
         scope["stack_set_arn"] is None and getattr(args, "parallel_create", False) is True
     )
     artifact, deployed, _, _ = source_template(
-        args.directory, args.sha256, scope, regional_archive=guided_create
+        args.directory,
+        args.sha256,
+        scope,
+        regional_archive=guided_create,
+        configuration=getattr(args, "core_configuration", None),
     )
     try:
         session = client_session(args.profile, scope, session)
@@ -1059,12 +1090,28 @@ def plan(args, session=None, *, member_profiles=None):
             # Preserve an existing regional bucket on runtime-only upgrades. The
             # full template digest, ownership and resource equality are checked below.
             if current is not None:
-                live, _, _ = current_definition(current)
+                from . import core_config
+
+                live, parameters, _ = current_definition(current)
                 bucket = live["Resources"].get("ArchiveBucket", {})
-                name = bucket.get("Properties", {}).get("BucketName")
-                if name == {"Fn::Sub": _REGIONAL_NAME}:
+                regional = bucket.get("Properties", {}).get("BucketName") == {
+                    "Fn::Sub": _REGIONAL_NAME
+                }
+                # Upgrades preserve non-default settings only. The baseline and member
+                # checks below still require equality for every parameter except the ZIP.
+                defaults = expected_parameters(deployed, artifact)
+                retained = {
+                    key: value
+                    for key, value in parameters.items()
+                    if key in core_config.PARAMETER_NAMES and defaults.get(key) != value
+                }
+                if regional or retained:
                     artifact, deployed, _, _ = source_template(
-                        args.directory, args.sha256, scope, regional_archive=True
+                        args.directory,
+                        args.sha256,
+                        scope,
+                        regional_archive=regional,
+                        retained=retained or None,
                     )
             baseline, _ = inspect_upgrade(
                 cfn,
@@ -1321,6 +1368,7 @@ def observe(args, session=None, *, include_auto_deploy=False):
         and tags.get("opencdr:template-sha256") == reviewed["artifact"]["template_sha256"]
         and tags.get("opencdr:release-sha256") == reviewed["artifact"]["manifest_sha256"]
         and tags.get("opencdr:last-plan") == reviewed["plan_id"]
+        and parameters == expected_parameters(live, reviewed["artifact"])
     )
     result = {
         "stack_set_arn": current["StackSetARN"],
@@ -1341,11 +1389,7 @@ def observe(args, session=None, *, include_auto_deploy=False):
     if include_auto_deploy:
         auto = current.get("AutoDeployment")
         enabled = auto.get("Enabled") if isinstance(auto, dict) else None
-        if (
-            verified
-            and parameters == expected_parameters(live, reviewed["artifact"])
-            and type(enabled) is bool
-        ):
+        if verified and type(enabled) is bool:
             result["stackset_auto_deploy"] = enabled
             result["stackset_auto_deploy_observed_at"] = datetime.now(UTC).isoformat()
     return result

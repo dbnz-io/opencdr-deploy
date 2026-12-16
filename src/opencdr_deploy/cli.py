@@ -1501,6 +1501,7 @@ def build_parser() -> argparse.ArgumentParser:
             "ocdr install core      Monitor one or more AWS accounts\n"
             "ocdr install mcp       Connect an AI assistant to Fleet or Core\n"
             "ocdr install connect   Connect Fleet to the Control Plane\n"
+            "ocdr configure         Review or change Core settings for one Core or a Fleet\n"
             "ocdr rules             Inspect, test and manage detection rules\n"
             "ocdr notifications     Set up or test alert destinations\n"
             "ocdr list              Show local records without checking AWS\n"
@@ -1517,8 +1518,9 @@ def build_parser() -> argparse.ArgumentParser:
         dest="command", title="Commands", metavar="COMMAND", required=True
     )
 
-    from . import guided_install, installation_commands, notifications, rule_cli
+    from . import core_config_cli, guided_install, installation_commands, notifications, rule_cli
 
+    core_config_cli.configure(commands)
     rule_cli.configure(commands)
     notifications.configure(commands)
     guided_install.configure(commands)
@@ -1786,6 +1788,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             from . import mcp_setup
 
             return mcp_setup.run(args, registry_path)
+        if args.command == "configure":
+            from . import core_config_cli
+
+            if Path(args.registry).expanduser().is_symlink():
+                raise DeployError("Use a regular registry file for Core settings.")
+            return core_config_cli.run(args, registry_path)
         if args.command == "rules":
             from . import rule_cli
 

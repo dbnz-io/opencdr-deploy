@@ -184,11 +184,11 @@ def _hint(multiple, decision):
     return "↑↓ Move   Enter Choose   Esc Back   /exit Pause"
 
 
-def menu(label, titles, *, multiple=False, decision=False):
+def menu(label, titles, *, multiple=False, decision=False, initial=()):
     """Return a 1-based choice. Protected menus never accept arbitrary text."""
     fd = sys.stdin.fileno()
     current, typed = 0, ""
-    marked = set() if multiple else None
+    marked = set(initial) if multiple else None
     message = ""
     old = 0
     with _keyboard(fd, decision=True) if decision else _keyboard(fd):

@@ -1025,7 +1025,10 @@ def _display_plan(topology, fleet, cohorts, routes, excluded, *, core_only=False
     )
     if fleet:
         wizard.print_wrapped("You’ll also review Fleet registration and check collection.")
-    wizard.print_wrapped("Choose detection rules at the end or set them up later.")
+    from . import core_config_ui
+
+    core_config_ui.show_plan(cohorts)
+    wizard.print_wrapped("Review and apply detection rules after activation or set them up later.")
     if len(cohorts) > 1 or routes:
         wizard.print_wrapped(FORWARD if topology == "forward" else REGIONAL)
     if fleet:
@@ -1129,6 +1132,10 @@ def _new_plan(
             requested_enrollment_mode,
             core_only=core_only,
         )
+    from . import core_config_ui
+
+    wizard.save_answer("last-step", "Core configuration")
+    core_config_ui.install(cohorts, topology)
     wizard.save_answer("last-step", "Review installation plan")
     _display_plan(topology, fleet, cohorts, routes, excluded, core_only=core_only)
     if excluded:

@@ -22,6 +22,15 @@ The tool is an orchestrator, not a second infrastructure engine. OpenCDR Core's
 [SOC operator walkthrough](https://github.com/dbnz-io/opencdr-deploy/blob/main/docs/operator-walkthrough.md). It gives one sequence
 of commands, expected results and troubleshooting, without requiring a Core clone.
 
+## Customize Core
+
+Run `ocdr install core` to choose release defaults, customize settings or
+load a preset before reviewing a new installation. Use
+`ocdr configure core --show` for one deployment or
+`ocdr configure fleet --show` to compare registered agents.
+[Core configuration](docs/core-configuration.md) covers compatible releases,
+event sources, tracing, metrics, recovery, retention and cost alerts.
+
 ## Detection rules
 
 Run `ocdr rules` to choose one Core or a set of Fleet agents. Start with

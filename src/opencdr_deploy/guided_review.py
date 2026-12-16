@@ -33,6 +33,14 @@ def _roles(roles):
         _line(f"Trusted IAM role · {arn}")
 
 
+def _configuration(target):
+    if "configuration" in target:
+        from . import core_config
+
+        for line in core_config.describe(target["configuration"]):
+            _line(line)
+
+
 def _permissions(plan):
     if role := plan.get("platform_observer_bootstrap_role_arn"):
         _line(f"Workspace observer access · {role}")
@@ -64,12 +72,14 @@ def summarize(document, native=None):
                     f"Upload the verified package to s3://{target['artifact_bucket']} and "
                     "prepare a CloudFormation change set. Deployment needs separate approval."
                 )
+            _configuration(target)
             _resources(release["resource_types"])
             _roles(target.get("principal_arns", []))
         _permissions(document)
         _line("AWS storage and requests may incur charges.", warning=True)
     elif document.get("kind") == "changeset":
         _location(document["target"])
+        _configuration(document)
         changes = document["changes"]
         stack = document["stack_id"].partition("/")[2].partition("/")[0] or document["stack_id"]
         _line(f"Create {len(changes)} resources in {stack}.")
@@ -102,6 +112,7 @@ def summarize(document, native=None):
             "Only the reviewed accounts in the listed OUs will receive Core. "
             "Automatic enrollment stays off."
         )
+        _configuration(document)
         if accounts := scope.get("target_account_id"):
             _line(f"Core accounts · {', '.join(accounts)}")
         if (

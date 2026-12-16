@@ -33,6 +33,8 @@ PY
 ocdr="$smoke_root/venv/bin/ocdr"
 "$ocdr" --version
 "$ocdr" install --help
+"$ocdr" configure core --help
+"$ocdr" configure fleet --help
 "$ocdr" install preflight --help
 "$ocdr" release sync --help
 "$ocdr" notifications check --help

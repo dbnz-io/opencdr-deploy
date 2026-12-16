@@ -213,6 +213,224 @@ def _verify_fleet_workspace_review(review, retained):
             raise FleetManagerError("Fleet change set does not retain the workspace parameters")
 
 
+_STAGE_CHANGE = (
+    "This Core upgrade could replace the API Gateway stage. "
+    "Choose a release built with the same stage layout."
+)
+
+
+def _api_stages(template):
+    # Deployment IDs change with each release. A separately managed Stage ID cannot.
+    stages = []
+    for name, resource in sorted(template.get("Resources", {}).items()):
+        kind = resource["Type"]
+        props = resource.get("Properties", {})
+        if kind == "AWS::ApiGateway::Stage":
+            owner = name
+        elif kind == "AWS::ApiGateway::Deployment" and "StageName" in props:
+            owner = None
+        else:
+            continue
+        if "Condition" in resource or not props.get("RestApiId") or not props.get("StageName"):
+            raise FleetManagerError(_STAGE_CHANGE)
+        stages.append((owner, props["RestApiId"], props["StageName"]))
+    return stages
+
+
+def _legacy_core_settings(live, original):
+    """Read the last fixed-template Core contract before introducing its parameters."""
+    resources = original["Resources"]
+    outputs = {row["OutputKey"]: row["OutputValue"] for row in live.get("Outputs", [])}
+    message = (
+        "Cannot verify the original Core configuration. "
+        "Review the existing settings before migrating to a configurable release."
+    )
+    values = {}
+    for key in ("ArchiveEnabled", "XRayEnabled"):
+        value = outputs.get(key)
+        if value not in ("true", "false") or value != original["Outputs"][key]["Value"]:
+            raise FleetManagerError(message)
+        values[key] = value
+    retention = {
+        str(row["Properties"].get("RetentionInDays"))
+        for row in resources.values()
+        if row["Type"] == "AWS::Logs::LogGroup"
+    }
+    if len(retention) != 1:
+        raise FleetManagerError(message)
+    values["LogRetentionDays"] = retention.pop()
+    values["MonthlyBudgetUsd"] = str(
+        resources["CostBudget"]["Properties"]["Budget"]["BudgetLimit"]["Amount"]
+    )
+    values["OpsAlarmEmail"] = resources["AlarmsEmailSubscription"]["Properties"]["Endpoint"]
+    # Do not replace a custom pre-contract switch with an assumed release default.
+    processor = {"Fn::GetAtt": ["ProcessorLambdaFunction", "Arn"]}
+    states = []
+    for item in resources.values():
+        props = item.get("Properties", {})
+        if item["Type"] == "AWS::Events::Rule" and any(
+            target.get("Arn") == processor for target in props.get("Targets", [])
+        ):
+            states.append(props.get("State", "ENABLED"))
+        if (
+            item["Type"] == "AWS::CloudWatch::Alarm"
+            and {"Ref": "AlarmsSnsTopic"} in props.get("AlarmActions", [])
+            and props.get("ActionsEnabled", True) is not True
+        ):
+            raise FleetManagerError(message)
+        env = props.get("Environment", {}).get("Variables", {})
+        if (
+            env.get("OPENCDR_CUSTOM_METRICS_ENABLED", "true") != "true"
+            or env.get("OPENCDR_DISABLED_CLOUDTRAIL_SOURCES", "") != ""
+        ):
+            raise FleetManagerError(message)
+    if sorted(states) != ["ENABLED", "ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS"]:
+        raise FleetManagerError(message)
+    # Fixed behavior in the legacy Core release. Never inherit a different build default.
+    return values | {
+        "CloudTrailEnabled": "true",
+        "GuardDutyFindingsEnabled": "true",
+        "DisabledCloudTrailSources": "",
+        "CustomMetricsEnabled": "true",
+        "OpsAlarmActionsEnabled": "true",
+        "AdditionalPointInTimeRecoveryEnabled": "false",
+    }
+
+
+def _upgrade_settings(live, previous, target):
+    """Bind configuration-preserving upgrades to the installed stack and new release."""
+    from . import core_config
+
+    old = core_config.output(previous, "CoreConfigurationVersion")
+    new = core_config.output(target, "CoreConfigurationVersion")
+    if old is None and new is None:
+        return None
+    if old not in (None, "1") or new != "1":
+        raise FleetManagerError("Choose a release that preserves this Core configuration.")
+    stages = _api_stages(previous)
+    if not stages or stages != _api_stages(target):
+        raise FleetManagerError(_STAGE_CHANGE)
+    for name, resource in previous["Resources"].items():
+        if resource["Type"] == "AWS::DynamoDB::Table":
+            key = "PointInTimeRecoverySpecification"
+            before = resource.get("Properties", {}).get(key)
+            after = target["Resources"].get(name, {}).get("Properties", {}).get(key)
+            if before is not None and before != after:
+                raise FleetManagerError("Cannot preserve the current Core table recovery policy.")
+    rows = live.get("Parameters", [])
+    existing = {row["ParameterKey"]: row["ParameterValue"] for row in rows}
+    # Replay has its own explicit --detection-replay-days control on release plan.
+    names = core_config.PARAMETER_NAMES - {"DetectionReplayDays"}
+    required = names & target["Parameters"].keys()
+    if old is None:
+        try:
+            saved = _legacy_core_settings(live, previous)
+        except (TypeError, KeyError, AttributeError):
+            raise FleetManagerError(
+                "Cannot verify the legacy Core settings. Review the existing deployment."
+            ) from None
+    else:
+        saved = {key: value for key, value in existing.items() if key in names}
+    if (
+        len(existing) != len(rows)
+        or saved.keys() != required
+        or (old and previous["Parameters"].keys() & names != required)
+    ):
+        raise FleetManagerError("Cannot preserve every installed Core setting. Check the release.")
+    core_config.validate_parameters(saved, target, stackset=False)
+    if "Stage" in existing:
+        saved["Stage"] = existing["Stage"]
+    return saved
+
+
+def _check_core_upgrade(review, changes, expected):
+    if expected is None:
+        return
+    rows = review.get("Parameters", [])
+    proposed = {row["ParameterKey"]: row.get("ParameterValue") for row in rows}
+    if len(proposed) != len(rows) or any(proposed.get(k) != v for k, v in expected.items()):
+        raise FleetManagerError("The upgrade would change the installed Core configuration.")
+    for item in changes:
+        change = item.get("ResourceChange", {})
+        if change.get("ResourceType") in {
+            "AWS::ApiGateway::Stage",
+            "AWS::ApiGateway::RestApi",
+        } and (change.get("Action") != "Modify" or change.get("Replacement") != "False"):
+            raise FleetManagerError(_STAGE_CHANGE)
+
+
+def _change_pages(cfn, arn, review):
+    changes = list(review.get("Changes", []))
+    page, seen = review, set()
+    while token := page.get("NextToken"):
+        if token in seen or len(seen) >= 100:
+            raise FleetManagerError("CloudFormation change review is incomplete.")
+        seen.add(token)
+        page = cfn.describe_change_set(ChangeSetName=arn, NextToken=token)
+        changes.extend(page.get("Changes", []))
+    return changes
+
+
+def configuration_parameters(template, configuration, *, stackset):
+    """Only the release settings contract can add reviewed Core parameters."""
+    if configuration is None:
+        return {}
+    from . import core_config
+
+    options = core_config.parameters(configuration, template, stackset=stackset)
+    definition = template["Parameters"]
+    if not isinstance(options, dict) or any(
+        name not in core_config.PARAMETER_NAMES
+        or name not in definition
+        or str(definition[name].get("NoEcho", "false")).lower() == "true"
+        or not isinstance(value, str)
+        for name, value in options.items()
+    ):
+        raise FleetManagerError("Core configuration must use supported release settings.")
+    core_config.validate_parameters(options, template, stackset=stackset)
+    return options
+
+
+def _single_core_parameters(template, configuration):
+    """Pin supported defaults too so the change set can be checked without guessing."""
+    if configuration is None:
+        return {}
+    from . import core_config
+
+    chosen = configuration_parameters(template, configuration, stackset=False)
+    defaults = {
+        core_config.FIELDS[key].parameter: str(spec["Default"])
+        for key, spec in core_config.supported(template).items()
+    }
+    return defaults | chosen
+
+
+def verify_core_parameters(template, configuration, rows, *, stack=None):
+    """Only an independently verified config update can supersede the install review."""
+    expected = _single_core_parameters(template, configuration)
+    if not isinstance(rows, list):
+        raise FleetManagerError("AWS did not return the Core parameters.")
+    observed = {}
+    for row in rows:
+        name = row.get("ParameterKey") if isinstance(row, dict) else None
+        if not isinstance(name, str) or name in observed:
+            raise FleetManagerError("Duplicate or invalid Core parameters in the AWS response.")
+        observed[name] = row.get("ParameterValue")
+        if not isinstance(observed[name], str):
+            raise FleetManagerError("AWS returned an unreadable Core parameter.")
+    if (
+        stack is not None
+        and stack.get("StackStatus") == "UPDATE_COMPLETE"
+        and (stack.get("LastUpdatedTime") or stack.get("CreationTime"))
+        and any(observed.get(key) != value for key, value in expected.items())
+    ):
+        from . import core_config_update
+
+        observed = core_config_update.activation_basis(stack, template, observed)
+    if any(observed.get(key) != value for key, value in expected.items()):
+        raise FleetManagerError("Core settings differ from the reviewed configuration.")
+
+
 def prepare_change(
     args, session=None, *, create_only=False, change_set_name=None, platform_connection=None
 ):
@@ -246,6 +464,12 @@ def prepare_change(
             "StackSet reporting requires a compatible Fleet release and exact bucket/key.json"
         )
     replay_days = getattr(args, "detection_replay_days", None)
+    configuration = getattr(args, "core_configuration", None)
+    if configuration is not None and (
+        manifest["product"] != "opencdr" or not create_only or replay_days is not None
+    ):
+        raise FleetManagerError("Use one reviewed configuration for a new Core installation.")
+    custom = _single_core_parameters(template, configuration)
     if replay_days is not None and (
         manifest["product"] != "opencdr"
         or "DetectionReplayDays" not in template["Parameters"]
@@ -347,6 +571,7 @@ def prepare_change(
                 PlatformExternalId=platform_connection["external_id"],
             )
     existing, source_named_roles = {}, False
+    preserved = None
     try:
         live = cfn.describe_stacks(StackName=stack)["Stacks"][0]
         if create_only:
@@ -423,6 +648,19 @@ def prepare_change(
         )
         _require_upgrade_protection(live_template, template)
         existing = {p["ParameterKey"]: p["ParameterValue"] for p in live.get("Parameters", [])}
+        if manifest["product"] == "opencdr":
+            from . import core_config
+
+            preserved = _upgrade_settings(live, live_template, template)
+            if preserved and preserved.get("Stage", args.stage) != args.stage:
+                raise FleetManagerError(_STAGE_CHANGE)
+            parameters.update(preserved or {})
+            recorded = core_config.PARAMETER_NAMES & existing.keys()
+            declared = core_config.PARAMETER_NAMES & live_template.get("Parameters", {}).keys()
+            if not declared <= recorded or len(existing) != len(live.get("Parameters", [])):
+                raise FleetManagerError("Cannot confirm the original Core settings before upgrade.")
+            if not recorded <= template["Parameters"].keys():
+                raise FleetManagerError("Core upgrade would drop a recorded configuration option.")
         if manifest["product"] == "opencdr-fleet-manager":
             if (
                 existing.get("StackSetEvidenceObject")
@@ -483,6 +721,7 @@ def prepare_change(
     )
     parameters.update({key: str(value) for key, value in polling.items() if value is not None})
     parameters.update(detection_options)
+    parameters.update(custom)
     if evidence_object is not None:
         parameters["StackSetEvidenceObject"] = evidence_object
     if replay_days is not None:
@@ -548,12 +787,10 @@ def prepare_change(
         ChangeSetName=result["Id"], WaiterConfig={"Delay": 5, "MaxAttempts": 60}
     )
     review = cfn.describe_change_set(ChangeSetName=result["Id"])
-    # Changes can be paginated; preserve every resource change in the review.
-    changes = list(review.get("Changes", []))
-    page = review
-    while page.get("NextToken"):
-        page = cfn.describe_change_set(ChangeSetName=result["Id"], NextToken=page["NextToken"])
-        changes.extend(page.get("Changes", []))
+    changes = _change_pages(cfn, result["Id"], review)
+    _check_core_upgrade(review, changes, preserved)
+    if configuration is not None:
+        verify_core_parameters(template, configuration, review.get("Parameters", []))
     if upgrade_connection is not None:
         observer.verify_upgrade_review(deployed_template, review, changes, upgrade_connection)
     elif retained_observer_values:
@@ -1058,6 +1295,9 @@ def execute_change(args, session=None, *, create_only=False, request_token=None)
     if create_only and state["StackStatus"] != "REVIEW_IN_PROGRESS":
         raise FleetManagerError("Guided installation cannot modify an existing stack")
     proposed_template = template_body(cfn, ChangeSetName=args.change_set_arn)
+    configuration = getattr(args, "core_configuration", None)
+    if configuration is not None:
+        verify_core_parameters(proposed_template, configuration, review.get("Parameters", []))
     previous_template = (
         None
         if state["StackStatus"] == "REVIEW_IN_PROGRESS"
@@ -1087,13 +1327,7 @@ def execute_change(args, session=None, *, create_only=False, request_token=None)
             target,
             upgrade_connection,
         )
-        changes = list(review.get("Changes", []))
-        page = review
-        while page.get("NextToken"):
-            page = cfn.describe_change_set(
-                ChangeSetName=args.change_set_arn, NextToken=page["NextToken"]
-            )
-            changes.extend(page.get("Changes", []))
+        changes = _change_pages(cfn, args.change_set_arn, review)
         observer.verify_upgrade_review(proposed_template, review, changes, upgrade_connection)
     elif upgrade_connection is not None or (
         previous_template is not None and observer.has_observer(proposed_template)
@@ -1125,6 +1359,11 @@ def execute_change(args, session=None, *, create_only=False, request_token=None)
         if live["StackStatus"] != "REVIEW_IN_PROGRESS":
             previous = template_body(cfn, StackName=review["StackId"])
             _require_upgrade_protection(previous, target)
+            preserved = _upgrade_settings(live, previous, target)
+            if preserved is not None:
+                _check_core_upgrade(
+                    review, _change_pages(cfn, args.change_set_arn, review), preserved
+                )
             if "DetectionFeedTable" in previous.get(
                 "Resources", {}
             ) and "DetectionFeedTable" not in target.get("Resources", {}):
