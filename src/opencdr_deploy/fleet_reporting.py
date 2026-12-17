@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import time
 
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError, ConnectionError, ReadTimeoutError
 
 from . import guided_install as guide
 from . import stackset_activation, stackset_read
@@ -203,6 +205,25 @@ def _installation(child, config):
     )
 
 
+class _ReportReads:
+    """Separate clients for evidence reads. Deployment and drift writes keep their own policy."""
+
+    def __init__(self, target):
+        # own_session also performs a single STS identity check before returning.
+        for attempt in range(3):
+            try:
+                self.session = guide.own_session(target)
+                break
+            except (ConnectionError, ReadTimeoutError):
+                if attempt == 2:
+                    raise
+                time.sleep(attempt + 1)
+
+    def client(self, service, *, config):
+        policy = Config(retries={"mode": "standard", "total_max_attempts": 3})
+        return self.session.client(service, config=config.merge(policy))
+
+
 def _check_members(proof, fleet, mode):
     """Check every approved physical stack and rule out any unreviewed live sibling."""
     scope = proof.scope
@@ -215,7 +236,7 @@ def _check_members(proof, fleet, mode):
     # can see the same StackSet before using it for delegated reporting.
     reader = {**fleet, "region": region}
     with stackset_read.checking(fleet["profile"], reader, "cloudformation:DescribeStackSet"):
-        session = guide.own_session(reader)
+        session = _ReportReads(reader)
         cfn = session.client("cloudformation", config=deploy.CONFIG)
         bound = {**scope, "stack_set_arn": arn, "call_as": mode.lower().replace("_", "-")}
         current = deploy.describe_set(cfn, bound)
@@ -262,7 +283,7 @@ def _verified(child, config, existing, call_as, upgrade):
     proof = stackset_activation.verify_deployment(
         **pins,
         admin_profile=config["core"]["profile"],
-        admin_session=guide.own_session(config["core"]),
+        admin_session=_ReportReads(config["core"]),
     )
     artifact, scope = proof.plan["artifact"], proof.scope
     fleet = config["fleet"]

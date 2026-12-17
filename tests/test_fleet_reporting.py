@@ -649,3 +649,30 @@ def test_reporting_failure_preserves_core_success_and_summary(guided, capsys, er
     assert result["targets"][0]["deployment"] == "verified"
     out = capsys.readouterr().out
     assert "Fleet reporting" in out and "private aws details" not in out and "SENSITIVE" not in out
+
+
+def test_retry_only_transient_reporting_reads(installation, monkeypatch):
+    from botocore.exceptions import ConnectTimeoutError
+
+    delay = Mock()
+    monkeypatch.setattr(reporting.time, "sleep", delay)
+    timeout = ConnectTimeoutError(endpoint_url="https://example.invalid")
+    session = Mock()
+    guide.own_session.side_effect = [timeout, session]
+    reads = reporting._ReportReads(installation.config["core"])
+    reads.client("cloudformation", config=deploy.CONFIG)
+    config = session.client.call_args.kwargs["config"]
+    assert config.retries == {"mode": "standard", "total_max_attempts": 3}
+    assert config.ignore_configured_endpoint_urls
+    assert deploy.CONFIG.retries["total_max_attempts"] == 1
+    delay.assert_called_once_with(1)
+    guide.own_session.reset_mock()
+    guide.own_session.side_effect = timeout
+    with pytest.raises(ConnectTimeoutError):
+        reporting._ReportReads(installation.config["core"])
+    assert guide.own_session.call_count == 3
+    guide.own_session.reset_mock()
+    guide.own_session.side_effect = cf_error("AccessDenied")
+    with pytest.raises(reporting.ClientError):
+        reporting._ReportReads(installation.config["core"])
+    guide.own_session.assert_called_once()
