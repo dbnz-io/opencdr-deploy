@@ -978,6 +978,9 @@ def connect(plan_reference, *, another=False):
                 checks += 1
             elif step == "ready-to-export":
                 path = export_connection(args, config, present=True)
+                from . import fleet_reporting_setup
+
+                fleet_reporting_setup.after_connect(args, config, path)
                 if args is not original:
                     wizard.print_wrapped(
                         "Use this JSON in the workspace that supplied these values. "

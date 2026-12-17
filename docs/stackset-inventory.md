@@ -1,5 +1,32 @@
 # Read StackSet rollout and drift inventory
 
+## Guided reporting for Fleet Manager
+
+Guided organization installs offer Fleet deployment reports after Core registers.
+Connect the workspace before or after installing Core. If you connect later, run
+`ocdr install connect` on the machine that holds the original installation plans.
+Use the same workspace values to resume an additional connection.
+
+Review the Fleet account, observer, Core targets and exact StackSets together.
+One approval creates or updates the reporting stack. Fleet checks rollout every
+five minutes and requests drift detection daily at 03:10 UTC. AWS can charge for
+the collector and storage. A drift check reports differences and never repairs them.
+The private S3 bucket is retained when the reporting stack is removed.
+
+The collector checks each StackSet against the reviewed release, template and
+membership. A change in membership blocks the daily scan. For a new set, rerun
+the guided installer and review the combined scope. Keep the private plans and
+receipts for every Region. Missing receipts, a replaced role or a changed stack
+require review. If an AWS change is unconfirmed, inspect the original operation
+before retrying. You can defer reporting without undoing Core registration.
+
+In **Control Plane → Fleet → Deployments**, check AWS rollout, drift and Core
+reporting separately. A current rollout can have drift. A new deployment can show
+**Not checked** until the first daily scan. Standalone Core has its own health
+check and no StackSet. The read-only inventory command below remains available.
+
+## Manual inventory
+
 Use `ocdr stacksets inventory` from the account and Region that
 administer a CloudFormation StackSet. It compares the instances AWS returns for
 one exact StackSet with a reviewed set of OpenCDR targets. It reads existing

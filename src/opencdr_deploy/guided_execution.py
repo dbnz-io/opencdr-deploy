@@ -604,6 +604,7 @@ def print_summary(data):
 
 
 def run(args, plan):
+    reporting = []
     data = {
         "plan": str(args.plan),
         "checks_started_at": datetime.now(UTC).strftime("%Y-%m-%d %H:%M"),
@@ -665,6 +666,12 @@ def run(args, plan):
                 except regional.REGIONAL_FAILURES as error:
                     _issue(row["account_id"], error)
                     data["setup"] = "partial"
+            if (
+                config["mode"] == "organization"
+                and rows
+                and all(row["fleet_registration"] == "registered" for row in rows)
+            ):
+                reporting.append((child, config))
         for route, row in zip(plan["forwarding"], data["forwarding"], strict=True):
             try:
                 guide.require(
@@ -681,6 +688,21 @@ def run(args, plan):
                 data["setup"] = "partial"
     except (wizard.Back, KeyboardInterrupt, EOFError):
         data["setup"] = "paused"
+    if reporting and data["setup"] != "paused":
+        from . import fleet_reporting_setup
+
+        # A reporting review is independent of the verified Core operations.
+        try:
+            fleet_reporting_setup.after_rollout(args, reporting)
+        except (wizard.Back, KeyboardInterrupt, EOFError):
+            wizard.print_wrapped("Fleet reporting paused. Your Core installations are unchanged.")
+        except regional.REGIONAL_FAILURES as error:
+            wizard.print_wrapped(
+                "Fleet reporting needs attention. Your Core installations are unchanged.",
+                color="33",
+            )
+            if isinstance(error, guide.FleetManagerError):
+                wizard.print_wrapped(terminal_ui.clean(str(error)), color="33")
     # The interactive wizard can still update collection and package outcomes.
     if getattr(args, "defer_summary", False) and data["setup"] != "paused":
         data["summary_pending"] = True
