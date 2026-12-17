@@ -675,6 +675,7 @@ def test_connect_callable_requires_review_and_can_reopen_saved_connection(
     output = capsys.readouterr().out
     assert "Control Plane connection file ready" in " ".join(output.split())
     assert EXTERNAL_ID not in output
+    monkeypatch.setattr("builtins.input", lambda _: "1")
     assert link.connect(plan) == result
     ctx.cfn.create_change_set.assert_called_once()
     ctx.cfn.execute_change_set.assert_called_once()

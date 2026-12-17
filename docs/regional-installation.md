@@ -663,6 +663,27 @@ are reported separately for each account and Region.
    connection JSON, select **Connect Fleet Manager** and check the result.
    Keep `*.fleet.installation.json` for the local Core setup only.
 
+### Use a different Role ARN or External ID
+
+1. Open **Fleet Manager → Setup** in the new Control Plane workspace.
+   Copy its Role ARN and External ID together.
+2. Run `ocdr install connect` and choose **Connect another workspace**.
+   Enter the two new values. To resume or reopen an additional connection,
+   choose this same option and enter its original pair again.
+3. Review the account, Region and proposed read-only access. Approve preparation
+   and review the AWS changes before applying. A new connection creates a
+   separate CloudFormation stack with its own IAM role and Secrets Manager
+   secret. AWS charges can apply.
+4. After verification, paste the **new** JSON into the same workspace.
+   If the Control Plane reports `FLEET-02`, ask the platform administrator
+   to check the exact observer role and External ID for this workspace.
+
+**Use the original connection JSON** reopens the first connection. Each
+additional workspace has its own file and access. The original stays active.
+Removing access to an old workspace requires a separate review of that
+workspace’s IAM role and connection. Keep your original installation plan,
+connection files and receipts private. Never edit the JSON to switch workspaces.
+
 ### Connecting Fleet v0.2.0
 
 This version has an observer API but lacks built-in workspace parameters.

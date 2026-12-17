@@ -1,7 +1,9 @@
-"""Separate a legacy Fleet's read-only workspace grant from its installation stack."""
+"""Create isolated read-only grants for legacy Fleets and additional workspaces."""
 
 import json
 import re
+from argparse import Namespace
+from pathlib import Path
 from uuid import uuid4
 
 from . import artifacts, guided_fleet_reuse
@@ -18,9 +20,73 @@ UNSUPPORTED = (
 )
 
 
-def companion_name(fleet_stack_id):
-    """Bind the workspace stack name to the original physical Fleet stack ARN."""
-    return "opencdr-fleet-workspace-" + link.digest({"fleet_stack_id": fleet_stack_id})[:24]
+def companion_name(fleet_stack_id, workspace_sha256=None):
+    """Keep the historical first name, and separate later grants by the full pair."""
+    identity = {"fleet_stack_id": fleet_stack_id}
+    if workspace_sha256 is not None:
+        guide.require(guide.matches(guide.SHA, workspace_sha256), "Invalid workspace selection.")
+        identity["workspace_sha256"] = workspace_sha256
+    return "opencdr-fleet-workspace-" + link.digest(identity)[:24]
+
+
+def journal_plan(args):
+    """Return a file prefix only. Never replace the source installation plan."""
+    selected = getattr(args, "workspace_sha256", None)
+    stack_id = getattr(args, "workspace_stack_id", None)
+    if selected is None and stack_id is None:
+        return args.plan
+    guide.require(
+        bool(stack_id) and guide.matches(guide.SHA, selected),
+        "Reopen this workspace with the original Fleet plan and workspace values.",
+    )
+    return Path(f"{args.plan}.{companion_name(stack_id, selected)}")
+
+
+def journal_args(args):
+    """Use this namespace solely for the private connection export."""
+    return Namespace(**{**vars(args), "plan": journal_plan(args)})
+
+
+def _pair(bootstrap, external):
+    guide.require(
+        guide.matches(guide.CONSOLE_ROLE, bootstrap)
+        and guide.matches(guide.CONSOLE_EXTERNAL_ID, external),
+        "Check the workspace Role ARN and External ID.",
+    )
+    return link._workspace_digest(bootstrap, external)
+
+
+def _verified_parent(args, config, stack, scope, selected):
+    # Always read the original journal. A saved file alone never proves a live connection.
+    parent = Namespace(plan=args.plan, plan_sha256=args.plan_sha256)
+    bundle = link.verified_bundle(parent, config)
+    role = link._parameter_rows(stack).get(link.BOOTSTRAP, {}).get("ParameterValue")
+    if link.OUTPUT not in link._outputs(stack):
+        attempt = link._attempt(parent, scope)
+        guide.require(attempt is not None, "Verify the original Fleet workspace first.")
+        role = attempt["bootstrap_role_arn"]
+    pair = _pair(role, bundle["externalId"])
+    guide.require(pair != selected, "This workspace is already connected. Use its existing JSON.")
+    path = guide.companion(parent.plan, "fleet", "connection.json")
+    if path.exists() or path.is_symlink():
+        guide.require(
+            guide.encode(guide.read_json(path, private=True)) == guide.encode(bundle),
+            "The original workspace file differs from the verified Fleet connection.",
+        )
+    return link.digest({"workspace_sha256": pair, "bundle": bundle})
+
+
+def additional_args(args, config, bootstrap, external):
+    """Select a separate, resumable grant on a Fleet with a verified first connection."""
+    guide.require(journal_plan(args) == args.plan, "Choose the original Fleet installation.")
+    selected = _pair(bootstrap, external)
+    _, _, stack, scope = link._live(args, config)
+    parent = _verified_parent(args, config, stack, scope, selected)
+    result = Namespace(**vars(args))
+    result.workspace_sha256 = selected
+    result.workspace_stack_id = stack["StackId"]
+    result.workspace_parent_sha256 = parent
+    return result
 
 
 def _properties(resources, name, kind):
@@ -202,15 +268,29 @@ class Companion:
     def __init__(self, args, config, session, cfn, original, scope, original_template):
         self.args, self.session, self.cfn, self.original = args, session, cfn, original
         self.target, self.scope = config["fleet"], scope
+        self.config = config
+        self.selected = getattr(args, "workspace_sha256", None)
         guide.require(
             original.get("StackStatus") in link.STABLE, "Verify the deployed Fleet first."
         )
-        guide.require(
-            not (guide.PLATFORM_FIELDS & self.target.keys())
-            and not ({link.BOOTSTRAP, link.EXTERNAL} & link._parameter_rows(original).keys())
-            and link.OUTPUT not in link._outputs(original),
-            "The Fleet has incomplete native workspace settings. Verify its original stack first.",
-        )
+        if self.selected is not None:
+            guide.require(
+                getattr(args, "workspace_stack_id", None)
+                == original["StackId"]
+                == scope["stack_id"]
+                and guide.matches(guide.SHA, getattr(args, "workspace_parent_sha256", None)),
+                "This workspace selection belongs to another Fleet installation.",
+            )
+        if self.selected is not None and link.OUTPUT in link._outputs(original):
+            link._require_observer_template(original_template, self.target["stage"])
+        else:
+            guide.require(
+                not (guide.PLATFORM_FIELDS & self.target.keys())
+                and not ({link.BOOTSTRAP, link.EXTERNAL} & link._parameter_rows(original).keys())
+                and link.OUTPUT not in link._outputs(original),
+                "The Fleet has incomplete native workspace settings. "
+                "Verify its original stack first.",
+            )
         _require_observer_route(original_template)
         self.endpoint = guide.console_connection_endpoint(
             link._outputs(original).get("FleetManagerApiUrl"), self.target
@@ -229,9 +309,21 @@ class Companion:
             "AWS::ApiGateway::Deployment",
         )
         _deployed_route(session, api, self.target["stage"], deployment)
-        self.name = companion_name(original["StackId"])
+        self.name = companion_name(original["StackId"], self.selected)
         self.template = _template(self.target, original["StackId"], self.endpoint, api, deployment)
         self.binding = {"stack_name": self.name, "template_sha256": link.digest(self.template)}
+        if self.selected is not None:
+            self.binding["parent_sha256"] = args.workspace_parent_sha256
+
+    def _check_parent(self):
+        if self.selected is not None:
+            parent = _verified_parent(
+                self.args, self.config, self.original, self.scope, self.selected
+            )
+            guide.require(
+                parent == self.args.workspace_parent_sha256,
+                "The original Fleet connection changed. Verify it before continuing.",
+            )
 
     def _state(self, state, **data):
         return {"state": state, "companion_stack": self.name, **data}
@@ -239,7 +331,11 @@ class Companion:
     def _attempt(self):
         attempt = link._attempt(self.args, self.scope)
         guide.require(
-            attempt is None or attempt.get("companion") == self.binding,
+            attempt is None
+            or (
+                attempt.get("companion") == self.binding
+                and (self.selected is None or attempt["workspace_sha256"] == self.selected)
+            ),
             "The saved workspace review differs from the verified Fleet observer deployment.",
         )
         return attempt
@@ -420,9 +516,15 @@ class Companion:
         )
 
     def prepare(self, bootstrap, external):
+        if self.selected is not None:
+            guide.require(
+                _pair(bootstrap, external) == self.selected,
+                "Use the same Role ARN and External ID as the selected workspace.",
+            )
         if self._attempt() is not None:
             return self.status()
         self._require_empty_slot()
+        self._check_parent()
         link.require_unlocked(self.session, self.original)
         attempt = {
             "scope": self.scope,
@@ -462,6 +564,7 @@ class Companion:
             and self._review(self._read_stack(ack["stack_id"]), attempt, ack) == saved,
             "The workspace stack review changed or was already applied. Check its status.",
         )
+        self._check_parent()
         link.require_unlocked(self.session, self.original)
         arn = ack["change_set_arn"]
         guide.private_write(

@@ -256,10 +256,47 @@ def test_fleet_review_accepts_cloudformation_unused_export_response(setup):
     assert result.index("Checking AWS with read-only calls") < result.index("Review AWS uninstall")
     assert "Review only. No changes requested." in result
     env.cfn.list_imports.assert_called_once_with(ExportName="test-endpoint")
-    assert "This uninstall leaves it in place." in result
+    assert "Possible first workspace stack" in result
+    assert "leaves any separate workspace stacks, their IAM roles and connection secrets" in result
+    assert "Metadata.OpenCDR.FleetStackId" in result
     assert "opencdr-fleet-workspace-" + digest({"fleet_stack_id": env.stack_id})[:24] in result
     env.cfn.delete_stack.assert_not_called()
     assert not env.workers.writes and not env.journal("review").exists()
+
+
+@pytest.mark.parametrize("role, secret", [("delete", "retain"), ("retain", "delete")])
+def test_native_fleet_review_warns_about_other_workspaces_without_local_records(
+    role, secret, capsys, monkeypatch
+):
+    monkeypatch.setenv("NO_COLOR", "1")
+    uninstall._summarize(
+        {
+            "identity": {"part": "fleet", "stack_id": "original-stack-id"},
+            "member": None,
+            "service_role": None,
+            "workers": [],
+            "resources": [
+                {
+                    "logical_id": "PlatformConnectionInvokeRole",
+                    "physical_id": "observer-role",
+                    "type": "AWS::IAM::Role",
+                    "action": role,
+                },
+                {
+                    "logical_id": "PlatformConnectionSecret",
+                    "physical_id": "connection-secret",
+                    "type": "AWS::SecretsManager::Secret",
+                    "action": secret,
+                },
+            ],
+        }
+    )
+    out = " ".join(capsys.readouterr().out.split())
+    assert f"{role.capitalize()} · Fleet stack · Control Plane observer role" in out
+    assert f"{secret.capitalize()} · Fleet stack · Control Plane connection secret" in out
+    assert "leaves any separate workspace stacks, their IAM roles and connection secrets" in out
+    assert "opencdr-fleet-workspace-" in out and "Metadata.OpenCDR.FleetStackId" in out
+    assert "Possible first workspace stack" not in out and "access will be lost" not in out
 
 
 def test_local_archive_keeps_private_evidence_and_other_records(setup):
@@ -279,6 +316,7 @@ def test_aws_preview_and_noninteractive_guard_do_not_mutate(setup):
     env.factory.assert_not_called()
     preview = env.invoke(*env.command, "--aws", "--dry-run", tty=False)
     assert env.stack_id in preview and "retained" in preview
+    assert "opencdr-fleet-workspace-" not in preview
     env.sts.get_caller_identity.assert_called()
     env.cfn.describe_stacks.assert_called_with(StackName=env.stack_id)
     env.cfn.delete_stack.assert_not_called()
@@ -382,6 +420,7 @@ def test_lost_ack_observes_only_original_token_and_keeps_entry_without_proof(set
     env.cfn.delete_stack.assert_called_once()
 
 
+@pytest.mark.parametrize("setup", ["core", "fleet"], indirect=True)
 @pytest.mark.parametrize("error", [TimeoutError, KeyboardInterrupt])
 def test_interrupt_after_claim_cannot_replay_even_if_the_stack_is_unchanged(setup, error):
     env = setup
@@ -396,6 +435,7 @@ def test_interrupt_after_claim_cannot_replay_even_if_the_stack_is_unchanged(setu
         extra = ["--dry-run"] if dry_run else []
         out = env.invoke(*env.command, "--aws", *extra, tty=not dry_run, expected=1)
         assert "AWS removal outcome unknown" in out and token in out
+        assert ("leaves any separate workspace stacks" in out) == (env.part == "fleet")
     env.cfn.describe_stacks.side_effect = TimeoutError("private error")
     out = env.invoke(*env.command, "--aws", "--dry-run", tty=False, expected=1)
     assert "AWS removal outcome unknown" in out and token in out

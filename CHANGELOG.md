@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.16.1 (2026-12-17)
+
+- Choose the original Fleet connection or enter another workspace’s Role ARN
+  and External ID with `ocdr install connect`. Keep separate AWS reviews,
+  private JSON files and resumable operations for each connection.
+- Explain which workspace resources remain after a Fleet uninstall.
+
 ## 0.15.0 (unreleased)
 
 - Discover compatible prebuilt Core and Fleet Manager versions from an

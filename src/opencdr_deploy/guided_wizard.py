@@ -1865,6 +1865,7 @@ def offer_core(registry_path, result, requested_enrollment_mode=None):
             options["connect"] = "Connect to Control Plane"
         elif core is None:
             options["view"] = "View Control Plane connection JSON"
+            options["another"] = "Connect another workspace · enter Role ARN and External ID"
         if core is None and result.get("delegation") not in {"ready", "not-required"}:
             options["delegate"] = "Set up StackSets delegation for multiple accounts"
         if core is None:
@@ -1881,6 +1882,12 @@ def offer_core(registry_path, result, requested_enrollment_mode=None):
             step = choose("What next?", options)
             if step == "view":
                 fleet_wizard.view_connection(plan)
+                continue
+            if step == "another":
+                from . import fleet_control_plane
+
+                # Keep the original handoff as the installation's default.
+                fleet_control_plane.connect(plan, another=True)
                 continue
             if step == "mcp":
                 from . import mcp_setup

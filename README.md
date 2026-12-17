@@ -214,6 +214,11 @@ See
    Check the website result. The local `*.fleet.installation.json` is for
    Core setup. Keep both files private.
 
+**Already connected?** Run `ocdr install connect` and select
+**Connect another workspace** to enter a different Role ARN and External ID.
+This keeps the original access and JSON file. To resume, enter the same new
+pair again. See [workspace connections](docs/regional-installation.md#use-a-different-role-arn-or-external-id).
+
 For a standalone Core that requires its own Control Plane observer, use
 the [manual standalone setup](docs/manual-installation.md) with the workspace
 bootstrap input before deploying. Independent guided Core leaves legacy

@@ -274,6 +274,19 @@ def _unchanged(approved, fresh, *, paused=False):
     require(digest(approved) == digest(fresh), CHANGED)
 
 
+def _workspace_warning():
+    wizard.print_wrapped(
+        "This uninstall leaves any separate workspace stacks, their IAM roles and "
+        "connection secrets in AWS. Review them separately.",
+        color="33",
+    )
+    wizard.print_wrapped(
+        "Even without local records, look for the opencdr-fleet-workspace- prefix in "
+        "CloudFormation. Match Metadata.OpenCDR.FleetStackId in each template to the "
+        "Fleet stack ID above."
+    )
+
+
 def _summarize(plan):
     target = plan["identity"]
     wizard.heading("Review AWS uninstall")
@@ -305,19 +318,23 @@ def _summarize(plan):
             "and select the retained data for a separate deletion review.",
             color="33",
         )
-    if any(r["logical_id"] == "PlatformConnectionSecret" for r in resources):
-        wizard.print_wrapped(
-            "The Control Plane connection secret and observer access will be lost.", color="33"
-        )
-    elif target["part"] == "fleet":
+    if target["part"] == "fleet":
         from .fleet_workspace_companion import companion_name
 
-        wizard.print_wrapped(
-            "If you connected the Control Plane through a separate workspace stack, "
-            "review it separately in CloudFormation. This uninstall leaves it in place.",
-            color="33",
-        )
-        wizard.print_wrapped(companion_name(target["stack_id"]))
+        actions = {r["logical_id"]: r["action"] for r in resources}
+        for logical, label in (
+            ("PlatformConnectionInvokeRole", "Control Plane observer role"),
+            ("PlatformConnectionSecret", "Control Plane connection secret"),
+        ):
+            if logical in actions:
+                wizard.print_wrapped(
+                    f"{actions[logical].capitalize()} · Fleet stack · {label}", color="33"
+                )
+        if "PlatformConnectionSecret" not in actions:
+            wizard.print_wrapped(
+                "Possible first workspace stack · " + companion_name(target["stack_id"])
+            )
+        _workspace_warning()
     wizard.print_wrapped(
         "Stop external traffic and jobs. Disconnect integrations, reconcile outstanding "
         "work and back up data first. Logs and bucket policies marked for deletion will "
@@ -449,6 +466,8 @@ def _check_claim(path, row, *, dry_run):
     )
     wizard.print_wrapped(f"Checking original operation · {review['token']}")
     wizard.print_wrapped(f"Original stack · {clean(row.stack_id)}")
+    if row.part == "fleet":
+        _workspace_warning()
     try:
         source = _source(row)
         session = _RemovalSession(row)

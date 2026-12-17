@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ocdr"
-version = "0.16.0"
+version = "0.16.1"
 description = "Install and manage OpenCDR Core and Fleet Manager on AWS"
 readme = "packaging/ocdr/README.md"
 requires-python = ">=3.11"

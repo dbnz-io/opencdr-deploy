@@ -42,7 +42,9 @@ PREPARING = {"CREATE_PENDING", "CREATE_IN_PROGRESS"}
 
 
 def _path(args, name):
-    return guide.companion(args.plan, "fleet", f"control-plane-{name}.json")
+    from .fleet_workspace_companion import journal_plan
+
+    return guide.companion(journal_plan(args), "fleet", f"control-plane-{name}.json")
 
 
 def _read(args, name):
@@ -350,7 +352,9 @@ def _companion(args, config, session, cfn, stack, scope, template):
         "Resources": {ROLE, SECRET},
         "Outputs": {OUTPUT},
     }
-    if any(names & template.get(section, {}).keys() for section, names in native_keys.items()):
+    if not getattr(args, "workspace_sha256", None) and any(
+        names & template.get(section, {}).keys() for section, names in native_keys.items()
+    ):
         return None
     from .fleet_workspace_companion import Companion
 
@@ -606,21 +610,30 @@ def verified_bundle(args, config):
 
 
 def export_connection(args, config, *, present=False):
-    return fleet_installation.save_connection(args, verified_bundle(args, config), present=present)
+    from .fleet_workspace_companion import journal_args
+
+    return fleet_installation.save_connection(
+        journal_args(args), verified_bundle(args, config), present=present
+    )
 
 
 def handoff_status(args, config, *, stack=None):
     """Only classify a saved export as ready after a fresh read. No files are written."""
+    from .fleet_workspace_companion import journal_plan
     from .regional_install import REGIONAL_FAILURES
 
-    path = guide.companion(args.plan, "fleet", "connection.json")
+    path = guide.companion(journal_plan(args), "fleet", "connection.json")
     try:
         if path.exists() or path.is_symlink():
             saved = guide.read_json(path, private=True)
             if guide.encode(saved) != guide.encode(verified_bundle(args, config)):
                 return "export-unverified"
             return "file-ready-to-import"
-        if stack is not None and OUTPUT in _outputs(stack):
+        if (
+            not getattr(args, "workspace_sha256", None)
+            and stack is not None
+            and OUTPUT in _outputs(stack)
+        ):
             return "ready-to-export"
         if _read(args, "attempt") is not None:
             return "setup-started"
@@ -660,7 +673,6 @@ def _workspace_input(wizard, temporary):
     wizard.print_wrapped(
         "Copy PlatformBootstrapRoleArn and the full PlatformExternalId, even if it wraps."
     )
-    wizard.print_wrapped("On older pages, expand “I don’t see this output” to find both values.")
     print()
     wizard.print_wrapped("In this terminal", indent="2  ", continuation="   ", color="1")
     wizard.print_wrapped(
@@ -749,13 +761,38 @@ def _paused(wizard, args, config, state="setup-paused"):
                 wizard.print_wrapped("AWS preparation is unconfirmed. Keep the original request.")
     except (guide.FleetManagerError, OSError, ValueError):
         wizard.print_wrapped("The saved request could not be verified. Keep the original plan.")
-    wizard.print_wrapped("Run ocdr install connect for this Fleet to check and resume setup.")
+    if getattr(args, "workspace_sha256", None):
+        wizard.print_wrapped(
+            "Run ocdr install connect, choose Connect another workspace and enter the same "
+            "Role ARN and External ID to resume this request."
+        )
+    else:
+        wizard.print_wrapped("Run ocdr install connect for this Fleet to check and resume setup.")
     return {"control_plane": state}
 
 
-def connect(plan_reference):
+def _another_workspace(wizard):
+    wizard.print_wrapped(
+        "This Fleet already has a workspace connection. You can keep it and add another."
+    )
+    choice = wizard.choose(
+        "Control Plane connection",
+        {
+            "original": "Use the original connection JSON",
+            "another": "Connect another workspace · enter Role ARN and External ID",
+            "exit": "Finish for now",
+        },
+        default="original",
+    )
+    if choice == "exit":
+        raise wizard.Back
+    return choice == "another"
+
+
+def connect(plan_reference, *, another=False):
     """Run the deferred connection step for a Fleet plan, including on resume."""
     from . import guided_wizard as wizard
+    from .fleet_workspace_companion import additional_args
     from .regional_install import REGIONAL_FAILURES
 
     wizard.terminal()
@@ -769,13 +806,30 @@ def connect(plan_reference):
     wizard.heading("Connect Fleet to the Control Plane")
     fleet = config["fleet"]
     wizard.print_wrapped(f"{fleet['account_id']} · {fleet['region']} · stage {fleet['stage']}")
+    original = args
+    choosing = False
     reviewed_workspace = None
     checks = 0
     while True:
         try:
             current = status(args, config)
             step = current["state"]
-            if step == "ready-to-configure" or current.get("retry_prepare"):
+            select = False
+            if args is original and step == "ready-to-export":
+                saved = guide.companion(original.plan, "fleet", "connection.json")
+                choosing = another or saved.exists()
+                select = choosing and (another or _another_workspace(wizard))
+            elif args is original and another:
+                wizard.print_wrapped(
+                    "Verify the original connection before adding another workspace.", color="33"
+                )
+                break
+            if select or step == "ready-to-configure" or current.get("retry_prepare"):
+                if select:
+                    wizard.print_wrapped(
+                        "Enter the values from the new workspace. Your original access and "
+                        "JSON file stay in place. Use the same two values to resume later."
+                    )
                 if current.get("retry_prepare"):
                     wizard.print_wrapped(
                         "AWS has not confirmed preparation. Use the same workspace values "
@@ -790,6 +844,14 @@ def connect(plan_reference):
                         workspace["platform_connection_sha256"],
                     )
                     role = settings["bootstrap_role_arn"]
+                    if select:
+                        args = additional_args(original, config, role, settings["external_id"])
+                        current = status(args, config)
+                        if current["state"] != "ready-to-configure" and not current.get(
+                            "retry_prepare"
+                        ):
+                            # Resume, verify or export only this specific workspace's operation.
+                            continue
                     _access_review(wizard, fleet, role, current.get("companion_stack"))
                     wizard.print_wrapped(
                         "AWS will prepare a change set for review. Access requires separate "
@@ -800,6 +862,9 @@ def connect(plan_reference):
                             "Prepare the Control Plane change set?", "Prepare AWS changes"
                         )
                     except wizard.Back:
+                        if select:
+                            args = original
+                            another = True
                         continue
                     if not approved:
                         break
@@ -845,6 +910,15 @@ def connect(plan_reference):
                 checks += 1
             elif step == "ready-to-export":
                 path = export_connection(args, config, present=True)
+                if args is not original:
+                    wizard.print_wrapped(
+                        "Use this JSON in the workspace that supplied these values. "
+                        "Your original connection is unchanged."
+                    )
+                    wizard.print_wrapped(
+                        "If the platform reports FLEET-02, ask its administrator to authorize "
+                        "this workspace’s observer role and External ID."
+                    )
                 result = {"control_plane": "connection-file-saved", "connection": path}
                 if current.get("companion_stack"):
                     result["companion_stack"] = current["companion_stack"]
@@ -877,4 +951,7 @@ def connect(plan_reference):
                     break
             except (wizard.Back, EOFError, KeyboardInterrupt):
                 break
+    if choosing and args is original:
+        wizard.print_wrapped("Your original workspace connection is unchanged.")
+        return {"control_plane": "setup-paused"}
     return _paused(wizard, args, config)
