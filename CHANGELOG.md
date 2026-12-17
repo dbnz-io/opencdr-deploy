@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.16.2 (2026-12-17)
+
+- After Core registers with Fleet Manager in an AWS Organization, review
+  the selected StackSets and approve scheduled reporting in one step.
+  Fleet checks rollout every five minutes and requests a drift check daily
+  at 03:10 UTC. Drift checks never change Core resources.
+- Connect your workspace before or after installing Core. To set up reporting
+  later, run `ocdr install connect` where you saved the installation plans.
+- Retry temporary connection failures during read-only reporting checks.
+  AWS changes still require a confirmed outcome before you can proceed.
+
 ## 0.16.1 (2026-12-17)
 
 - Choose the original Fleet connection or enter another workspace’s Role ARN

@@ -195,8 +195,10 @@ includes detection activation, the IAM observer and all three detection packages
 Core v1.3.0 and earlier lack the required guided installation features.
 Resuming a saved plan keeps its original verified package.
 Fleet v0.2.0 supports the [separate workspace connection](#connect-a-workspace-later)
-when the installer verifies its IAM observer API. StackSet operation reporting
-requires a compatible newer build.
+when the installer verifies its IAM observer API. For guided organization
+installs, you can approve a [separate reporting stack](stackset-inventory.md)
+to check rollout and drift. Native StackSet operation reports and centralized
+alerts require a newer Fleet build.
 
 ### Require every selected Region to pass preflight
 

@@ -73,9 +73,8 @@ installed tool. These shell commands apply to macOS/Linux or Windows WSL.
 
 ## Guided and manual installation
 
-The installer ships as one Python package, `ocdr`. Until the first release
-appears on [PyPI](https://pypi.org/project/ocdr/), use the source instructions
-above. After publication, install the CLI in a fresh environment with Python 3.11+.
+Install [ocdr from PyPI](https://pypi.org/project/ocdr/) in a fresh environment
+with Python 3.11 or newer.
 
 ```bash
 python3 -m venv "$HOME/.ocdr-cli"

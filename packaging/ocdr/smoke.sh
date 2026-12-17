@@ -23,9 +23,16 @@ cd "$smoke_root"
 "$smoke_python" -m pip install --no-index --find-links "$smoke_root/wheelhouse" --pre ocdr
 "$smoke_python" -m pip check
 "$smoke_python" - <<'PY'
+from hashlib import sha256
 from importlib.metadata import PackageNotFoundError, distribution
+from importlib.resources import files
 
 import opencdr_deploy
+from opencdr_deploy.fleet_reporting_template import _BLUEPRINT_SHA256
+
+blueprint = files(opencdr_deploy).joinpath("fleet_reporting.json").read_bytes()
+if sha256(blueprint).hexdigest() != _BLUEPRINT_SHA256:
+    raise SystemExit("The installed Fleet reporting template does not match the release.")
 
 cli = distribution("ocdr")
 assert cli.version == opencdr_deploy.__version__

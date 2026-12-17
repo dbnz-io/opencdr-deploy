@@ -71,8 +71,8 @@ _TAGS = {
             "e6d639f733145141612972f784af4ac0036ce687258a71eb4aa3280c5125caf5",
             warning=(
                 "Hosted Control Plane access uses a separate connection stack after observer "
-                "verification. StackSet operation reporting and centralized alerts "
-                "require a newer Fleet release."
+                "verification. A separate reporting stack can check rollout and drift. "
+                "Native StackSet operation reports and centralized alerts need a newer version."
             ),
         ),
         "v0.1.1": _Tag("e139272ec2d789bf050049ec5ff661127aa3b7ac", blocked=_FLEET_BLOCK),
