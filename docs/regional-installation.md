@@ -656,8 +656,11 @@ are reported separately for each account and Region.
 2. **Terminal.** Choose **Connect to Control Plane** or run `ocdr install connect`.
    Enter both values, one at a time. The fields are visible. If you need
    hidden input, enter `/paste` at Role ARN. You can also enter the path to
-   the private installer input there. Review the AWS changes. After verification
-   the installer saves `*.fleet.connection.json`. Choose **Show private JSON**
+   the private installer input there. Review the account, Region, role and
+   access. Choose **Create workspace connection** once. `ocdr` prepares the
+   changes and applies them only if they match this review. If you pause
+   before execution, review and approve again when you resume. After
+   verification the installer saves `*.fleet.connection.json`. Choose **Show private JSON**
    only if the screen and scrollback are private.
 3. **Control Plane website.** Return to the same workspace, paste the entire
    connection JSON, select **Connect Fleet Manager** and check the result.
@@ -670,8 +673,8 @@ are reported separately for each account and Region.
 2. Run `ocdr install connect` and choose **Connect another workspace**.
    Enter the two new values. To resume or reopen an additional connection,
    choose this same option and enter its original pair again.
-3. Review the account, Region and proposed read-only access. Approve preparation
-   and review the AWS changes before applying. A new connection creates a
+3. Review the account, Region and proposed read-only access. Choose
+   **Create workspace connection**. A new connection creates a
    separate CloudFormation stack with its own IAM role and Secrets Manager
    secret. AWS charges can apply.
 4. After verification, paste the **new** JSON into the same workspace.
@@ -690,7 +693,7 @@ This version has an observer API but lacks built-in workspace parameters.
 The installer checks the original Fleet stack, its template and its deployed
 API Gateway stage. For compatible installations, it offers a separate
 `opencdr-fleet-workspace-…` CloudFormation stack in the same account and
-Region. Review the workspace role, then approve the change set to create
+Region. Review the workspace role, then approve the connection to create
 a read-only IAM role and a connection secret in AWS Secrets Manager.
 The existing Fleet stack stays in place. The private JSON becomes available
 after the installer verifies the new stack, role and secret.

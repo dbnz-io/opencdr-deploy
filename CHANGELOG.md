@@ -5,6 +5,8 @@
 - Choose the original Fleet connection or enter another workspace’s Role ARN
   and External ID with `ocdr install connect`. Keep separate AWS reviews,
   private JSON files and resumable operations for each connection.
+- Approve a new Fleet workspace connection once. The installer checks the
+  AWS changes against that approval before applying them in the same run.
 - Explain which workspace resources remain after a Fleet uninstall.
 
 ## 0.15.0 (unreleased)

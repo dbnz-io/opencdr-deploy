@@ -577,12 +577,12 @@ def test_workspace_back_at_prepare_rechecks_the_edited_scope(setup, monkeypatch)
         [old_role, "opencdr-v1-" + "b" * 64, BOOTSTRAP["bootstrap_role_arn"], EXTERNAL_ID]
     )
     monkeypatch.setattr("builtins.input", lambda _: next(inputs))
-    decide = Mock(side_effect=[wizard.Back, True])
-    monkeypatch.setattr(wizard, "decide", decide)
+    confirm = Mock(side_effect=[wizard.Back, None])
+    monkeypatch.setattr(wizard, "confirm", confirm)
     monkeypatch.setattr(link.time, "sleep", Mock(side_effect=KeyboardInterrupt))
     result = link.connect({"plan": str(ctx.args.plan), "plan_sha256": ctx.args.plan_sha256})
     assert result == {"control_plane": "setup-paused"}
-    assert decide.call_count == 2
+    assert confirm.call_count == 2
     ctx.cfn.create_change_set.assert_called_once()
     attempt = link._read(ctx.args, "attempt")
     assert attempt["bootstrap_role_arn"] == BOOTSTRAP["bootstrap_role_arn"]
@@ -647,22 +647,27 @@ def test_connect_callable_requires_review_and_can_reopen_saved_connection(
 ):
     ctx = setup
     monkeypatch.setattr(wizard, "terminal", lambda: None)
+    monkeypatch.setenv("OCDR_SIMPLE_TERMINAL", "1")
+    proposal = {}
+    confirm = Mock(wraps=wizard.confirm)
+    monkeypatch.setattr(wizard, "confirm", confirm)
     prompts = iter(
         [
             ("Role ARN", ctx.workspace["platform_connection_file"]),
-            ("Prepare the Control Plane change set", "yes"),
-            ("Choose an action", "yes"),
+            ("Choose an action", "3"),
         ]
     )
 
     def answer(prompt):
         label, value = next(prompts)
         assert prompt.startswith(label)
-        if label.startswith("Prepare"):
-            ctx.cfn.create_change_set.assert_not_called()
-        if label.startswith("Choose"):
-            ctx.cfn.execute_change_set.assert_not_called()
-        return value() if callable(value) else value
+        ctx.cfn.create_change_set.assert_not_called()
+        ctx.cfn.execute_change_set.assert_not_called()
+        if label == "Choose an action":
+            path, pin, _ = confirm.call_args.args
+            proposal.update(guide.read_json(path, pin, private=True))
+            assert EXTERNAL_ID not in path.read_text()
+        return value
 
     monkeypatch.setattr("builtins.input", answer)
     checks = iter([ctx.ready, ctx.complete])
@@ -677,6 +682,14 @@ def test_connect_callable_requires_review_and_can_reopen_saved_connection(
     assert EXTERNAL_ID not in output
     monkeypatch.setattr("builtins.input", lambda _: "1")
     assert link.connect(plan) == result
+    confirm.assert_called_once()
+    assert confirm.call_args.kwargs["action"] == "Create workspace connection"
+    assert confirm.call_args.kwargs["show_review"] is False
+    assert proposal["fleet"] == {"account_id": FLEET_ACCOUNT, "region": REGION, "stage": STAGE}
+    assert proposal["changes"] == link.ADDITIONS
+    assert proposal["attempt"] == link._read(ctx.args, "prepared")["attempt"]
+    assert proposal["attempt"] == link._read(ctx.args, "review")["attempt"]
+    assert not confirm.call_args.args[0].exists()
     ctx.cfn.create_change_set.assert_called_once()
     ctx.cfn.execute_change_set.assert_called_once()
 
@@ -722,7 +735,6 @@ def test_finish_connect_and_show_verified_json(setup, monkeypatch, capsys, input
         [
             "Connect to Control Plane",
             *inputs[input_method],
-            "2",
             "3",
             "2",
             "Finish for now",
@@ -1174,21 +1186,36 @@ def test_legacy_connection_reviews_the_separate_stack_before_apply(legacy, monke
     monkeypatch.setattr(wizard, "terminal", lambda: None)
     monkeypatch.setenv("OCDR_SIMPLE_TERMINAL", "1")
     replies = iter([BOOTSTRAP["bootstrap_role_arn"], EXTERNAL_ID, "2", "1"])
-    monkeypatch.setattr("builtins.input", lambda _: next(replies))
-    monkeypatch.setattr(link.time, "sleep", lambda _: ctx.ready())
+    name_pin = deployment_template.digest({"fleet_stack_id": STACK_ID})[:24]
+
+    def answer(prompt):
+        reply = next(replies)
+        if reply in {"2", "1"}:
+            assert prompt.startswith("Choose an action")
+            ctx.cfn.create_change_set.assert_not_called()
+            ctx.cfn.execute_change_set.assert_not_called()
+        return reply
+
+    monkeypatch.setattr("builtins.input", answer)
     result = link.connect({"plan": str(ctx.args.plan), "plan_sha256": ctx.args.plan_sha256})
     assert result == {"control_plane": "setup-paused"}
-    ctx.cfn.create_change_set.assert_called_once()
+    assert next(replies, None) is None
+    ctx.cfn.create_change_set.assert_not_called()
     ctx.cfn.execute_change_set.assert_not_called()
+    assert not link._path(ctx.args, "attempt").exists()
     output = capsys.readouterr().out
     text = " ".join(output.split())
-    assert "create a separate workspace stack" in text
-    assert "cannot trigger response actions" in text
-    assert "update the Fleet stack" not in text
-    compact = "".join(output.split())
-    assert compact.count(ctx.remote["StackName"]) == 1
+    assert "Review SHA-256" in text
+    summary = text.split("Review SHA-256", 1)[0]
+    assert summary.index("Pause setup") < summary.index("View details")
+    assert summary.index("View details") < summary.index("Create workspace connection")
+    assert "create a separate workspace stack" in summary
+    assert "cannot trigger response actions" in summary
+    assert "update the Fleet stack" not in summary
+    compact = "".join(summary.split())
+    assert compact.count(f"opencdr-fleet-workspace-{name_pin}") == 1
     assert compact.count(BOOTSTRAP["bootstrap_role_arn"]) == 1
-    assert EXTERNAL_ID not in compact
+    assert EXTERNAL_ID not in "".join(output.split())
 
 
 def test_legacy_connection_screen_copies_only_explicitly_verified_bundle(

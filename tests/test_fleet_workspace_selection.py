@@ -47,7 +47,7 @@ def test_switch_then_reopen_and_export_original(connected, terminal, monkeypatch
 
     steps = iter([ctx.ready, complete])
     monkeypatch.setattr(link.time, "sleep", lambda _: next(steps)())
-    result = terminal(*inputs, "yes", "yes")
+    result = terminal(*inputs, "3")
     assert result["control_plane"] == "connection-file-saved"
     path = Path(result["connection"])
     assert path != ctx.first_file
@@ -80,8 +80,8 @@ def test_pause_leaves_original_untouched(connected, terminal, stop, capsys):
 def test_input_correction_does_not_reuse_previous_approval(connected, terminal, monkeypatch):
     ctx = connected
     before = ctx.first_file.read_bytes()
-    decisions = Mock(side_effect=[wizard.Back, False])
-    monkeypatch.setattr(wizard, "decide", decisions)
+    decisions = Mock(side_effect=[wizard.Back, wizard.ApprovalDeclined])
+    monkeypatch.setattr(wizard, "confirm", decisions)
     role = fixtures.SECOND["bootstrap_role_arn"]
     extra = fixtures.SECOND["external_id"]
     assert terminal("2", role + "-other", extra, role, extra)["control_plane"] == "setup-paused"
@@ -89,6 +89,24 @@ def test_input_correction_does_not_reuse_previous_approval(connected, terminal, 
     assert ctx.first_file.read_bytes() == before
     ctx.cfn.create_change_set.assert_not_called()
     ctx.cfn.execute_change_set.assert_not_called()
+
+
+def test_paused_preparation_requires_new_approval_to_apply(connected, terminal, monkeypatch):
+    ctx = connected
+    before = ctx.first_file.read_bytes()
+    inputs = ("2", fixtures.SECOND["bootstrap_role_arn"], fixtures.SECOND["external_id"])
+    monkeypatch.setattr(link.time, "sleep", Mock(side_effect=KeyboardInterrupt))
+    assert terminal(*inputs, "3")["control_plane"] == "setup-paused"
+    ctx.cfn.create_change_set.assert_called_once()
+    ctx.cfn.execute_change_set.assert_not_called()
+
+    ctx.change.update(Status="CREATE_COMPLETE", ExecutionStatus="AVAILABLE")
+    assert terminal(*inputs, "1")["control_plane"] == "setup-paused"
+    ctx.cfn.execute_change_set.assert_not_called()
+    assert terminal(*inputs, "3")["control_plane"] == "setup-paused"
+    ctx.cfn.create_change_set.assert_called_once()
+    ctx.cfn.execute_change_set.assert_called_once()
+    assert ctx.first_file.read_bytes() == before
 
 
 def test_post_install_shortcut_keeps_original_handoff(connected, monkeypatch, tmp_path):

@@ -206,9 +206,10 @@ See
 2. **Terminal.** Choose **Connect saved Fleet to the Control Plane** in
    `ocdr install` or run `ocdr install connect`. Paste the Role ARN and External ID
    into their visible fields. Enter `/paste` at Role ARN for hidden input,
-   or enter a private installer input file path. Review the proposed observer
-   access and AWS changes. After verification, keep the saved file private
-   or choose **Show private JSON** in a private terminal.
+   or enter a private installer input file path. Review the target and permissions.
+   Choose **Create workspace connection** once. `ocdr` prepares and applies
+   the changes only if they match your review. After verification, keep the
+   saved file private or choose **Show private JSON** in a private terminal.
 3. **Control Plane website.** Return to the same workspace, paste the
    full `*.fleet.connection.json` contents and choose **Connect Fleet Manager**.
    Check the website result. The local `*.fleet.installation.json` is for

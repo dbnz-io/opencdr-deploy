@@ -39,6 +39,8 @@ ADDITIONS = [
 STABLE = {"CREATE_COMPLETE", "UPDATE_COMPLETE"}
 PENDING = {"UPDATE_IN_PROGRESS", "UPDATE_COMPLETE_CLEANUP_IN_PROGRESS"}
 PREPARING = {"CREATE_PENDING", "CREATE_IN_PROGRESS"}
+POLL_LIMIT = 90
+POLL_SECONDS = 10
 
 
 def _path(args, name):
@@ -432,7 +434,7 @@ def status(args, config):
     }
 
 
-def prepare(args, config, workspace_input):
+def prepare(args, config, workspace_input, *, approval=None):
     guide.require(
         isinstance(workspace_input, dict)
         and workspace_input.keys() == guide.PLATFORM_FIELDS
@@ -449,13 +451,12 @@ def prepare(args, config, workspace_input):
     template = _live_template(cfn, stack, scope)
     companion = _companion(args, config, session, cfn, stack, scope, template)
     if companion is not None:
-        return companion.prepare(bootstrap, external)
+        return companion.prepare(bootstrap, external, approval=approval)
     guide.require(
         not (guide.PLATFORM_FIELDS & config["fleet"].keys()) and _blank(stack),
         "Verify a deployed Fleet stack with an empty workspace connection before preparing.",
     )
     _require_observer_template(template, config["fleet"]["stage"])
-    require_unlocked(session, stack)
     previous = _attempt(args, scope)
     attempt = {
         "scope": scope,
@@ -476,6 +477,9 @@ def prepare(args, config, workspace_input):
         {BOOTSTRAP, EXTERNAL} <= live.keys(),
         "The original Fleet stack has no supported workspace parameters.",
     )
+    if approval is not None:
+        approval.confirm(attempt)
+    require_unlocked(session, stack)
     _write(args, "attempt", attempt)
     result = cfn.create_change_set(
         StackName=stack["StackId"],
@@ -501,7 +505,10 @@ def prepare(args, config, workspace_input):
         _change_arn(config["fleet"], attempt, arn) and result.get("StackId") == stack["StackId"],
         "AWS returned a different Fleet workspace change set.",
     )
-    _write(args, "prepared", {"attempt": attempt, "change_set_arn": arn})
+    ack = {"attempt": attempt, "change_set_arn": arn}
+    _write(args, "prepared", ack)
+    if approval is not None:
+        approval.acknowledge(ack)
     return status(args, config)
 
 
@@ -739,6 +746,71 @@ def _access_review(wizard, fleet, role, companion_stack):
         "The new Fleet observer role lets this workspace read Fleet status, agents and "
         "detections. It cannot trigger response actions through this connection."
     )
+    change = "create a separate workspace stack" if companion_stack else "update the Fleet stack"
+    wizard.print_wrapped(
+        f"AWS will {change}, add the read-only observer role and store the connection "
+        "in Secrets Manager. Storage and requests may incur charges."
+    )
+
+
+class _ConnectionApproval:
+    """Bind a single interactive decision to a directly acknowledged AWS request."""
+
+    def __init__(self, wizard, args, config, temporary):
+        self.wizard, self.args, self.config = wizard, args, config
+        self.path = Path(temporary) / "proposal.json"
+        self.attempt_pin = self.review_pin = self.expires_at = None
+
+    def confirm(self, attempt):
+        fleet = self.config["fleet"]
+        companion = attempt.get("companion", {}).get("stack_name")
+        proposal = {
+            "fleet": {key: fleet[key] for key in ("account_id", "region", "stage")},
+            "attempt": attempt,
+            "changes": ADDITIONS,
+        }
+        guide.private_write(self.path, proposal)
+        pin = artifacts.sha256(guide.encode(proposal))
+        _access_review(self.wizard, fleet, attempt["bootstrap_role_arn"], companion)
+        self.wizard.print_wrapped(
+            "OpenCDR will prepare the AWS changes and apply them automatically only if "
+            "they match this review."
+        )
+        self.wizard.confirm(
+            self.path,
+            pin,
+            "Create this workspace connection?",
+            action="Create workspace connection",
+            show_review=False,
+        )
+        self.expires_at = time.monotonic() + POLL_LIMIT * POLL_SECONDS
+        # A decision can take time. Check the original Fleet again before preparing.
+        session, cfn, stack, scope = _live(self.args, self.config)
+        guide.require(
+            scope == attempt["scope"]
+            and stack.get("StackStatus") in STABLE
+            and _snapshot(stack) == attempt["stack_snapshot"]
+            and _read(self.args, "apply-started") is None
+            and _read(self.args, "prepared") is None,
+            "The Fleet or workspace request changed. Check its status before continuing.",
+        )
+        template = _live_template(cfn, stack, scope)
+        live = _companion(self.args, self.config, session, cfn, stack, scope, template)
+        guide.require(
+            (live is None and companion is None and _blank(stack))
+            or (live is not None and live.binding == attempt.get("companion")),
+            "The original Fleet observer changed. Check its status before continuing.",
+        )
+        self.attempt_pin = digest(attempt)
+
+    def acknowledge(self, ack):
+        # Only the response from this create call can authorize automatic execution.
+        guide.require(
+            self.attempt_pin == digest(ack["attempt"]),
+            "The AWS request differs from the approved workspace connection.",
+        )
+        self.attempt_pin = None
+        self.review_pin = artifacts.sha256(guide.encode({**ack, "changes": ADDITIONS}))
 
 
 def _paused(wizard, args, config, state="setup-paused"):
@@ -808,12 +880,18 @@ def connect(plan_reference, *, another=False):
     wizard.print_wrapped(f"{fleet['account_id']} · {fleet['region']} · stage {fleet['stage']}")
     original = args
     choosing = False
-    reviewed_workspace = None
+    pending_approval = None
     checks = 0
     while True:
         try:
             current = status(args, config)
             step = current["state"]
+            if pending_approval is not None and (
+                step not in {"preparing", "ready-to-apply"}
+                or checks >= POLL_LIMIT
+                or time.monotonic() >= pending_approval.expires_at
+            ):
+                pending_approval = None
             select = False
             if args is original and step == "ready-to-export":
                 saved = guide.companion(original.plan, "fleet", "connection.json")
@@ -825,6 +903,7 @@ def connect(plan_reference, *, another=False):
                 )
                 break
             if select or step == "ready-to-configure" or current.get("retry_prepare"):
+                pending_approval = None
                 if select:
                     wizard.print_wrapped(
                         "Enter the values from the new workspace. Your original access and "
@@ -852,61 +931,50 @@ def connect(plan_reference, *, another=False):
                         ):
                             # Resume, verify or export only this specific workspace's operation.
                             continue
-                    _access_review(wizard, fleet, role, current.get("companion_stack"))
-                    wizard.print_wrapped(
-                        "AWS will prepare a change set for review. Access requires separate "
-                        "approval to apply it."
-                    )
+                    approval = _ConnectionApproval(wizard, args, config, temporary)
                     try:
-                        approved = wizard.decide(
-                            "Prepare the Control Plane change set?", "Prepare AWS changes"
-                        )
+                        result = prepare(args, config, workspace, approval=approval)
                     except wizard.Back:
                         if select:
                             args = original
                             another = True
                         continue
-                    if not approved:
-                        break
-                    prepare(args, config, workspace)
-                    reviewed_workspace = (
-                        role,
-                        _workspace_digest(role, settings["external_id"]),
-                        current.get("companion_stack"),
-                    )
+                    if (
+                        approval.review_pin
+                        and result["state"] in {"preparing", "ready-to-apply"}
+                        and not result.get("retry_prepare")
+                    ):
+                        pending_approval = approval
                 checks = 0
             elif step == "ready-to-apply":
                 review_path, pin = Path(current["review"]), current["review_sha256"]
                 review = guide.read_json(review_path, pin, private=True)
                 companion_stack = current.get("companion_stack")
                 role = review["attempt"]["bootstrap_role_arn"]
-                scope = (role, review["attempt"]["workspace_sha256"], companion_stack)
-                if scope != reviewed_workspace:
+                if pending_approval is None:
                     _access_review(wizard, fleet, role, companion_stack)
-                stack_change = (
-                    "create a separate workspace stack"
-                    if companion_stack
-                    else "update the Fleet stack"
-                )
-                wizard.print_wrapped(
-                    f"AWS will {stack_change}, add the read-only observer role and store "
-                    "the connection in Secrets Manager. Storage and requests may incur charges."
-                )
-                wizard.confirm(
-                    review_path,
-                    pin,
-                    "Apply the reviewed AWS changes?",
-                    action="Create workspace connection",
-                    show_review=False,
-                )
+                    wizard.confirm(
+                        review_path,
+                        pin,
+                        "Apply the reviewed AWS changes?",
+                        action="Create workspace connection",
+                        show_review=False,
+                    )
+                else:
+                    guide.require(
+                        pin == pending_approval.review_pin,
+                        "The AWS review differs from this request. Check the original operation.",
+                    )
+                pending_approval = None
                 apply(args, config, pin)
                 checks = 0
-            elif step in {"preparing", "applying"} and checks < 90:
+            elif step in {"preparing", "applying"} and checks < POLL_LIMIT:
                 if checks % 6 == 0:
                     wizard.print_wrapped(
-                        f"{current['message']} Next check in 10 seconds. Ctrl+C pauses monitoring."
+                        f"{current['message']} Next check in {POLL_SECONDS} seconds. "
+                        "Ctrl+C pauses monitoring."
                     )
-                time.sleep(10)
+                time.sleep(POLL_SECONDS)
                 checks += 1
             elif step == "ready-to-export":
                 path = export_connection(args, config, present=True)
@@ -936,6 +1004,7 @@ def connect(plan_reference, *, another=False):
         except (wizard.Back, wizard.ApprovalDeclined, EOFError, KeyboardInterrupt):
             break
         except REGIONAL_FAILURES as error:
+            pending_approval = None
             try:
                 if wizard._refresh_sso(fleet["profile"], error):
                     continue

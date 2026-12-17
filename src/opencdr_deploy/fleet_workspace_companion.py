@@ -515,7 +515,7 @@ class Companion:
             "A stack already occupies the workspace connection name. Verify the original review.",
         )
 
-    def prepare(self, bootstrap, external):
+    def prepare(self, bootstrap, external, *, approval=None):
         if self.selected is not None:
             guide.require(
                 _pair(bootstrap, external) == self.selected,
@@ -524,8 +524,6 @@ class Companion:
         if self._attempt() is not None:
             return self.status()
         self._require_empty_slot()
-        self._check_parent()
-        link.require_unlocked(self.session, self.original)
         attempt = {
             "scope": self.scope,
             "name": "opencdr-fleet-console-" + uuid4().hex,
@@ -534,6 +532,11 @@ class Companion:
             "stack_snapshot": link._snapshot(self.original),
             "companion": self.binding,
         }
+        if approval is not None:
+            approval.confirm(attempt)
+            self._require_empty_slot()
+        self._check_parent()
+        link.require_unlocked(self.session, self.original)
         guide.private_write(link._path(self.args, "attempt"), attempt)
         created = self.cfn.create_change_set(
             StackName=self.name,
@@ -547,11 +550,10 @@ class Companion:
             ],
             Capabilities=["CAPABILITY_IAM"],
         )
-        link._write(
-            self.args,
-            "prepared",
-            self._checked_ack(attempt, created.get("StackId"), created.get("Id")),
-        )
+        ack = self._checked_ack(attempt, created.get("StackId"), created.get("Id"))
+        link._write(self.args, "prepared", ack)
+        if approval is not None:
+            approval.acknowledge(ack)
         return self.status()
 
     def apply(self, saved, review_sha256):
