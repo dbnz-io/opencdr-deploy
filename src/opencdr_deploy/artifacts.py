@@ -15,6 +15,11 @@ import boto3
 from botocore.exceptions import ClientError
 
 from .fleet_api import FleetManagerError, aws_client, open_request, verify_account
+from .fleet_polling import (
+    POLLING_PARAMETER,
+    detection_polling_setting,
+    require_portable_polling_binding,
+)
 
 PRODUCTS = {"opencdr", "opencdr-fleet-manager"}
 
@@ -431,12 +436,49 @@ def verify_core_parameters(template, configuration, rows, *, stack=None):
         raise FleetManagerError("Core settings differ from the reviewed configuration.")
 
 
+def _fleet_polling_upgrade(previous, candidate, parameter_rows):
+    saved = detection_polling_setting(previous, parameter_rows)
+    if saved is not None and POLLING_PARAMETER not in candidate.get("Parameters", {}):
+        raise FleetManagerError("Release cannot preserve the Fleet detection polling setting")
+    return saved is True
+
+
+def _verify_fleet_polling_review(review, previous, candidate, parameter_rows):
+    enabled = _fleet_polling_upgrade(previous, candidate, parameter_rows)
+    if POLLING_PARAMETER not in candidate.get("Parameters", {}):
+        return
+    requests = [
+        row for row in review.get("Parameters", []) if row.get("ParameterKey") == POLLING_PARAMETER
+    ]
+    error = "Reviewed upgrade does not preserve Fleet detection polling. Prepare a fresh plan."
+    if len(requests) != 1:
+        raise FleetManagerError(error)
+    request = requests[0]
+    current = str(enabled).lower()
+    explicit = re.fullmatch(
+        r"Reviewed opencdr-fleet-manager \S+ [a-f0-9]{64}"
+        r" with explicit detection polling (true|false)",
+        review.get("Description") or "",
+    )
+    if request.get("UsePreviousValue") is True:
+        if (
+            explicit
+            or not any(row.get("ParameterKey") == POLLING_PARAMETER for row in parameter_rows)
+            or request.get("ParameterValue") not in (None, current)
+        ):
+            raise FleetManagerError(error)
+    elif request.get("ParameterValue") != (explicit[1] if explicit else current):
+        raise FleetManagerError(error)
+
+
 def prepare_change(
     args, session=None, *, create_only=False, change_set_name=None, platform_connection=None
 ):
     from . import core_console_observer as observer
 
     manifest, template = load_release(args.directory, args.sha256)
+    if manifest["product"] == "opencdr-fleet-manager":
+        require_portable_polling_binding(template)
     upgrade_connection = observer.upgrade_input(args)
     if upgrade_connection is not None and (
         manifest["product"] != "opencdr"
@@ -544,6 +586,7 @@ def prepare_change(
         "ArtifactKey": key + "/runtime.zip",
     }
     retained_observer_values = {}
+    retain_polling_parameter = False
     if platform_connection is not None:
         if manifest["product"] == "opencdr":
             from .stackset_deploy import partition
@@ -662,6 +705,12 @@ def prepare_change(
             if not recorded <= template["Parameters"].keys():
                 raise FleetManagerError("Core upgrade would drop a recorded configuration option.")
         if manifest["product"] == "opencdr-fleet-manager":
+            saved_polling = _fleet_polling_upgrade(
+                live_template, template, live.get("Parameters", [])
+            )
+            if enabled is None and POLLING_PARAMETER in template["Parameters"]:
+                parameters[POLLING_PARAMETER] = str(saved_polling).lower()
+                retain_polling_parameter = POLLING_PARAMETER in existing
             if (
                 existing.get("StackSetEvidenceObject")
                 and "StackSetEvidenceObject" not in template["Parameters"]
@@ -721,6 +770,13 @@ def prepare_change(
     )
     parameters.update({key: str(value) for key, value in polling.items() if value is not None})
     parameters.update(detection_options)
+    detection_polling_on_create = (
+        change_type == "CREATE"
+        and manifest["product"] == "opencdr-fleet-manager"
+        and "DetectionPollingEnabled" in template["Parameters"]
+    )
+    if detection_polling_on_create:
+        parameters.setdefault("DetectionPollingEnabled", "true")
     parameters.update(custom)
     if evidence_object is not None:
         parameters["StackSetEvidenceObject"] = evidence_object
@@ -767,6 +823,9 @@ def prepare_change(
     )
     name = change_set_name or ("opencdr-" + uuid.uuid4().hex)
     suffix = "amazonaws.com.cn" if args.region.startswith("cn-") else "amazonaws.com"
+    description = f"Reviewed {manifest['product']} {manifest['version']} {args.sha256}"
+    if change_type == "UPDATE" and enabled is not None:
+        description += f" with explicit detection polling {str(enabled).lower()}"
     result = cfn.create_change_set(
         StackName=stack,
         ChangeSetName=name,
@@ -776,12 +835,13 @@ def prepare_change(
             (
                 {"ParameterKey": k, "UsePreviousValue": True}
                 if k in retained_observer_values
+                or (k == POLLING_PARAMETER and retain_polling_parameter)
                 else {"ParameterKey": k, "ParameterValue": v}
             )
             for k, v in parameters.items()
         ],
         Capabilities=["CAPABILITY_NAMED_IAM"],
-        Description=f"Reviewed {manifest['product']} {manifest['version']} {args.sha256}",
+        Description=description,
     )
     cfn.get_waiter("change_set_create_complete").wait(
         ChangeSetName=result["Id"], WaiterConfig={"Delay": 5, "MaxAttempts": 60}
@@ -801,6 +861,11 @@ def prepare_change(
         "changes": changes,
         "release_sha256": args.sha256,
         "deployment_template_sha256": deployed_digest,
+        **(
+            {"detection_polling_enabled": parameters["DetectionPollingEnabled"] == "true"}
+            if detection_polling_on_create
+            else {}
+        ),
         "executed": False,
     }
 
@@ -1295,6 +1360,9 @@ def execute_change(args, session=None, *, create_only=False, request_token=None)
     if create_only and state["StackStatus"] != "REVIEW_IN_PROGRESS":
         raise FleetManagerError("Guided installation cannot modify an existing stack")
     proposed_template = template_body(cfn, ChangeSetName=args.change_set_arn)
+    fleet_change = review.get("StackName", "").startswith("opencdr-fleet-manager-")
+    if fleet_change:
+        require_portable_polling_binding(proposed_template)
     configuration = getattr(args, "core_configuration", None)
     if configuration is not None:
         verify_core_parameters(proposed_template, configuration, review.get("Parameters", []))
@@ -1306,7 +1374,10 @@ def execute_change(args, session=None, *, create_only=False, request_token=None)
     if previous_template is not None:
         require_compatible(previous_template, proposed_template)
         _require_upgrade_protection(previous_template, proposed_template)
-        if review.get("StackName", "").startswith("opencdr-fleet-manager-"):
+        if fleet_change:
+            _verify_fleet_polling_review(
+                review, previous_template, proposed_template, state.get("Parameters", [])
+            )
             retained = _fleet_workspace_parameters(
                 state,
                 previous_template,

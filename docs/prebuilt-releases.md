@@ -236,5 +236,9 @@ Core releases containing the durable feed require the
 upgrade. Detection processing continues while new indexed reads and receipt
 progress remain gated. Before upgrading an activated feed, pause its reads with
 Deploy. Release execution rechecks this boundary and claims a deployment barrier.
-Portable Fleet releases default detection polling to disabled; enable it explicitly
-after Core activation and reviewed consumer recovery.
+For a new compatible Fleet, the installer includes enabled detection polling in
+the reviewed change set, even when the pinned template defaults to paused. Use
+`--pause-detection-polling` to prepare a paused installation with `release plan`.
+Existing Fleet updates retain the saved setting unless explicitly changed. A
+Core needs an activated feed, a verified Fleet registration, and the required
+read access before Fleet can collect its detections.

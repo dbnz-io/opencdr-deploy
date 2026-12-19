@@ -9,6 +9,7 @@ from urllib.error import HTTPError, URLError
 
 import pytest
 from botocore.credentials import Credentials
+from botocore.exceptions import ClientError
 
 from opencdr_deploy import cli
 from opencdr_deploy import fleet_api as transport
@@ -489,6 +490,44 @@ def test_deploy_dry_run_does_not_touch_aws_registry_or_install_tools(tmp_path, m
     assert not path.exists() and not (tmp_path / "sources").exists()
 
 
+STACK_NAME = "opencdr-fleet-manager-prod"
+STACK_ID = f"arn:aws:cloudformation:us-east-1:111111111111:stack/{STACK_NAME}/1234-abcd"
+
+
+def polling_template(enabled):
+    return {
+        "Resources": {
+            "DetectionScheduleEventsRuleSchedule1": {
+                "Type": "AWS::Events::Rule",
+                "Properties": {"State": "ENABLED" if enabled else "DISABLED"},
+            },
+            **{
+                name: {
+                    "Type": "AWS::Lambda::Function",
+                    "Properties": {
+                        "Environment": {
+                            "Variables": {"DETECTION_POLLING_ENABLED": str(enabled).lower()}
+                        }
+                    },
+                }
+                for name in ("DetectionScheduleLambdaFunction", "DetectionPollLambdaFunction")
+            },
+        }
+    }
+
+
+def missing_stack(message=None):
+    return ClientError(
+        {
+            "Error": {
+                "Code": "ValidationError",
+                "Message": message or f"Stack with id {STACK_NAME} does not exist",
+            }
+        },
+        "DescribeStacks",
+    )
+
+
 @pytest.fixture
 def build_tools(tmp_path, monkeypatch):
     repo = tmp_path / "source"
@@ -501,15 +540,16 @@ def build_tools(tmp_path, monkeypatch):
     session = Mock()
     monkeypatch.setattr(fleet, "aws_session", lambda *_: session)
     monkeypatch.setattr(fleet, "verify_account", Mock())
-    monkeypatch.setattr(fleet, "existing_stack", lambda *a: {"StackStatus": "CREATE_COMPLETE"})
     monkeypatch.setattr(fleet, "retained_tables", lambda *a: {})
     cloudformation = Mock()
     session.client.return_value = cloudformation
-    cloudformation.get_template.return_value = {"TemplateBody": {"Resources": {}}}
+    cloudformation.get_template.return_value = {"TemplateBody": polling_template(True)}
     cloudformation.describe_stacks.return_value = {
         "Stacks": [
             {
                 "StackStatus": "UPDATE_COMPLETE",
+                "StackName": STACK_NAME,
+                "StackId": STACK_ID,
                 "Outputs": [{"OutputKey": "FleetManagerApiUrl", "OutputValue": CONFIG["api_url"]}],
             }
         ]
@@ -522,13 +562,15 @@ def build_tools(tmp_path, monkeypatch):
         if len(command) > 1 and command[1] == "package":
             output = Path(command[command.index("--package") + 1])
             output.mkdir(parents=True)
+            template = polling_template("--param=detectionPollingEnabled=true" in command)
             state = {
                 "service": {
-                    "initialServerlessConfig": {"package": {"artifact": "build/fleet-manager.zip"}}
+                    "initialServerlessConfig": {"package": {"artifact": "build/fleet-manager.zip"}},
+                    "provider": {"compiledCloudFormationTemplate": template},
                 }
             }
             (output / "serverless-state.json").write_text(json.dumps(state))
-            (output / "cloudformation-template-update-stack.json").write_text("{}")
+            (output / "cloudformation-template-update-stack.json").write_text(json.dumps(template))
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(cli, "run", runner)
@@ -568,6 +610,129 @@ def test_package_only_then_exact_artifact_deploy_and_hash_guard(
     assert len(calls) == count
 
 
+@pytest.mark.parametrize("action", ["package", "deploy"])
+@pytest.mark.parametrize("live_enabled", [True, False, None])
+def test_source_preserves_live_polling_over_registry(
+    invoke, registry, build_tools, tmp_path, action, live_enabled
+):
+    _, calls, cf = build_tools
+    deployment = cli.load_registry(registry)
+    deployment["fleet_managers"][CONFIG["name"]]["detection_polling_enabled"] = not live_enabled
+    cli.save_registry(registry, deployment)
+    cf.get_template.return_value = {
+        "TemplateBody": {} if live_enabled is None else polling_template(live_enabled)
+    }
+    assert invoke(action, CONFIG["name"], "--output", str(tmp_path / "artifact")) == 0
+    expected = f"--param=detectionPollingEnabled={str(live_enabled is True).lower()}"
+    assert expected in calls[-1][0]
+    assert cli.load_registry(registry)["fleet_managers"][CONFIG["name"]][
+        "detection_polling_enabled"
+    ] is (live_enabled is True)
+
+
+def test_source_package_defaults_polling_on_for_exactly_absent_stack(invoke, build_tools, tmp_path):
+    _, calls, cf = build_tools
+    cf.describe_stacks.side_effect = missing_stack()
+    assert invoke("package", CONFIG["name"], "--output", str(tmp_path / "artifact")) == 0
+    assert "--param=detectionPollingEnabled=true" in calls[-1][0]
+    cf.get_template.assert_not_called()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_source_package_deploy_command_keeps_explicit_polling_choice(
+    invoke, build_tools, tmp_path, capsys, enabled
+):
+    _, calls, cf = build_tools
+    cf.get_template.return_value = {"TemplateBody": polling_template(not enabled)}
+    artifact = tmp_path / "reviewed package"
+    option = "--enable-detection-polling" if enabled else "--pause-detection-polling"
+    assert invoke("package", CONFIG["name"], "--output", str(artifact), option) == 0
+    assert f"--artifact '{artifact}' {option}" in capsys.readouterr().out
+    assert invoke("deploy", CONFIG["name"], "--artifact", str(artifact), option) == 0
+    assert calls[-1][0][1] == "deploy"
+    assert f"--param=detectionPollingEnabled={str(enabled).lower()}" in calls[-1][0]
+
+
+@pytest.mark.parametrize("failure", ["unrelated-missing", "foreign-stack", "ambiguous-setting"])
+def test_source_package_stops_before_build_on_uncertain_live_polling(
+    invoke, registry, build_tools, tmp_path, failure
+):
+    before = registry.read_bytes()
+    _, calls, cf = build_tools
+    if failure == "unrelated-missing":
+        cf.describe_stacks.side_effect = missing_stack("Stack with id unrelated does not exist")
+    elif failure == "foreign-stack":
+        cf.describe_stacks.return_value["Stacks"][0]["StackId"] = STACK_ID.replace(
+            "111111111111", "222222222222"
+        )
+    else:
+        template = polling_template(True)
+        del template["Resources"]["DetectionPollLambdaFunction"]
+        cf.get_template.return_value = {"TemplateBody": template}
+    assert invoke("package", CONFIG["name"], "--output", str(tmp_path / "artifact")) == 1
+    assert calls == [] and registry.read_bytes() == before
+
+
+def test_source_deploy_rejects_artifact_if_live_polling_changed(
+    invoke, registry, build_tools, tmp_path
+):
+    _, calls, cf = build_tools
+    artifact = tmp_path / "reviewed"
+    assert invoke("package", CONFIG["name"], "--output", str(artifact)) == 0
+    before = registry.read_bytes()
+    cf.get_template.return_value = {"TemplateBody": polling_template(False)}
+    calls.clear()
+    assert invoke("deploy", CONFIG["name"], "--artifact", str(artifact)) == 1
+    assert calls == [] and registry.read_bytes() == before
+
+
+def test_source_deploy_rechecks_live_polling_after_packaging(
+    invoke, registry, build_tools, tmp_path, capsys
+):
+    before = registry.read_bytes()
+    _, calls, cf = build_tools
+    cf.get_template.side_effect = [
+        {"TemplateBody": polling_template(True)},
+        {"TemplateBody": polling_template(False)},
+        {"TemplateBody": polling_template(False)},
+    ]
+    assert invoke("deploy", CONFIG["name"], "--output", str(tmp_path / "artifact")) == 1
+    assert "polling setting changed" in capsys.readouterr().err
+    assert calls[-1][0][1] == "package"
+    assert registry.read_bytes() == before
+
+
+@pytest.mark.parametrize("failure", ["separate", "embedded", "unsupported"])
+def test_source_deploy_rejects_compiled_polling_mismatch_even_with_matching_manifest(
+    invoke, registry, build_tools, tmp_path, capsys, failure
+):
+    _, calls, cf = build_tools
+    artifact = tmp_path / "reviewed"
+    enabled = failure != "unsupported"
+    cf.get_template.return_value = {"TemplateBody": polling_template(enabled)}
+    assert invoke("package", CONFIG["name"], "--output", str(artifact)) == 0
+    before = registry.read_bytes()
+    if failure == "separate":
+        (artifact / "cloudformation-template-update-stack.json").write_text(
+            json.dumps(polling_template(False))
+        )
+    else:
+        state_path = artifact / "serverless-state.json"
+        state = json.loads(state_path.read_text())
+        state["service"]["provider"]["compiledCloudFormationTemplate"] = (
+            {} if failure == "unsupported" else polling_template(False)
+        )
+        state_path.write_text(json.dumps(state))
+    manifest_path = artifact / "fleet-manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["sha256"] = fleet._digest(artifact)
+    manifest_path.write_text(json.dumps(manifest))
+    calls.clear()
+    assert invoke("deploy", CONFIG["name"], "--artifact", str(artifact)) == 1
+    assert "Packaged template differs" in capsys.readouterr().err
+    assert calls == [] and registry.read_bytes() == before
+
+
 def test_wrong_account_prevents_any_source_install_or_build(invoke, build_tools, monkeypatch):
     source = Mock(side_effect=pytest.fail)
     monkeypatch.setattr(fleet, "_source", source)
@@ -603,8 +768,8 @@ def test_named_profile_removes_ambient_credentials(monkeypatch, tmp_path):
 def test_existing_retained_tables_fail_before_attempting_another_deploy(
     invoke, build_tools, monkeypatch
 ):
-    _, calls, _ = build_tools
-    monkeypatch.setattr(fleet, "existing_stack", lambda *a: None)
+    _, calls, cf = build_tools
+    cf.describe_stacks.side_effect = missing_stack()
     monkeypatch.setattr(fleet, "retained_tables", lambda *a: {"RegistryTable": {}})
     assert invoke("deploy", CONFIG["name"]) == 1
     assert calls == []

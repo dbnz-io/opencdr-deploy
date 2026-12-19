@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.16.3 (2026-12-19)
+
+- Enable detection polling by default when installing a new compatible Fleet
+  Manager. The guided installer shows the polling setting in the AWS change-set
+  review. To start paused, use `release plan --pause-detection-polling`.
+- Preserve the saved detection polling setting on Fleet upgrades. Reject
+  upgrade packages that cannot retain the setting before uploading artifacts.
+
 ## 0.16.2 (2026-12-17)
 
 - After Core registers with Fleet Manager in an AWS Organization, review

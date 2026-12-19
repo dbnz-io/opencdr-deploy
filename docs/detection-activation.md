@@ -60,9 +60,10 @@ application. It atomically records the authenticated AWS operator and review
 document alongside the head update. After an uncertain response, retry the same
 file/digest. A superseded plan cannot reactivate reads.
 
-7. Check Core queries and delivery, then recover/activate Fleet consumers and
-   explicitly enable Fleet detection polling. Portable Fleet releases now default
-   detection polling to disabled; existing installations retain their saved setting.
+7. Check Core queries and delivery, then recover or activate the Fleet consumer
+   as needed. For an existing paused Fleet, review enabling detection polling
+   before expecting collection. The installer enables polling by default only
+   on a new compatible Fleet. Existing installations retain their saved setting.
 
 ## A fresh StackSet member
 

@@ -80,6 +80,9 @@ def summarize(document, native=None):
     elif document.get("kind") == "changeset":
         _location(document["target"])
         _configuration(document)
+        if "detection_polling_enabled" in document:
+            status = "Enabled" if document["detection_polling_enabled"] else "Paused"
+            _line(f"Fleet detection polling · {status}")
         changes = document["changes"]
         stack = document["stack_id"].partition("/")[2].partition("/")[0] or document["stack_id"]
         _line(f"Create {len(changes)} resources in {stack}.")

@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 from datetime import UTC, datetime
@@ -28,10 +29,10 @@ from .fleet_api import (
     response_ok,
     verify_account,
 )
+from .fleet_polling import detection_polling_setting
 from .fleet_recovery import (
     IMPORT_DESCRIPTION,
     apply_recovery,
-    existing_stack,
     load_recovery_plan,
     pinned_bucket_name,
     recovery_plan,
@@ -581,8 +582,7 @@ def _package(config, repo, python, source, args, runner):
         for file in output.rglob("*"):
             file.chmod(0o700 if file.is_dir() else 0o600)
         output.chmod(0o700)
-        if config.get("recovered_detection_bucket") or config.get("recovery_storage"):
-            _check_artifact(output, config)
+        _check_artifact(output, config)
     return output
 
 
@@ -623,12 +623,28 @@ def _check_artifact(artifact, config):
         )
     if not (artifact / "fleet-manager.zip").is_file():
         raise FleetManagerError("Artifact is missing its reviewed Lambda ZIP")
-    state = json.loads((artifact / "serverless-state.json").read_text())
-    source_artifact = state["service"]["initialServerlessConfig"]["package"]["artifact"]
+    try:
+        service = json.loads((artifact / "serverless-state.json").read_text())["service"]
+        source_artifact = service["initialServerlessConfig"]["package"]["artifact"]
+        template = service["provider"]["compiledCloudFormationTemplate"]
+        exported = json.loads((artifact / "cloudformation-template-update-stack.json").read_text())
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise FleetManagerError(
+            "Artifact is missing its packaged CloudFormation template"
+        ) from error
     if Path(source_artifact).resolve() != artifact / "fleet-manager.zip":
         raise FleetManagerError("Artifact moved or references an outside ZIP; build a new package")
+    # Serverless loads the embedded template to deploy a package.
+    if any(
+        not isinstance(candidate, dict)
+        or detection_polling_setting(candidate) is not config["detection_polling_enabled"]
+        for candidate in (template, exported)
+    ):
+        raise FleetManagerError(
+            "Packaged template differs from the selected Fleet detection polling setting; "
+            "rebuild with compatible Fleet source"
+        )
     if config.get("recovered_detection_bucket") or config.get("recovery_storage"):
-        template = json.loads((artifact / "cloudformation-template-update-stack.json").read_text())
         if (
             config.get("recovered_detection_bucket")
             and pinned_bucket_name(template) != config["recovered_detection_bucket"]
@@ -636,7 +652,45 @@ def _check_artifact(artifact, config):
             raise FleetManagerError("Runtime package would disconnect the retained evidence bucket")
         if config.get("recovery_storage"):
             verify_recovery_template(template, config)
-    return manifest
+    return manifest, template
+
+
+def _deployment_stack(session, config):
+    from .detection_activation import template_body
+    from .guided_install import described_stack
+    from .stackset_deploy import partition
+
+    cfn = aws_client(session, "cloudformation")
+    name = f"opencdr-fleet-manager-{config['stage']}"
+    try:
+        stack = described_stack(cfn, name)
+        if stack is None:
+            return None, None
+        stack_id = stack.get("StackId")
+        prefix = (
+            f"arn:{partition(config['region'])}:cloudformation:"
+            f"{config['region']}:{config['security_account_id']}:stack/{name}/"
+        )
+        if (
+            stack.get("StackName", name) != name
+            or not isinstance(stack_id, str)
+            or not re.fullmatch(re.escape(prefix) + r"[A-Za-z0-9-]+", stack_id)
+        ):
+            raise FleetManagerError("CloudFormation did not verify the selected Fleet stack")
+        if stack.get("StackStatus") not in {
+            "CREATE_COMPLETE",
+            "UPDATE_COMPLETE",
+            "UPDATE_ROLLBACK_COMPLETE",
+            "IMPORT_COMPLETE",
+            "IMPORT_ROLLBACK_COMPLETE",
+        }:
+            raise FleetManagerError("Fleet stack is not ready for an update; check CloudFormation")
+        return stack, template_body(cfn, StackName=stack_id)
+    except (BotoCoreError, ClientError) as error:
+        raise FleetManagerError(
+            "Cannot verify the Fleet stack; check AWS sign-in and permissions "
+            "for cloudformation:DescribeStacks and cloudformation:GetTemplate"
+        ) from error
 
 
 def _deploy(args, registry, save, runner):
@@ -699,14 +753,20 @@ def _deploy(args, registry, save, runner):
         raise FleetManagerError("--artifact is for deploying an existing package only")
     if previous.get("source_version") == config["source_version"] and previous.get("source_commit"):
         config["source_commit"] = previous["source_commit"]
+    package_only = args.package_only or args.fleet_command == "package"
+    explicit_polling = args.detection_polling_enabled
     session = None if args.dry_run else aws_session(config)
+    observed_stack_id = observed_polling = None
     if session:
         verify_account(session, config["security_account_id"])
-        if (
-            not (args.package_only or args.fleet_command == "package")
-            and not existing_stack(session, config["stage"])
-            and retained_tables(session, config["stage"])
-        ):
+        live, template = _deployment_stack(session, config)
+        if live:
+            observed_stack_id = live["StackId"]
+            if explicit_polling is None:
+                observed_polling = detection_polling_setting(template, live.get("Parameters", []))
+        if explicit_polling is None:
+            config["detection_polling_enabled"] = live is None or observed_polling is True
+        if not package_only and live is None and retained_tables(session, config["stage"]):
             raise FleetManagerError(
                 "Retained tables found without a stack. Review: ocdr fleet recover "
                 + args.name
@@ -722,7 +782,7 @@ def _deploy(args, registry, save, runner):
     if args.artifact:
         artifact = args.artifact.expanduser().resolve()
         if not args.dry_run:
-            manifest = _check_artifact(artifact, config)
+            manifest, _ = _check_artifact(artifact, config)
             config["source_commit"] = manifest["source_commit"]
     repo, source = _source(config, runner, args.dry_run)
     if (
@@ -738,34 +798,24 @@ def _deploy(args, registry, save, runner):
     if not args.artifact:
         artifact = _package(config, repo, python, source, args, runner)
     config["source_commit"] = source["commit"]
-    if not args.dry_run:
-        config["last_artifact"] = str(artifact)
-        _managers(registry)[args.name] = {**previous, **config}
-        save(registry)
-    if args.package_only or args.fleet_command == "package":
-        print(f"Package ready: {artifact}. No AWS stack was created or updated.")
-        print(f"Deploy this exact package: ocdr fleet deploy {args.name} --artifact {artifact}")
-        return 0
-    if not args.dry_run:
-        _check_artifact(artifact, config)
+    if not package_only and not args.dry_run:
+        _, packaged_template = _check_artifact(artifact, config)
         from .ownership_contract import guard_legacy_deployment
 
         guard_legacy_deployment(session, f"opencdr-fleet-manager-{config['stage']}")
-        stack = aws_client(session, "cloudformation")
-        try:
-            description = stack.describe_stacks(
-                StackName=f"opencdr-fleet-manager-{config['stage']}"
+        live, template = _deployment_stack(session, config)
+        if (live["StackId"] if live else None) != observed_stack_id or (
+            live
+            and explicit_polling is None
+            and detection_polling_setting(template, live.get("Parameters", [])) != observed_polling
+        ):
+            raise FleetManagerError(
+                "The Fleet stack or its detection polling setting changed; rebuild and review again"
             )
+        if live:
             parameters = {
-                p["ParameterKey"]: p.get("ParameterValue")
-                for p in description["Stacks"][0].get("Parameters", [])
+                p["ParameterKey"]: p.get("ParameterValue") for p in live.get("Parameters", [])
             }
-            # Serverless resolves these into the template; inspect the deployed table property too.
-            template = stack.get_template(StackName=f"opencdr-fleet-manager-{config['stage']}")[
-                "TemplateBody"
-            ]
-            if isinstance(template, str):
-                template = json.loads(template)
             if template.get("Description") == IMPORT_DESCRIPTION and not config.get(
                 "recovery_storage"
             ):
@@ -774,15 +824,11 @@ def _deploy(args, registry, save, runner):
                     "before deploying runtime"
                 )
             live_bucket = pinned_bucket_name(template, parameters)
-            if live_bucket:
-                candidate = json.loads(
-                    (artifact / "cloudformation-template-update-stack.json").read_text()
+            if live_bucket and pinned_bucket_name(packaged_template) != live_bucket:
+                raise FleetManagerError(
+                    "Runtime package would disconnect the retained evidence bucket; "
+                    "restore the recovery registry and rebuild"
                 )
-                if pinned_bucket_name(candidate) != live_bucket:
-                    raise FleetManagerError(
-                        "Runtime package would disconnect the retained evidence bucket; "
-                        "restore the recovery registry and rebuild"
-                    )
             hardened = any(
                 resource.get("Properties", {})
                 .get("PointInTimeRecoverySpecification", {})
@@ -802,11 +848,18 @@ def _deploy(args, registry, save, runner):
                 raise FleetManagerError(
                     "Hardened stack detected; use --allow-protection-downgrade explicitly"
                 )
-        except ClientError as error:
-            if error.response["Error"].get(
-                "Code"
-            ) != "ValidationError" or "does not exist" not in str(error):
-                raise
+    if not args.dry_run:
+        config["last_artifact"] = str(artifact)
+        _managers(registry)[args.name] = {**previous, **config}
+        save(registry)
+    if package_only:
+        print(f"Package ready: {artifact}. No AWS stack was created or updated.")
+        command = f"ocdr fleet deploy {args.name} --artifact {shlex.quote(str(artifact))}"
+        if explicit_polling is not None:
+            mode = "enable" if explicit_polling else "pause"
+            command += f" --{mode}-detection-polling"
+        print(f"Deploy this exact package: {command}")
+        return 0
     runner(
         [
             str(repo / "node_modules/.bin/serverless"),

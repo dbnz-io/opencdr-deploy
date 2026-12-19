@@ -8,6 +8,7 @@ import pytest
 from botocore.exceptions import ClientError
 from test_guided_fleet_reuse import FLEET_ACCOUNT, FLEET_REGION, FLEET_STACK, FLEET_URL
 from test_guided_fleet_reuse import fleet as fleet
+from test_release_changes import bind_portable_polling
 
 from opencdr_deploy import (
     artifacts,
@@ -55,12 +56,12 @@ def fleet_release(root):
                 "PreserveRoleNames",
                 "PlatformBootstrapRoleArn",
                 "PlatformExternalId",
-                "DetectionPollingEnabled",
             )
         },
         "Resources": {"FleetFunction": {"Type": "AWS::Lambda::Function"}},
     }
     template["Parameters"]["PlatformExternalId"]["NoEcho"] = True
+    bind_portable_polling(template)
     (root / "template.json").write_bytes(guide.encode(template))
     with ZipFile(root / "runtime.zip", "w") as package:
         package.writestr("handler.py", "# Synthetic package")
@@ -146,7 +147,7 @@ def fake_aws_deployment(monkeypatch, services, *, hosted):
         )
         params = {row["ParameterKey"]: row["ParameterValue"] for row in Parameters}
         assert params.get("PlatformExternalId") == (EXTERNAL_ID if hosted else None)
-        assert params["DetectionPollingEnabled"] == "false"
+        assert params["DetectionPollingEnabled"] == "true"
         template.update(json.loads(objects[urlsplit(TemplateURL).path.lstrip("/")]))
         change.update(
             ChangeSetId=change_arn,

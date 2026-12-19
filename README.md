@@ -164,8 +164,9 @@ Select **View details** to inspect the plan or change set. Approve
 preparation and deployment separately. After approval, the
 installer monitors AWS, waits for Core's safety window, and guides the
 indexing of retained detections, feed activation and read-only Fleet
-registration. For a new, dedicated Fleet the wizard offers to turn on polling
-after registration.
+registration. The installer enables detection polling by default for a new
+compatible Fleet Manager. Collection can begin as each Core's feed and Fleet
+registration are verified.
 
 The last step is to [choose a detection package](docs/regional-installation.md#choose-a-detection-package)
 for the verified Core installations. Choose Essential (11 rules), Standard
@@ -839,8 +840,9 @@ Compatible Fleet builds accept `--detection-poll-interval-minutes` (1–60),
 `--detection-retention-days` (7–365), `--detection-poll-concurrency` (2–1000),
 and `--enable-detection-polling` / `--pause-detection-polling` on `fleet package`,
 `fleet deploy` and portable `release plan`. These are separate from health and
-configuration polling. Omitted values preserve existing configuration.
-IAM bootstrap includes the detection worker's exact observer role; apply its
+configuration polling. A new installation enables detection polling unless
+explicitly paused. Updates preserve the deployed detection polling setting
+unless you change it explicitly. IAM bootstrap includes the detection worker's exact observer role; apply its
 reviewed Core trust update before expecting collection to succeed.
 
 `fleet agents show AGENT` includes collection status. The specific route is

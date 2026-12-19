@@ -604,6 +604,14 @@ def verify_change(cfn, record, target, name):
         artifacts.verify_core_parameters(
             template, target["configuration"], info.get("Parameters", [])
         )
+    if "detection_polling_enabled" in record:
+        expected = str(record["detection_polling_enabled"]).lower()
+        observed = [
+            parameter.get("ParameterValue")
+            for parameter in info.get("Parameters", [])
+            if parameter.get("ParameterKey") == "DetectionPollingEnabled"
+        ]
+        require(observed == [expected], "Fleet detection polling differs from the saved review.")
     return info["StackId"], changes
 
 
@@ -801,11 +809,6 @@ def prepare(args, config):
             tables = fleet_table_check.conflicts(session, target, template)
             if tables:
                 raise FleetTableConflict(tables)
-        polling = (
-            False
-            if part == "fleet" and "DetectionPollingEnabled" in template["Parameters"]
-            else None
-        )
         connection = platform_input(target)
         private_write(
             companion(args.plan, part, "prepare-started.json"),
@@ -824,7 +827,6 @@ def prepare(args, config):
                 artifact_bucket=target["artifact_bucket"],
                 legacy_api=target.get(DIRECT_KEY_OPTION, False),
                 principal_arn=sorted(set(target["principal_arns"]) | set(roles.values())),
-                detection_polling_enabled=polling,
                 core_configuration=target.get("configuration"),
             ),
             session,
@@ -838,6 +840,8 @@ def prepare(args, config):
             change_set_arn=prepared["change_set_arn"],
             template_sha256=prepared["deployment_template_sha256"],
         )
+        if "detection_polling_enabled" in prepared:
+            record["detection_polling_enabled"] = prepared["detection_polling_enabled"]
         record["stack_id"], record["changes"] = verify_change(cfn, record, target, name)
     private_write(path, record)
     return {

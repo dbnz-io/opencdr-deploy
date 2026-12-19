@@ -140,7 +140,9 @@ def environment(monkeypatch):
     def describe_stacks(**kwargs):
         if state["stack_status"] is None:
             raise error("ValidationError", "stack does not exist")
-        return {"Stacks": [{"StackId": NEW, "StackStatus": state["stack_status"]}]}
+        return {
+            "Stacks": [{"StackName": STACK, "StackId": NEW, "StackStatus": state["stack_status"]}]
+        }
 
     def describe_change_set(**kwargs):
         if state["change"] is None:
@@ -371,7 +373,15 @@ def test_pending_import_is_resumable_and_not_reported_complete(environment):
 def runtime_template(value):
     template = copy.deepcopy(value["template"])
     for name in ["ScheduleEventsRuleSchedule1", "DetectionScheduleEventsRuleSchedule1"]:
-        template["Resources"][name] = {"Properties": {"State": "DISABLED"}}
+        template["Resources"][name] = {
+            "Type": "AWS::Events::Rule",
+            "Properties": {"State": "DISABLED"},
+        }
+    for name in ("DetectionScheduleLambdaFunction", "DetectionPollLambdaFunction"):
+        template["Resources"][name] = {
+            "Type": "AWS::Lambda::Function",
+            "Properties": {"Environment": {"Variables": {"DETECTION_POLLING_ENABLED": "false"}}},
+        }
     template["Conditions"] = {
         "HasPinnedDetectionBucket": {"Fn::Not": [{"Fn::Equals": [BUCKET, ""]}]}
     }
@@ -763,7 +773,8 @@ def test_recovered_cli_build_and_first_runtime_keep_storage_and_pause(
                         "service": {
                             "initialServerlessConfig": {
                                 "package": {"artifact": "build/fleet-manager.zip"}
-                            }
+                            },
+                            "provider": {"compiledCloudFormationTemplate": candidate},
                         }
                     }
                 )

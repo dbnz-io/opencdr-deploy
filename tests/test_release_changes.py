@@ -3,10 +3,29 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from botocore.exceptions import ClientError
 
 from opencdr_deploy import artifacts
 from opencdr_deploy.cli import effective_parameters
 from opencdr_deploy.fleet_api import FleetManagerError
+
+
+def bind_portable_polling(template, default="false"):
+    parameter = "DetectionPollingEnabled"
+    reference = {"Ref": parameter}
+    template["Parameters"][parameter] = {"Type": "String", "Default": default}
+    template.setdefault("Conditions", {})[parameter] = {"Fn::Equals": [reference, "true"]}
+    template["Resources"]["DetectionScheduleEventsRuleSchedule1"] = {
+        "Type": "AWS::Events::Rule",
+        "Properties": {"State": {"Fn::If": [parameter, "ENABLED", "DISABLED"]}},
+    }
+    for name in ("DetectionScheduleLambdaFunction", "DetectionPollLambdaFunction"):
+        template["Resources"][name] = {
+            "Type": "AWS::Lambda::Function",
+            "Properties": {
+                "Environment": {"Variables": {"DETECTION_POLLING_ENABLED": reference}},
+            },
+        }
 
 
 @pytest.fixture
@@ -367,9 +386,9 @@ def test_detection_polling_options_preserve_omitted_values(plan, monkeypatch):
             "DetectionPollIntervalMinutes": {"Default": 1},
             "DetectionRetentionDays": {"Default": 90},
             "DetectionPollConcurrency": {"Default": 2},
-            "DetectionPollingEnabled": {"Default": "true"},
         }
     )
+    bind_portable_polling(template, default="true")
     monkeypatch.setattr(
         artifacts,
         "load_release",
@@ -395,6 +414,36 @@ def test_detection_polling_options_preserve_omitted_values(plan, monkeypatch):
     with pytest.raises(FleetManagerError, match="compatible Fleet"):
         artifacts.prepare_change(args, session)
     s3.put_object.assert_not_called()
+
+
+@pytest.mark.parametrize("create_only", [False, True])
+@pytest.mark.parametrize(("requested", "enabled"), [(None, True), (False, False)])
+def test_new_fleet_defaults_to_polling_and_accepts_an_explicit_pause(
+    plan, monkeypatch, create_only, requested, enabled
+):
+    args, session, cfn, _, template = plan
+    bind_portable_polling(template)
+    monkeypatch.setattr(
+        artifacts,
+        "load_release",
+        lambda *a: ({"product": "opencdr-fleet-manager", "version": "0.2.0"}, template),
+    )
+    cfn.describe_stacks.side_effect = ClientError(
+        {
+            "Error": {
+                "Code": "ValidationError",
+                "Message": "Stack with id opencdr-fleet-manager-prod does not exist",
+            }
+        },
+        "DescribeStacks",
+    )
+    args.detection_polling_enabled = requested
+    result = artifacts.prepare_change(args, session, create_only=create_only)
+    review = cfn.create_change_set.call_args.kwargs
+    assert review["ChangeSetType"] == "CREATE"
+    values = {row["ParameterKey"]: row["ParameterValue"] for row in review["Parameters"]}
+    assert values["DetectionPollingEnabled"] == str(enabled).lower()
+    assert result["detection_polling_enabled"] is enabled
 
 
 @pytest.mark.parametrize(
